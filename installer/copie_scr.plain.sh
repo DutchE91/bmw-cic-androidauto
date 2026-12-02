@@ -86,6 +86,8 @@ fi
 # copy on the CIC is removed and the built-in default applies.
 # geom.txt overrides the built-in geometry (Zoom Mode button) when present.
 # Settings are read at each AA start: they never trigger a reboot.
+# voice_out.txt is obsolete (voice route fixed in the code: FABNavi + 0x58, mic 0x2E).
+[ -f "$DIR/voice_out.txt" ] && { rm -f "$DIR/voice_out.txt"; echo "SETTING_REMOVED voice_out.txt (obsolete)"; }
 for N in geom keymap vlead_ms video driver gps fullscreen; do
  typeset -u U=$N
  F=

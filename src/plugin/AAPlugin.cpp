@@ -913,22 +913,37 @@ static unsigned long g_aux_mtx[16];
 static int g_aux_mtx_ok = 0, g_aux_pending = 0, g_speech_have = 0;
 static volatile int g_aux_job_connect = 0;
 static unsigned short g_speech_h = 0;
+/* Audio connection for each speech want level, from the CicHighEceUsaSecond connection table
+ * (0x9945e80): 1 (microphone open/hold) 0x2E = eSRC_MIC -> eSNK_SDS (car microphone to the CIC);
+ * 2 (AA voice: Assistant answer, navigation prompt) 0x58 = eSRC_NAV_AUTO -> speakers, the native
+ * navigation prompt route (libcicaa plays on FABNavi). Neither needs BMW voice control (SVS):
+ * 0x31 (eSRC_SDS) + FABSDS only reached the speakers with SVS (issues 44/31). Car OK. */
+#define SPEECH_CONN_MIC   0x2E
+#define SPEECH_CONN_VOICE 0x58
+static int speech_conn(int want) {
+    return want == 2 ? SPEECH_CONN_VOICE : want ? SPEECH_CONN_MIC : 0;
+}
 static void speech_apply() {
-    int want = g_live_disp && g_aa_speech_want && g_aa_speech_want();
-    if (want == g_speech_have) return;
+    int want = g_live_disp && g_aa_speech_want ? g_aa_speech_want() : 0;
+    int conn = speech_conn(want);
+    if (conn == g_speech_have) return;
     if (!g_iba_cm) {                                   /* MICDBG: route can never come up */
         static int warned = 0;
-        if (!warned) { warned = 1; alog_val("speech: 0x31 wanted but no IBA connection manager", want); }
+        if (!warned) { warned = 1; alog_val("speech: connection wanted but no IBA connection manager", conn); }
         return;
     }
     typedef int (*Connection)(void*, unsigned short, unsigned short);
-    if (want) {
+    int had = g_speech_have;
+    if (had) {
+        int rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), g_speech_h, (unsigned short)had);
+        g_speech_have = 0; alog_val("speech: release conn", had); alog_val("speech: release rc", rc);
+    }
+    if (conn) {
         g_speech_h = (unsigned short)iba_handle();
-        int rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_speech_h, 0x31);
-        g_speech_have = 1; alog_val("speech: request 0x31", rc); alog_val("speech: handle", g_speech_h);
-    } else {
-        int rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), g_speech_h, 0x31);
-        g_speech_have = 0; alog_val("speech: release 0x31", rc);
+        int rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_speech_h, (unsigned short)conn);
+        g_speech_have = conn; alog_val("speech: request conn", conn); alog_val("speech: request rc", rc); alog_val("speech: handle", g_speech_h);
+    } else if (had) {
+        int rc;
         if (g_live_disp && g_iba_keep_audio && g_iba.handles[IBA_AUDIO]) {
             rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), (unsigned short)g_iba.handles[IBA_AUDIO], 0xc4);
             alog_val("speech: C4 again", rc);
@@ -979,8 +994,8 @@ static void* aux_thread(void*) {
         if (g_aux_stop) break;
         int d = g_live_disp;
         if (d != disp) { disp = d; g_ptt_state = 0; if (g_aa_mic_hold) g_aa_mic_hold(d); }
-        int want = d && g_aa_speech_want && g_aa_speech_want();
-        if (want != g_speech_have) aux_queue();
+        int want = d && g_aa_speech_want ? g_aa_speech_want() : 0;
+        if (speech_conn(want) != g_speech_have) aux_queue();
         long now = mono_ms();
         if (now - start >= 10000 && now - last_try >= 2000 && autoconnect_ready()) {
             last_try = now; g_aux_job_connect = 1; aux_queue();

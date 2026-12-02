@@ -45,7 +45,10 @@ static unsigned long long mono_us(void);
                                       "2" of BMW's Inp_1 = PAL,FACBMIC,2 (1-based). Car log E9x C1A:
                                       speech peaks 32499 on voice 1, voice 2 stays 0/1. */
 static int g_mic_voice = MIC_VOICE; /* mic_voice.txt "0".."3" overrides it */
-#define VOICE_DEV   1              /* io-audio playback device FABSDS */
+#define VOICE_DEV   0              /* FABNavi: AA voice plays on the navigation prompt output with
+                                      connection 0x58 (eSRC_NAV_AUTO), microphone via 0x2E (MIC -> SDS).
+                                      Works without BMW voice control (issues 44/31); car OK.
+                                      FABSDS + 0x31 only reaches the speakers with SVS. */
 #define VOICE_PREFILL 11200u       /* 0.35 s of 16 kHz mono */
 
 static pthread_mutex_t g_mic_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -58,6 +61,12 @@ static unsigned long g_mic_sent, g_mic_acks;
 static aa_log_fn g_mic_lg;
 
 static unsigned mic_ms(void) { return (unsigned)(mono_us() / 1000ULL); }
+
+/* FABNavi route (issue 44/31): the navigation connection (eSRC_NAV_AUTO, 0x58) carries the
+ * voice, the microphone connection (0x2E MIC -> SDS, or 0x31) carries none. While the plugin
+ * switches to the voice connection (1-2 s) the PCM stays in the ring and plays afterwards. */
+#define VOICE_ROUTE_MS 900u
+static volatile unsigned g_voice_route_ms;
 
 /* ---------- voice output: aring channel 1 (AA channel 5) -> FABSDS ---------- */
 static void *voice_thread(void *arg)
@@ -86,11 +95,18 @@ static void *voice_thread(void *arg)
     if (frag <= 0 || frag > (int)sizeof buf) frag = 1024;
     frag &= ~1;
     g_play_prefill = 1; g_play_prefill_ms = mic_ms();
-    if (g_mic_lg) g_mic_lg("voice: AA speech -> playback device %d (frag %d)", VOICE_DEV, frag);
+    if (g_mic_lg) g_mic_lg("voice: AA speech -> playback device %d FABNavi (frag %d)", VOICE_DEV, frag);
     while (g_play_run || g_aring->wpos[1] - rpos >= (unsigned)frag) {
         unsigned w = g_aring->wpos[1], i;
         const unsigned char *d = aring_data((aring_hdr *)g_aring, 1);
         if (w - rpos > ARING_CH) rpos = w - ARING_CH / 2;               /* fell behind */
+        if (g_speech_want != 2) {                                       /* mic connection up: FABNavi inaudible */
+            if (g_speech_want == 1) { rpos = w; g_play_rpos = rpos; }   /* drop the listening beep */
+            usleep(10000); continue;
+        }
+        if (mic_ms() - g_voice_route_ms < VOICE_ROUTE_MS) {   /* voice connection settling */
+            g_play_prefill_ms = mic_ms(); usleep(10000); continue;
+        }
         if (g_play_prefill && w - rpos < VOICE_PREFILL && g_aring->active[1] && mic_ms() - g_play_prefill_ms < 600) {
             usleep(10000); continue;
         }
@@ -146,11 +162,16 @@ static void speech_tick(void)
                 now - g_last_voice_ms < 1000 || now - g_last_play_ms < 600;
     }
     hold = (int)(g_mic_hold_until - now) > 0;
-    want = g_mic_on || voice || hold;
+    want = g_mic_on ? 1 : voice ? 2 : hold ? 1 : 0;   /* 1: microphone connection; 2: voice connection (the answer beats the hold) */
+    if (want == 2 && g_speech_want != 2) g_voice_route_ms = now;
+    if (want && g_speech_want && !g_play_run) voice_start();   /* voice thread lost: restart */
+    if (want && g_speech_want && want != g_speech_want) {
+        g_speech_want = want; if (g_mic_lg) g_mic_lg("speech mode -> %s", want == 1 ? "mic" : "voice only");
+    }
     if (want && !g_speech_want) {
         if (g_aring && (g_aring->wpos[1] - g_play_rpos > 64000u || (!g_aring->active[1] && now - g_last_voice_ms > 1500)))
             g_play_rpos = g_aring->wpos[1];                              /* only fresh, unplayed speech */
-        g_speech_want = 1; if (g_mic_lg) g_mic_lg("speech mode ON (mic_on=%d voice=%d hold=%d cap=%d)", g_mic_on, voice, hold, g_mic_cap_run); voice_start();
+        g_speech_want = want; if (g_mic_lg) g_mic_lg("speech mode ON want=%d (mic_on=%d voice=%d hold=%d cap=%d)", want, g_mic_on, voice, hold, g_mic_cap_run); voice_start();
     } else if (!want && g_speech_want) {
         g_speech_want = 0; if (g_mic_lg) g_mic_lg("speech mode OFF (mic sent=%lu acks=%lu)", g_mic_sent, g_mic_acks); g_play_run = 0;
     }
@@ -288,7 +309,10 @@ static void *mic_thread(void *arg)
         }
         total += (unsigned long)r;
     }
-    g_mic_on = 0; g_speech_want = 0; g_play_run = 0;
+    /* Only the microphone side ends here. Clearing g_speech_want/g_play_run killed a
+     * navigation prompt that had just started on FABNavi (car 2026-12-06: 2044 of
+     * 497400 bytes played). speech_tick() decides about voice output. */
+    g_mic_on = 0;
     snd_pcm_close(pcm);
     if (g_mic_lg) g_mic_lg("mic: capture stopped, %lu bytes read", total);
     g_mic_cap_alive = 0;
@@ -316,7 +340,9 @@ static void mic_hold(int on)
             else pthread_detach(t);
         }
     } else if (!on) {
-        g_mic_cap_run = 0; g_mic_on = 0; g_speech_want = 0; g_play_run = 0; g_mic_hold_until = 0;
+        /* Picture gone: stop the microphone only. Navigation prompts keep playing on the
+         * car nav route outside the AA screen (design rule 2026-12-05). */
+        g_mic_cap_run = 0; g_mic_on = 0; g_mic_hold_until = 0;
     }
     pthread_mutex_unlock(&g_mic_mu);
 }
@@ -351,6 +377,7 @@ static int microphone_dispatch(aa_t *a, int id, const unsigned char *b, size_t n
 static void mic_poll(aa_t *a)
 {
     int k;
+    if (!g_mic_lg) g_mic_lg = a->lg;              /* voice: logs before channel 7 was ever opened */
     speech_tick();
     for (k = 0; k < 8 && g_mic_on && g_mic_unacked < g_mic_maxun; k++) {
         static unsigned char p[8 + MIC_CHUNK];
