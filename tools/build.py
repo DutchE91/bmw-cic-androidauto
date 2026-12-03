@@ -157,6 +157,20 @@ def build_cicaalive(t, b):
     return out
 
 
+def build_aadsp(t, b):
+    stubs = b / 'stubs'
+    stubs.mkdir(exist_ok=True)
+    names = json.loads((ROOT / 'tools/libdspipc_symbols.json').read_text())
+    dspipc = stub_lib(t, stubs, 'libdspipc.so', names)
+    o = b / 'aadsp.o'
+    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-std=gnu99', '-D_QNX_SOURCE', '-Os', '-Wall',
+                              '-c', SRC / 'aadsp/aadsp.c', '-o', o])
+    out = b / 'aadsp'
+    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', o, dspipc, '-o', out])
+    t.run('ntosh-strip', [out])
+    return out
+
+
 def build_dspload(t, b):
     o = b / 'dspload.o'
     t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-std=c99', '-D_QNX_SOURCE', '-Os', '-Wall',
@@ -235,6 +249,7 @@ def main():
         'libcicaa.so': build_libcicaa(t, b, mbedtls),
         'cicaalive': build_cicaalive(t, b),
         'dspload': build_dspload(t, b),
+        'aadsp': build_aadsp(t, b),
         'aapsplash': build_aapsplash(t, b),
         'AAPlugin.so': build_plugin(t, b),
     }

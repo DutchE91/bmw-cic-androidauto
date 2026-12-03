@@ -6,7 +6,7 @@
 #  1. Copies existing AAPlugin logs from the CIC to the stick (AALOGS/) and
 #     deletes them from the CIC.
 #  2. Installs every file that differs from the stick payload (AAP/):
-#       HDD   /mnt/hbdebug/aap : libcicaa.so cicaalive dspload hu.crt hu.key
+#       HDD   /mnt/hbdebug/aap : libcicaa.so cicaalive dspload aadsp hu.crt hu.key
 #                                dvd_dm642_aa.bin (patched from the car's own DSP image)
 #       flash /mnt/EFS_RO/Hmi/data/ro/Plugins/AAP : AAPlugin.so .xml .manifest
 #       alt   /mnt/hbuser/*/ro/Plugins/AAP (if present) : AAPlugin.xml .manifest
@@ -74,6 +74,7 @@ inst "$PAY/libcicaa.so" "$DIR/libcicaa.so" 644 || { flush; exit 82; }
 prog "30 INSTALLING CICAALIVE"
 inst "$PAY/cicaalive" "$DIR/cicaalive" 755 || { flush; exit 82; }
 inst "$PAY/dspload" "$DIR/dspload" 755 || { flush; exit 82; }
+inst "$PAY/aadsp" "$DIR/aadsp" 755 || { flush; exit 82; }
 if [ -f "$USB/AAHU.CRT" ] && [ -f "$USB/AAHU.KEY" ]; then
  inst "$USB/AAHU.CRT" "$DIR/hu.crt" 600 || { flush; exit 82; }
  inst "$USB/AAHU.KEY" "$DIR/hu.key" 600 || { flush; exit 82; }
