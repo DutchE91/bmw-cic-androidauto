@@ -157,11 +157,11 @@ def build_cicaalive(t, b):
     return out
 
 
-def build_dspload(t, b):
-    o = b / 'dspload.o'
+def build_helper(t, b, source):
+    o = b / (source.stem + '.o')
     t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-std=c99', '-D_QNX_SOURCE', '-Os', '-Wall',
-                              '-I' + str(SRC / 'common'), '-c', SRC / 'dspload/dspload.c', '-o', o])
-    out = b / 'dspload'
+                              '-I' + str(SRC / 'common'), '-c', source, '-o', o])
+    out = b / source.stem
     t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', o, '-o', out])
     t.run('ntosh-strip', [out])
     return out
@@ -234,7 +234,8 @@ def main():
     files = {
         'libcicaa.so': build_libcicaa(t, b, mbedtls),
         'cicaalive': build_cicaalive(t, b),
-        'dspload': build_dspload(t, b),
+        'dspload': build_helper(t, b, SRC / 'dspload/dspload.c'),
+        'codingauto': build_helper(t, b, ROOT / 'installer/codingauto.c'),
         'aapsplash': build_aapsplash(t, b),
         'AAPlugin.so': build_plugin(t, b),
     }
@@ -275,6 +276,8 @@ def main():
                    f'AAPlugin {ver} - Android Auto for BMW CIC HIGH (CIC C1A, HmiMain 9283417A)\r\n'
                    'Extract everything to the root of a FAT32 USB stick, add your AA head-unit\r\n'
                    'certificate as AAHU.CRT + AAHU.KEY (PEM), plug it in and restart the CIC.\r\n'
+                   'Experimental: enables disabled REMOTE_HMI on recognized codingtool builds.\r\n'
+                   'Keep the original HMI backup in AADUMP. See AAINSTALL.TXT for status.\r\n'
                    'Details: https://github.com/josemalm32/bmw-cic-androidauto\r\n')
     print(f'Release zip: {rel}')
     if have_certs:

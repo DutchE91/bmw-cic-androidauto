@@ -12,7 +12,8 @@
 #       alt   /mnt/hbuser/*/ro/Plugins/AAP (if present) : AAPlugin.xml .manifest
 #  3. Removes the old development plugin (Plugins/CMD with CicMenuDemo.so),
 #     backing it up to the stick (AALEGACY/).
-#  4. Reboots the CIC only if something changed (so it never loops).
+#  4. Backs up and enables disabled REMOTE_HMI on recognized codingtool builds.
+#  5. Reboots the CIC only if something changed.
 # Its own report goes to the stick only: AAINSTALL.TXT.
 # Progress is shown on the CIC screen by AAP/aapsplash (independent of the HMI,
 # shows its own layer-manager displayable); it reads /tmp/aap_progress and quits on its own.
@@ -200,6 +201,19 @@ for ALT in /mnt/hbuser/*/ro/Plugins; do
  ls -l "$ALT/AAP"
 done
 ls -l "$TARGET" "$DIR"
+prog "95 CHECKING REMOTE_HMI"
+CODER=/tmp/aap_codingauto
+cp "$PAY/codingauto" "$CODER" && chmod 755 "$CODER" &&
+ "$V" verify "$CODER" "$PAY/codingauto" || { echo CODER_BAD; exit 87; }
+mkdir -p "$USB/AADUMP"
+(cd "$USB" && "$CODER")
+CODING_RC=$?
+rm -f "$CODER"
+case "$CODING_RC" in
+ 0) ;;
+ 10) CHANGED=1 ;;
+ *) echo "REMOTE_HMI ERROR $CODING_RC"; exit 88 ;;
+esac
 flush
 if [ "$CHANGED" = 1 ]; then
  echo "INSTALLED_REBOOTING"

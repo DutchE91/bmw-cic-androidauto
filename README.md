@@ -74,6 +74,14 @@ those addresses are added.
    it installed something. It leaves `AAINSTALL.TXT` on the stick.
 6. Remove the stick (the car has a single USB port, needed for the phone).
 
+**Experimental automatic coding.** On recognized `codingtool` builds, the
+installer backs up and verifies the original HMI block in
+`AADUMP/HMI-xxxxxxxx.bin` before enabling a confirmed disabled `REMOTE_HMI`.
+Keep this backup. A verified change also triggers a CIC restart. Restricted
+and unknown states are preserved. Check `REMOTE_HMI` in `AAINSTALL.TXT`.
+Error 88 stops the automatic restart. Persistence on a physical CIC remains
+untested.
+
 What gets installed:
 
 | Where | Files |

@@ -76,6 +76,14 @@ en otros perfiles los textos quedan en inglés hasta añadirlas.
    instalado algo. Al terminar deja `AAINSTALL.TXT` en el pendrive.
 6. Quita el pendrive (el coche tiene un solo USB: hace falta para el móvil).
 
+**Codificación automática experimental.** Si reconoce la versión de `codingtool`
+y confirma que `REMOTE_HMI` está desactivado, el instalador guarda y verifica
+el bloque HMI original en `AADUMP/HMI-xxxxxxxx.bin` antes de activar el campo.
+Conserva esa copia. Un cambio verificado también provoca el reinicio del CIC.
+Los estados restringidos y desconocidos se conservan. Consulta `REMOTE_HMI`
+en `AAINSTALL.TXT`. El error 88 detiene el reinicio automático. La persistencia
+en un CIC físico sigue pendiente de validación.
+
 Qué instala:
 
 | Dónde | Ficheros |
