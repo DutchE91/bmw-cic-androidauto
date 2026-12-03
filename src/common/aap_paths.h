@@ -17,10 +17,11 @@
 #define AAP_FULL_VIDEO AAP_DIR "/full_video.txt"    /* written by the plugin in Full screen: replaces video.txt */
 #define AAP_FULL_GEOM  AAP_DIR "/full_geom.txt"     /* written by the plugin in Full screen: replaces geom.txt */
 #define AAP_AUTO_ON   AAP_DIR "/autoconnect.on"     /* exists = autoconnect (menu button; default off) */
-#define AAP_AAUDIO_ON AAP_DIR "/aaaudio.on"         /* exists = AA audio over USB; missing = BT audio */
+#define AAP_AAUDIO_ON AAP_DIR "/aaaudio.on"         /* exists = AA audio over USB (music DSP); missing = BT audio */
 #define AAP_LIB       AAP_DIR "/libcicaa.so"
 #define AAP_LIVE      AAP_DIR "/cicaalive"
 #define AAP_DSPLOAD   AAP_DIR "/dspload"
+#define AAP_AADSP     AAP_DIR "/aadsp"              /* music DSP (dra300) helper: PCM writer, AUX-in 0x80 -> decoder 3 */
 #define AAP_DSP_IMG   AAP_DIR "/dvd_dm642_aa.bin"   /* DSP image patched at install from the car's own copy */
 #define AAP_DSP_ORIG  "/mnt/EFS_RO/DSP/DM642/dvd_dm642.bin"
 #define AAP_STOP      "/dev/shmem/aap.stop"         /* RAM: asks cicaalive to stop */

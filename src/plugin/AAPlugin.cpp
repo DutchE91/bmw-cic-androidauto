@@ -92,6 +92,7 @@ void* dlopen(const char*, int);
 void* dlsym(void*, const char*);
 int spawnl(int, const char*, const char*, ...);
 int waitpid(int, int*, int);
+int kill(int, int);
 int shm_open(const char*, int, ...);
 void* mmap(void*, unsigned int, int, int, int, long);
 int* __get_errno_ptr(void);
@@ -920,6 +921,7 @@ static unsigned short g_speech_h = 0;
  * 0x31 (eSRC_SDS) + FABSDS only reached the speakers with SVS (issues 44/31). Car OK. */
 #define SPEECH_CONN_MIC   0x2E
 #define SPEECH_CONN_VOICE 0x58
+static void dsess_rebuild(const char* why);
 static int speech_conn(int want) {
     return want == 2 ? SPEECH_CONN_VOICE : want ? SPEECH_CONN_MIC : 0;
 }
@@ -943,12 +945,119 @@ static void speech_apply() {
         int rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_speech_h, (unsigned short)conn);
         g_speech_have = conn; alog_val("speech: request conn", conn); alog_val("speech: request rc", rc); alog_val("speech: handle", g_speech_h);
     } else if (had) {
-        int rc;
-        if (g_live_disp && g_iba_keep_audio && g_iba.handles[IBA_AUDIO]) {
-            rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), (unsigned short)g_iba.handles[IBA_AUDIO], 0xc4);
-            alog_val("speech: C4 again", rc);
-        }
+        dsess_rebuild("dsp audio: after speech");    /* the voice connection may have suspended ours */
     }
+}
+/* ---------------- AA audio: media PCM on the music DSP (dra300) ----------------
+ * Audio mode "AA" (aaaudio.on): the phone sends media as PCM (aring ch0),
+ * aadsp (ring mode) streams it with the system sounds mixed in to a dra300 decoder, and an
+ * audio connection of the CIC's own takes that decoder to the speakers. Unlike IBA (C4) the
+ * amplifier does not clamp it: volume 0 is silent, full volume is as loud as the CIC's sources.
+ * Preferred path: AUX-in 0x80 + decoder 3. "aadsp aux dec2" renames the AUX-in input "AUX1" to "DEC2" in
+ * CicHighEceUsaSecond first, so 0x80 plays decoder 3, which no CIC player uses (idea from a
+ * third-party CarPlay plugin, 2026.12.9). The name is put back when the display stops.
+ * Fallback when that fails: 0x9A (eSRC_ES_HDD_1) + decoder 1, audible in the car
+ * (car test) but shared with the CIC's own HDD player.
+ * Per AA session: 1) aadsp aux dec2 (own process, may take seconds: never on the HMI thread),
+ * 2) writer, 3) ~1.5 s later (decoder ours) the connection; at the session end the reverse.
+ * Voice (0x58) and microphone (0x2E) connections stay as they are: navigation prompts and the
+ * Assistant keep going through FABNavi. */
+static int g_dra_mode = 0;                 /* aaaudio.on, set by status_line */
+static int g_dsess_pid = 0, g_dsess_conn = 0, g_dsess_old = 0, g_dsess_path = 0;   /* path: 0 none, 1 0x80, 2 0x9A */
+static int g_dspaux_pid = 0, g_dspaux_set = 0, g_dspaux_failed = 0;   /* set: AUX1 is DEC2 now */
+static char g_dspaux_mode = 0;                                         /* 'd' dec2, 'a' aux1 running */
+static long g_dsess_ms = 0, g_dspaux_ms = 0;
+static unsigned short g_dsess_h = 0;
+#define DRA_STALL_FLAG "/dev/shmem/aadra_stall"     /* aadsp ring: DSP stopped pulling, rebuild conn */
+/* For the whole AA session, not only while the picture is shown: MENU (or any other car
+ * screen) hid the picture and the music stopped with it (car test). As with Bluetooth
+ * audio, AA media keeps playing in the car's menus until the session ends. */
+static int dsess_want() { return g_aa_polling && g_dra_mode && g_iba_cm; }
+static int dsess_dirty() {
+    return dsess_want() ? (!g_dsess_conn || g_dspaux_pid || file_exists(DRA_STALL_FLAG))
+                        : (g_dsess_pid || g_dsess_conn || g_dsess_old || g_dspaux_pid || g_dspaux_set);
+}
+static unsigned short dsess_conn_id() { return g_dsess_path == 1 ? 0x80 : 0x9A; }
+/* Remove + build our connection again (HMI thread). Car test: after the Assistant voice
+ * (0x58) the music DSP stopped consuming; decoder restarts alone never recovered. At most one
+ * rebuild per 3 s. */
+static void dsess_rebuild(const char* why) {
+    static long last = 0;
+    typedef int (*Connection)(void*, unsigned short, unsigned short);
+    unlink(DRA_STALL_FLAG);
+    if (!g_dsess_conn || !g_iba_cm || (last && mono_ms() - last < 3000)) return;
+    last = mono_ms();
+    int rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), g_dsess_h, (unsigned short)g_dsess_conn);
+    alog(why); alog_val("dsp audio: rebuild remove rc", rc);
+    g_dsess_h = (unsigned short)iba_handle();
+    rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
+    alog_val("dsp audio: rebuild build rc", rc); alog_val("dsp audio: handle", g_dsess_h);
+}
+/* aadsp aux still running? Reaps it and keeps g_dspaux_set in step: 1 while running, 0 done. */
+static int dspaux_poll() {
+    if (g_dspaux_pid <= 0) return 0;
+    int st = 0, r = waitpid(g_dspaux_pid, &st, WNOHANG);
+    if (r == 0) {
+        if (mono_ms() - g_dspaux_ms < 20000) return -1;
+        kill(g_dspaux_pid, 9); alog("dsp audio: aadsp aux took over 20 s, killed");
+        waitpid(g_dspaux_pid, &st, 0); st = 0xff00;
+    }
+    g_dspaux_pid = 0;
+    int code = r < 0 ? 255 : (st >> 8) & 0xff;
+    alog_val(g_dspaux_mode == 'd' ? "dsp audio: aux dec2 exit code" : "dsp audio: aux aux1 exit code", code);
+    if (g_dspaux_mode == 'd') { if (code == 0) g_dspaux_set = 1; else g_dspaux_failed = 1; }
+    else g_dspaux_set = 0;              /* aux1 failed (7): AUX-in stays on DEC2 until the CIC restarts; never retried in a loop */
+    g_dspaux_mode = 0;
+    return 0;
+}
+static void dspaux_start(const char* mode) {
+    mkdir(AAP_LOGDIR, 0755);
+    g_dspaux_pid = spawnl(P_NOWAIT, AAP_AADSP, AAP_AADSP, "aux", mode, g_logs ? AAP_LOGDIR "/aadsp.log" : "", (char*)0);
+    if (g_dspaux_pid < 0) g_dspaux_pid = 0;
+    g_dspaux_ms = mono_ms(); g_dspaux_mode = g_dspaux_pid ? mode[0] : 0;
+    if (!g_dspaux_pid) { if (mode[0] == 'd') g_dspaux_failed = 1; else g_dspaux_set = 0; }
+    alog(mode[0] == 'd' ? "dsp audio: aux dec2" : "dsp audio: aux aux1"); alog_val("dsp audio: aux pid", g_dspaux_pid);
+}
+static void dsess_apply() {
+    typedef int (*Connection)(void*, unsigned short, unsigned short);
+    if (g_dsess_old > 0) { int st = 0; if (waitpid(g_dsess_old, &st, WNOHANG) != 0) g_dsess_old = 0; }
+    if (g_dsess_pid > 0) { int st = 0; if (waitpid(g_dsess_pid, &st, WNOHANG) == g_dsess_pid) { alog_val("dsp audio: writer exited", st); g_dsess_pid = 0; } }
+    if (dsess_want()) {
+        if (g_dsess_conn && file_exists(DRA_STALL_FLAG)) dsess_rebuild("dsp audio: writer reports stall");
+        if (!g_dsess_path) {                                 /* 1) choose the path */
+            if (dspaux_poll() == -1) return;                 /* dec2 (or the last display's aux1) still running */
+            if (g_dspaux_set) { g_dsess_path = 1; alog("dsp audio: path 0x80 + decoder 3"); }
+            else if (g_dspaux_failed) { g_dsess_path = 2; alog("dsp audio: aux dec2 failed -> path 0x9A + decoder 1 (shared with the HDD player)"); }
+            else if (!file_exists(AAP_AADSP)) { g_dsess_path = 2; alog("dsp audio: aadsp missing (reinstall)"); }
+            else { dspaux_start("dec2"); return; }
+        }
+        if (!g_dsess_pid && !g_dsess_conn) {                 /* 2) writer */
+            if (g_dsess_old || (g_dsess_ms && mono_ms() - g_dsess_ms < 3000)) return;   /* old writer still closing / retry pause */
+            if (!file_exists(AAP_AADSP)) return;
+            mkdir(AAP_LOGDIR, 0755);
+            g_dsess_pid = spawnl(P_NOWAIT, AAP_AADSP, AAP_AADSP, "ring", g_dsess_path == 1 ? "3" : "1",
+                                 g_logs ? AAP_LOGDIR "/aadsp.log" : "", (char*)0);
+            if (g_dsess_pid < 0) g_dsess_pid = 0;
+            g_dsess_ms = mono_ms(); alog_val("dsp audio: writer pid", g_dsess_pid);
+            return;
+        }
+        if (g_dsess_pid && !g_dsess_conn && mono_ms() - g_dsess_ms >= 1500) {   /* 3) connection */
+            g_dsess_h = (unsigned short)iba_handle();
+            g_dsess_conn = dsess_conn_id();
+            int rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
+            alog_val("dsp audio: build conn", g_dsess_conn); alog_val("dsp audio: build rc", rc); alog_val("dsp audio: handle", g_dsess_h);
+        }
+        return;
+    }
+    if (g_dsess_conn && g_iba_cm) {
+        int rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), g_dsess_h, (unsigned short)g_dsess_conn);
+        alog_val("dsp audio: remove conn", g_dsess_conn); alog_val("dsp audio: remove rc", rc);
+    }
+    g_dsess_conn = 0; g_dsess_path = 0;
+    if (g_dsess_pid > 0) { kill(g_dsess_pid, 15 /* SIGTERM */); alog_val("dsp audio: stop writer", g_dsess_pid); g_dsess_old = g_dsess_pid; }
+    g_dsess_pid = 0; g_dsess_ms = 0; g_dspaux_failed = 0;
+    if (dspaux_poll() == -1) return;                         /* dec2 or aux1 still running */
+    if (g_dspaux_set && !g_dsess_old) dspaux_start("aux1");  /* writer gone: AUX1 back */
 }
 static int autoconnect_ready();
 static void aux_cb(void* epoch, int, void* runnable) {
@@ -959,6 +1068,7 @@ static void aux_cb(void* epoch, int, void* runnable) {
             if (g_app && autoconnect_ready()) { alog("autoconnect"); onConnect(g_app, *reinterpret_cast<const bmw::Parcel*>(g_aux_parcel)); }
         }
         speech_apply();
+        dsess_apply();
     }
     pthread_mutex_lock(g_aux_mtx); g_aux_pending = 0; pthread_mutex_unlock(g_aux_mtx);
 }
@@ -995,7 +1105,7 @@ static void* aux_thread(void*) {
         int d = g_live_disp;
         if (d != disp) { disp = d; g_ptt_state = 0; if (g_aa_mic_hold) g_aa_mic_hold(d); }
         int want = d && g_aa_speech_want ? g_aa_speech_want() : 0;
-        if (speech_conn(want) != g_speech_have) aux_queue();
+        if (speech_conn(want) != g_speech_have || dsess_dirty()) aux_queue();
         long now = mono_ms();
         if (now - start >= 10000 && now - last_try >= 2000 && autoconnect_ready()) {
             last_try = now; g_aux_job_connect = 1; aux_queue();
@@ -1264,12 +1374,13 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
  * audio mode for the next display start. */
 static void status_line(bmw::PluginApp* app) {
     static const char* const kMode[MODE_COUNT] = {"Normal", "Centred", "Left", "Right", "Stretched", "Full screen"};
-    g_iba_keep_audio = file_exists(AAP_AAUDIO_ON);
+    g_dra_mode = file_exists(AAP_AAUDIO_ON);
+    g_iba_keep_audio = 0;               /* IBA C4 always released: AA media plays on the music DSP */
     static const char* const kBtnText[] = {"Connect", "Disconnect", "Zoom Mode", "Switch Audio", "Logging", "Autoconnect"};
     for (unsigned i = 0; i < sizeof kBtnText / sizeof kBtnText[0]; ++i) ui(app, MODEL_BTN_FIRST + i, kBtnText[i]);
     char b[128]; unsigned n = put_str(b, 0, tr("Screen: "));
     n = put_str(b, n, tr(kMode[screen_mode()]));
-    n = put_str(b, n, tr(g_iba_keep_audio ? " | AA Audio" : " | BT Audio"));
+    n = put_str(b, n, tr(g_dra_mode ? " | AA Audio" : " | BT Audio"));
     if (file_exists(AAP_AUTO_ON)) n = put_str(b, n, tr(" | Auto"));
     if (g_logs) n = put_str(b, n, tr(" | Logs ON"));
     b[n] = 0;
@@ -1292,9 +1403,9 @@ static bool onDisconnect(void*, const bmw::Parcel&) {
 /* The Disconnect button (not Switch Audio, which also ends the session): no autoconnect
  * until Connect is pressed again. */
 static bool onDisconnectButton(void* obj, const bmw::Parcel& p) { g_user_off = 1; return onDisconnect(obj, p); }
-/* Switch Audio: BT Audio <-> AA Audio (aaaudio.on). The media channel is only announced
- * at service discovery, so a running session is ended (like Disconnect); the next
- * Connect uses the new mode. */
+/* Switch Audio: BT Audio <-> AA Audio (aaaudio.on: PCM on the music DSP, see dsess_apply).
+ * The media channel is only announced at service discovery, so a running session is ended
+ * (like Disconnect); the next Connect uses the new mode. */
 static bool onSwitchAudio(void* obj, const bmw::Parcel& p) {
     if (file_exists(AAP_AAUDIO_ON)) unlink(AAP_AAUDIO_ON);
     else { int f = open(AAP_AAUDIO_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }
@@ -1466,7 +1577,7 @@ static KeyHook g_kh[2] = {
 };
 static int g_keys_tried = 0, g_key_held = 0;
 static void key_forward(int v) {
-    if (!g_iba_keep_audio || !g_aa_input || !g_aa_busy || !g_aa_busy()) return;
+    if (!g_dra_mode || !g_aa_input || !g_aa_busy || !g_aa_busy()) return;
     int code = v == 1 ? 87 : v == 2 ? 88 : 0;             /* KEYCODE_MEDIA_NEXT / _PREVIOUS */
     if (!code) {                                           /* released */
         if (v == 0 && g_key_held) { g_aa_input(CICAA_IN_KEY, g_key_held, 0); g_key_held = 0; }

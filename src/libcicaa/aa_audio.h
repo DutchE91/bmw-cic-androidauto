@@ -113,7 +113,8 @@ static void audio_discovery(pb_t *sd)
        audio over USB -> DSP (as in 1.0). Read at every service discovery, so a change takes
        effect at the next Connect (the plugin disconnects when the button is pressed). */
     g_usb_media=access(AAP_AAUDIO_ON,0)==0;
-    g_aac=1;         /* media as AAC-LC: decoded by the DSP (M4AC) */
+    /* media as PCM: AAPlugin's aadsp ring writer plays it on the music DSP (dra300) */
+    g_aac=0;
     for(i=0;i<3;++i) {
         pb_t ch,sub,cfg;
         if(i==0 && !g_usb_media) continue;
