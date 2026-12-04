@@ -252,6 +252,10 @@ static volatile int g_aa_polling = 0;
 static volatile int g_live_disp = 0;      /* AA video on screen */
 static volatile int g_live_user = 0;      /* user wants AA on screen */
 static volatile int g_focus_left = 0;     /* AA display was left by a focus loss (MENU, PDC...) */
+/* Camera guard (issues 47, 31): HmiMain's own video (reverse camera / PDC view) on the sink. */
+static int g_cam_view = 0, g_cam_resume = 0;
+static long g_cam_gone_ms = 0, g_focus_hold_ms = 0;
+static void auto_request(int command);
 static long g_live_disp_ms = 0;
 
 /* ---------------- iDrive -> Android keycodes ---------------- */
@@ -317,9 +321,17 @@ static void key_sample(int focus, const KeyMap* map) {
         aa_forward_key(values, valid);
         return;
     }
-    /* MENU / leaving our page while AA is shown -> back to the car UI (AA keeps running). */
+    /* Camera guard: reverse gear moves the focus to HmiMain's camera / PDC view and back. Those
+       page events are held back while the view is on screen and 2 s after it, so the AA
+       display is neither closed under the camera nor left closed after it (issues 47, 31). */
+    if (g_cam_view || (g_cam_gone_ms && (unsigned long)(mono_ms() - g_cam_gone_ms) < 2000UL)) { alog("camera guard: page event held back"); return; }
+    /* MENU / leaving our page while AA is shown -> back to the car UI (AA keeps running).
+       Applied 1.5 s later by cam_tick(), unless the camera view shows up meanwhile. */
     if (g_live_disp) {
-        if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) { g_live_user = 0; g_focus_left = 1; alog("focus lost -> leave AA display"); }
+        if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL && !g_focus_hold_ms) {
+            g_focus_hold_ms = mono_ms() | 1; alog("focus lost (held 1.5 s for the camera guard)");
+            auto_request(0);           /* cam_tick() must run to apply it: wake the HMI ticks */
+        }
         return;
     }
     /* Focus came back to the AA page (end of PDC/reverse camera, BACK from the menu, an
@@ -728,7 +740,7 @@ static void menu_hide_for_video() {
     if (g_menu_idx < 0) g_menu_hold_on = 1;   /* fallback: re-assert every 500 ms */
 }
 static void menu_hold(long now) {
-    if (!g_menu_hidden || !g_menu_hold_on || !g_lmgr_show || now - g_menu_last < 500) return;
+    if (g_cam_view || !g_menu_hidden || !g_menu_hold_on || !g_lmgr_show || now - g_menu_last < 500) return;
     g_menu_last = now; int cids[1] = {28}; g_lmgr_show(cids, 1, 0); g_menu_reasserts++;
 }
 static void menu_restore() {
@@ -743,6 +755,53 @@ static void menu_restore() {
     if (f && g_menu_hold_on) { int cids[1] = {256}; f(cids, 1, 0); }
     g_menu_reasserts = 0; g_menu_last = 0; g_menu_hold_on = 0;
 }
+/* Camera guard (HMI thread, every auto_tick ~250 ms). Issue 47: with AA on screen the reverse
+ * camera came up zoomed (geometry_hold put the AA rectangles back over the camera's), without
+ * its side menus (cid 256 at alpha 0), and R -> D sometimes ended black with a frozen CIC (the
+ * focus loss closed the AA display while the camera owned the sink). Issue 31: after reverse
+ * the CIC stayed in its menu. The idea follows a third-party CarPlay plugin (2026.12.9), which
+ * hands the picture back while HmiMain shows cid 28 for its own camera.
+ * HmiMain's camera / PDC video sets the DVD sink source to something else than ours (8):
+ *  - view on screen: no geometry corrections, CIC menu and layer 26 alpha back to HmiMain's,
+ *    no IBA step on the sink (iba_do waits), focus events held back;
+ *  - view gone, source 8 again: our geometry and the fade-in are applied again (AA picture back);
+ *  - view gone, source left at 0: the display is closed normally and started again. */
+static void geo_reset();
+static void cam_tick() {
+    long now = mono_ms();
+    int cur = -1;
+    if ((g_iba_layer || g_iba_source_changed) && g_iba_sink) {
+        typedef int (*Valid)(void*); typedef int (*Get)(void*, int*);
+        void* src = iba_off(g_iba_sink, 0xc80);
+        if (!((Valid)iba_a(0x08d1ae64UL))(src) || !((Get)iba_a(0x08ce4890UL))(src, &cur)) cur = -1;
+    }
+    static int last = -2;
+    if (cur != last) { last = cur; alog_val("camera guard: sink source", cur); }   /* car test: which source the camera uses */
+    typedef void (*SetAlpha)(void*, unsigned, unsigned);
+    if (cur > 0 && cur != 8 && !g_cam_view) {
+        g_cam_view = 1; g_cam_gone_ms = 0;
+        alog_val("camera guard: view on screen, sink source", cur);
+        if (g_focus_hold_ms) { g_focus_hold_ms = 0; alog("camera guard: held focus event dropped"); }
+        menu_restore();
+        if (g_iba_layer && g_iba_mgr) ((SetAlpha)(*(unsigned long**)g_iba_mgr)[14])(g_iba_mgr, 26, g_iba_alpha);
+    } else if (g_cam_view && cur >= 0 && (cur == 0 || cur == 8)) {
+        g_cam_view = 0; g_cam_gone_ms = now;
+        alog_val("camera guard: view gone, sink source", cur);
+        if (cur == 8 && g_iba_layer) {
+            geo_reset();                                     /* our rectangles again, fade-in again */
+            if (g_iba_mgr) ((SetAlpha)(*(unsigned long**)g_iba_mgr)[14])(g_iba_mgr, 26, 0);
+            if (screen_mode() != MODE_NORMAL) menu_hide_for_video();
+        } else if (g_live_disp) {
+            alog("camera guard: video source not given back -> display closed and started again");
+            g_live_user = 0; g_cam_resume = 1;
+        }
+    }
+    if (g_focus_hold_ms && !g_cam_view && (unsigned long)(now - g_focus_hold_ms) >= 1500UL) {
+        g_focus_hold_ms = 0;
+        if (g_live_disp) { g_live_user = 0; g_focus_left = 1; alog("focus lost -> leave AA display"); }
+    }
+    /* g_cam_resume: aa_poll_thread starts the display again once the close has finished */
+}
 /* Geometry hold + fade-in (HMI thread, every auto_tick ~250 ms while the layer is on).
  * Car finding: right after StartVideo the DVD service sets the sink rectangles back to
  * its own PAL window, sometimes several times during the first second ("full screen for
@@ -751,6 +810,10 @@ static void menu_restore() {
  * is made visible after 4 ticks without a correction, at the latest after 12 ticks. */
 static short g_geo_seen[2][4];
 static int g_geo_stable = 0, g_geo_ticks = 0, g_geo_visible = 0;
+static void geo_reset() {
+    for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j) g_geo_seen[i][j] = 0;
+    g_geo_stable = g_geo_ticks = g_geo_visible = 0;
+}
 static void geo_read(short r[2][4]) {
     for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j)
         r[i][j] = ((short*)iba_off(g_iba_sink, (i ? 0xbfc : 0xb78) + 124))[j];
@@ -761,6 +824,7 @@ static void geometry_hold(bmw::PluginApp* app) {
         g_geo_stable = g_geo_ticks = g_geo_visible = 0;
         return;
     }
+    if (g_cam_view) return;              /* the camera's own rectangles: never "corrected" (issue 47) */
     short cur[2][4]; geo_read(cur);
     int changed = 0;
     for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j) if (cur[i][j] != g_geo_seen[i][j]) changed = 1;
@@ -778,6 +842,7 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
     if (pthread_self() != g_iba_tid) { iba_ui(app, "Action outside the HMI thread"); return; }
     if (!g_iba.ready) { if (!stopping) iba_check(app); return; }
     if (g_iba_suspended) { iba_ui(app, "Callback outside the HMI thread"); return; }
+    if (g_cam_view) return;              /* camera guard: the sink is HmiMain's until the view is gone */
     g_iba.expire(mono_ms());
     if (stopping) g_iba.stopping = 1;
     IbaOp op = g_iba.next();
@@ -1186,10 +1251,15 @@ static void auto_tick(bmw::PluginApp* app) {
         else if (command == 4) g_auto_player.stop(b, now);
         g_auto_player.tick(b, now);
     }
+    cam_tick();
     menu_hold(mono_ms());
     geometry_hold(app);
     pthread_mutex_lock(g_auto_mtx);
-    g_auto_need_tick = !g_auto_abort && g_auto_player.active();
+    /* Also keep ticking while a focus loss is held or the camera view is on: cam_tick()
+       applies the one and watches the other. Car test: once the display was running the
+       ticks stopped, the held MENU focus loss was never applied and AA stayed black until
+       the session ended. */
+    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || g_focus_hold_ms || g_cam_view);
     pthread_mutex_unlock(g_auto_mtx);
 }
 static void* auto_worker(void*) {
@@ -1308,6 +1378,15 @@ static void* aa_poll_thread(void*) {
         sleep(1);
         status_show(app, snap(g_aa_status(), st, sizeof st));
         int proj = g_aa_proj ? g_aa_proj() : 1;
+        if (g_cam_resume && !live_req && !g_live_disp && !g_iba_layer && !g_iba_source_changed && !g_iba.owns_resources()) {
+            g_cam_resume = 0; g_live_user = 1; g_focus_left = 0; alog("camera guard: AA display started again");
+        }
+        /* Safety net for the held MENU focus loss: if no HMI tick applied it within 3 s
+           (cam_tick() normally does at 1.5 s), leave the AA display from here. */
+        if (g_focus_hold_ms && !g_cam_view && (unsigned long)(mono_ms() - g_focus_hold_ms) >= 3000UL) {
+            g_focus_hold_ms = 0;
+            if (g_live_disp) { g_live_user = 0; g_focus_left = 1; alog("focus lost -> leave AA display (poll thread)"); }
+        }
         int want = g_live_user && proj;
         if (want && !live_req && live_video_ready()) {
             live_req = 1; alog("AA video -> start display"); auto_request(1);
