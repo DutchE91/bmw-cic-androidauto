@@ -1,7 +1,7 @@
 /* dspload: helper for the DM642 video DSP and the installer.
  *
- *   dspload patch <out>        read the car's own DSP image, check it is the known
- *                              version, write a copy with the 800-px patch to <out>
+ *   dspload patch <out>        read the car's own DSP image, check it is a known
+ *                              version (C1A or C13), write a patched copy to <out>
  *   dspload on <patched>       pathmgr_symlink(patched -> original) + DSP reboot
  *   dspload off                remove the link + DSP reboot (stock image)
  *   dspload linked <patched>   exit 0 if the link is active
@@ -12,14 +12,19 @@
  * image; flash is never modified. dev-dspipc reloads the firmware from its stored
  * filename= on DSPIPC_REBOOT, so the link redirects it to the patched copy.
  *
- * DSP patch (dvd_dm642.bin, 2363004 bytes, TI boot table, big-endian words):
- *   file 0x094518: 0x02016829 -> 0x02019029  vddSetupDecoder width check 720 -> 800
- *                                            (C64x "mvk 0x2d0,a4" at 0x81f147e4)
- *   file 0x1ddcfc: 0x02801728 -> 0x028019a8  H.264 SPS pic_width_in_mbs limit 46 -> 51
- *                                            (C64x "mvk 0x2e,a5" at 0x819527ec)
- *   file 0x09ba68: 0x000c0275 -> 0x00000001  late-frame skip counter: the store
- *                                            "stw A0,*A3" at 0x81f1bd34 becomes a NOP
+ * DSP patch (dvd_dm642.bin, TI boot table, big-endian words). Known images, told
+ * apart by size and checked word by word before anything is written:
+ *   C1A  2363004 bytes  (E9x, 9283417A)
+ *   C13  2356132 bytes  (2356132-20100420)
+ * Same patches in both, at the image's own file offsets (C1A addresses shown):
+ *   vddSetupDecoder width check 720 -> 800   C64x "mvk 0x2d0,a4" at 0x81f147e4
+ *   H.264 SPS pic_width_in_mbs limit 46 -> 51 C64x "mvk 0x2e,a5" at 0x819527ec
+ *   late-frame skip counter: the store "stw A0,*A3" at 0x81f1bd34 becomes a NOP
  *                                            (p-bit kept, so the execute packet is unchanged)
+ *   AVPipeReady at 0x81f18d94: 7 words of tools/dsp/avpipe_ready.asm (assembled with
+ *     TI cgt 7.4.24): ready = (first video PTS at 0x81908d68 != -1). The reference
+ *     clock starts with video only, so cicaalive sends no silent AAC track any more
+ *     (before: no clock until the video ES buffer was full, ~30 s of lag).
  *
  * Why the third patch: after one late frame the DVD firmware computes how many
  * frames it is behind and then silently drops that many following frames (it saw
@@ -44,14 +49,30 @@
 #define ORIG AAP_DSP_ORIG
 #define DEV  "/dev/dspipc/dm642.0/ctrl"   /* libdspipc opens "%s/ctrl" O_RDWR */
 #define DSPIPC_REBOOT 0x8004050c
-#define IMG_SIZE 2363004L
 
-static const struct { long off; unsigned old_w, new_w; } kPatch[] = {
-    { 0x094518L, 0x02016829u, 0x02019029u },
-    { 0x1ddcfcL, 0x02801728u, 0x028019a8u },
+struct Word { long off; unsigned old_w, new_w; };
+/* tools/dsp/avpipe_ready.asm */
+#define AVPIPE(o, w0, w1, w2, w3, w4, w5, w6) \
+    { (o) + 0x00, w0, 0x01c6b428u }, { (o) + 0x04, w1, 0x01c0c868u }, { (o) + 0x08, w2, 0x020c0264u }, \
+    { (o) + 0x0c, w3, 0x000c0362u }, { (o) + 0x10, w4, 0x00004000u }, { (o) + 0x14, w5, 0x0093ea58u }, \
+    { (o) + 0x18, w6, 0x02042dd8u }
+static const struct Word kC1A[] = {
+    { 0x094518L, 0x02016829u, 0x02019029u },   /* width 720 -> 800 */
+    { 0x1ddcfcL, 0x02801728u, 0x028019a8u },   /* SPS width in MBs 46 -> 51 */
     { 0x09ba68L, 0x000c0275u, 0x00000001u },   /* no frame dropping after a late frame */
+    AVPIPE(0x098ac8L, 0x0219de28u, 0x02ef2029u, 0x02e9122au, 0x01c66c29u, 0x073e14f5u, 0x02466e2bu, 0x0fbc1fd8u),
 };
-#define NPATCH ((int)(sizeof kPatch / sizeof kPatch[0]))
+static const struct Word kC13[] = {
+    { 0x0996f8L, 0x02016829u, 0x02019029u },
+    { 0x1dc2c4L, 0x02801728u, 0x028019a8u },
+    { 0x095db8L, 0x00140274u, 0x00000000u },   /* p-bit 0 here */
+    AVPIPE(0x092ee8L, 0x0216de28u, 0x02ec2029u, 0x02e2c22au, 0x01c36c29u, 0x073e14f5u, 0x02436e2bu, 0x0fbc1fd8u),
+};
+#define N(a) ((int)(sizeof a / sizeof a[0]))
+static const struct { const char *name; long size; const struct Word *w; int n; } kImage[] = {
+    { "C1A", 2363004L, kC1A, N(kC1A) },
+    { "C13", 2356132L, kC13, N(kC13) },
+};
 
 static int dsp_reboot(void)
 {
@@ -113,11 +134,12 @@ static void put_be32(unsigned char *p, unsigned v) { p[0] = v >> 24; p[1] = v >>
 
 static int patch(const char *out)
 {
-    unsigned char *img; long n; int fd, i; char tmp[256];
+    unsigned char *img; long n; int fd, i, k = -1; char tmp[256];
     fd = open(ORIG, O_RDONLY);
     if (fd < 0) { printf("PATCH open %s err=%d\n", ORIG, errno); return 1; }
     n = lseek(fd, 0, SEEK_END); lseek(fd, 0, SEEK_SET);
-    if (n != IMG_SIZE) { printf("PATCH unknown DSP image size %ld (want %ld)\n", n, IMG_SIZE); close(fd); return 1; }
+    for (i = 0; i < N(kImage); i++) if (n == kImage[i].size) k = i;
+    if (k < 0) { printf("PATCH unknown DSP image size %ld\n", n); close(fd); return 1; }
     img = malloc(n);
     if (!img) { printf("PATCH malloc %ld failed\n", n); close(fd); return 1; }
     {
@@ -125,12 +147,13 @@ static int patch(const char *out)
         if (got != n) { printf("PATCH read failed got=%ld want=%ld err=%d\n", got, n, errno); close(fd); free(img); return 1; }
     }
     close(fd);
-    for (i = 0; i < NPATCH; i++) {
-        unsigned w = be32(img + kPatch[i].off);
-        if (w == kPatch[i].new_w) continue;          /* already patched (source was an older patched copy) */
-        if (w != kPatch[i].old_w) { printf("PATCH unknown DSP image (0x%lx = 0x%08x)\n", kPatch[i].off, w); free(img); return 1; }
-        put_be32(img + kPatch[i].off, kPatch[i].new_w);
+    for (i = 0; i < kImage[k].n; i++) {               /* check every word first: all or nothing */
+        const struct Word *p = &kImage[k].w[i];
+        unsigned w = be32(img + p->off);
+        if (w != p->old_w && w != p->new_w) { printf("PATCH unknown %s DSP image (0x%lx = 0x%08x)\n", kImage[k].name, p->off, w); free(img); return 1; }
     }
+    for (i = 0; i < kImage[k].n; i++) put_be32(img + kImage[k].w[i].off, kImage[k].w[i].new_w);
+    printf("PATCH image %s\n", kImage[k].name);
     /* Written in place: /tmp on the CIC is shmem, where rename() fails with
        EXDEV (err=18). The installer verifies and atomically installs the result. */
     (void)tmp;
