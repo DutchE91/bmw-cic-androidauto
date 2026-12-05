@@ -205,6 +205,30 @@ static void backlog_watch(const unsigned char *b, unsigned n)
     lg("BACKLOG %d us", (int)delay);
 }
 
+/* Decode-error watch (issue 26: "melting" picture until a full-screen change). AA sends
+ * only P frames after its first IDR. When the DSP decoder hits a broken or missing
+ * reference ("Video Decode Error=0x...: ..." / "Video Decoding Error") or drops data before decoding (avSync
+ * "Skip frame (n bytes)", "Discard n Bytes", "Frame Build skipped", stream error on the
+ * NAL size), it keeps decoding from the damaged picture and the error smears until the
+ * next IDR, which the phone only sends when asked. So such a message asks for a fresh IDR
+ * at once (at most every 1.5 s, not while a resync is draining). "skip frame at output"
+ * is a display skip after decoding and does not break references. The messages are
+ * DSP debug output and the level drops to 1 with logs OFF (live.inc): dspload patches
+ * the image so that "Video Decode Error=" is printed at level 1 (was 10, C1A and C13);
+ * the other messages only arrive with logs ON. */
+static uint32_t g_err_idr_at; static unsigned long g_err_idr;
+static void decode_error_watch(const char *txt)
+{
+    uint32_t now;
+    if (!strstr(txt, "Video Decode Error=") && !strstr(txt, "Video Decoding Error") && !strstr(txt, "avSync: Skip frame (") && !strstr(txt, "Discard ") &&
+        !strstr(txt, "Frame Build skipped") && !strstr(txt, "Stream Error Nal")) return;
+    now = (uint32_t)now_us();
+    if (!g_clk || !g_ring || g_drain_since || (g_err_idr && now - g_err_idr_at < 1500000u)) return;
+    g_err_idr_at = now; g_err_idr++;
+    g_ring->want_idr = 1;
+    lg("DECODE ERROR -> IDR request %lu", g_err_idr);
+}
+
 static void mq_drain(void)
 {
     for (;;) {
@@ -221,6 +245,7 @@ static void mq_drain(void)
             g_clk_us = now_us(); g_clk = 1; lg("CLOCK STARTED (DSP pipe ready) -> live PTS");
         }
         if (!g_afull && strstr(txt, "Audio Pipe ES buffer is Full")) { g_afull = 1; lg("AUDIO PIPE FULL seen"); }
+        decode_error_watch(txt);
         if (n > 6 && b[6] == 0xe7 && type == 1) backlog_watch(b, n);
         if (n > 6 && b[6] == 0xe7 && type == 3) lg("DSP AVP_EVENT_ERROR code=%u", (unsigned)code);
         else if (n > 6 && b[6] == 0xe7 && type == 4) lg("DSP AVP_EVENT_STARTED");

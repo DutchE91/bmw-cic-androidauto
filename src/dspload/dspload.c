@@ -60,12 +60,14 @@ static const struct Word kC1A[] = {
     { 0x094518L, 0x02016829u, 0x02019029u },   /* width 720 -> 800 */
     { 0x1ddcfcL, 0x02801728u, 0x028019a8u },   /* SPS width in MBs 46 -> 51 */
     { 0x09ba68L, 0x000c0275u, 0x00000001u },   /* no frame dropping after a late frame */
+    { 0x0968e8L, 0x0228a358u, 0x0204a358u },   /* "Video Decode Error=" printed at level 1, not 10 */
     AVPIPE(0x098ac8L, 0x0219de28u, 0x02ef2029u, 0x02e9122au, 0x01c66c29u, 0x073e14f5u, 0x02466e2bu, 0x0fbc1fd8u),
 };
 static const struct Word kC13[] = {
     { 0x0996f8L, 0x02016829u, 0x02019029u },
     { 0x1dc2c4L, 0x02801728u, 0x028019a8u },
     { 0x095db8L, 0x00140274u, 0x00000000u },   /* p-bit 0 here */
+    { 0x09b67cL, 0x0228a358u, 0x0204a358u },
     AVPIPE(0x092ee8L, 0x0216de28u, 0x02ec2029u, 0x02e2c22au, 0x01c36c29u, 0x073e14f5u, 0x02436e2bu, 0x0fbc1fd8u),
 };
 #define N(a) ((int)(sizeof a / sizeof a[0]))
