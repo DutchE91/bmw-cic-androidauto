@@ -125,7 +125,8 @@ static volatile uint64_t g_clk_us;
  *    one short flicker when it triggers.
  * Delay = time since clock start - PTS of the frame the DSP just shows. The DSP time
  * update message (0xe7, type 1) carries that PTS at offset 20 in 45 kHz ticks.
- * Resync itself (main loop, live.inc): header again + wait for IDR, but the IDR is only
+ * Resync itself (main loop, live.inc): skip frames until an IDR (no new header, so the
+ * decoder keeps the last picture instead of going black), but the IDR is only
  * requested once all frames sent before the resync have been shown (g_drain_since),
  * otherwise the new IDR queues up behind the old backlog. Fallback after 2.7/2.8 s.
  * NOTE: with logs OFF the DSP debug level drops to 1 after 1 s (see live.inc). The

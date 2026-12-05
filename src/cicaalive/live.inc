@@ -223,11 +223,16 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         if (getppid() != parent) { lg("parent gone -> exit"); break; }
         rp = r->rpos; wp = r->wpos; now = now_us();
         if (g_resync) {                    /* fresh start / backlog watchdog (cicaalive.c) */
-            /* Header again and skip frames until an IDR, but do NOT ask for the IDR yet:
-               backlog_watch() requests it once the DSP has shown everything sent before
-               now, so the IDR does not queue up behind the old backlog. Fallback: the
-               periodic re-request below fires 2.8 s from now. */
-            g_resync = 0; cfg_gen = 0; waiting_idr = 1;
+            /* Skip frames until an IDR, but do NOT ask for the IDR yet: backlog_watch()
+               requests it once the DSP has shown everything sent before now, so the IDR
+               does not queue up behind the old backlog. Fallback: the periodic re-request
+               below fires 2.8 s from now.
+               The header is NOT sent again: a new header makes the DSP configure its
+               decoder again ("processProperty: Video FourCC"), and the screen goes black
+               until the IDR (issue 45 log: 3.6 s). Without it the decoder stays, the last
+               picture stays on screen while frames are skipped, and the IDR continues
+               from there. A real SPS/PPS change still sends the header (cfg_gen). */
+            g_resync = 0; waiting_idr = 1;
             last_idr_req = now - 200000u;
             g_drain_since = (uint32_t)now ? (uint32_t)now : 1u;
             lg("RESYNC: drain backlog, IDR request delayed");
