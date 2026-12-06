@@ -272,11 +272,12 @@ def build_aargb(t, b):
     (d / 'obj').mkdir(exist_ok=True)
     c6('cl6x', opts + ['-O3', '--gcc', '-DNDEBUG', '--no_warnings', '-fr' + 'obj'] + inc + ['-c'] + avc)
     own = []
-    for f in ('aargb/aargb.c', 'aavc/aavc_dsp.c', 'aavc/aavc_arch.c', 'aavc/aavc_ithread.c', 'aavc/aavc_stack.asm'):
+    for f in ('aargb/aargb.c', 'aavc/aavc_dsp.c', 'aavc/aavc_arch.c', 'aavc/aavc_ithread.c', 'aavc/aavc_stack.asm',
+              'aavc/c64x/aavc_c64x_inter.c'):
         shutil.copyfile(SRC / f, d / Path(f).name)
         own.append(Path(f).name)
     shutil.copyfile(SRC / 'aargb/aargb.cmd', d / 'aargb.cmd')
-    c6('cl6x', opts + ['-O2', '-ms0', '--gcc', '--display_error_number', '-fr' + 'obj'] + inc + ['-c'] + own)
+    c6('cl6x', opts + ['-O2', '-ms0', '--gcc', '-DAAVC_C64X', '--display_error_number', '-fr' + 'obj'] + inc + ['-c'] + own)
     objs = sorted(str(p.relative_to(d)) for p in (d / 'obj').glob('*.obj'))
     c6('lnk6x', ['--abi=coffabi', '-q', '-o', 'aargb.out', '-m', 'aargb.map'] + objs +
        [str(root / 'lib' / 'rts6400.lib'), 'aargb.cmd'])

@@ -20,6 +20,9 @@ def default_libavc():
 
 
 ap.add_argument('--libavc', default=os.environ.get('LIBAVC_DIR') or default_libavc())
+ap.add_argument('--cflags', default='', help='extra gcc flags, e.g. "-pg" for gprof')
+ap.add_argument('--c64x', action='store_true', help='use our C64x kernels (intrinsics emulated)')
+ap.add_argument('--test', action='store_true', help='build and run c64x_test (kernels vs generic)')
 ap.add_argument('--out', default=str(ROOT / 'out/aavc_host.exe'))
 a = ap.parse_args()
 L = Path(a.libavc)
@@ -29,10 +32,20 @@ L = patched_libavc(L, Path(a.out).parent / 'libavc_patched')
 src = [p for d in ('common', 'decoder') for p in sorted((L / d).glob('*.c')) if p.name not in SKIP]
 src += [ROOT / 'src/aavc/aavc_arch.c', ROOT / 'src/aavc/aavc_ithread.c']
 Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+c64 = sorted(str(p) for p in (ROOT / 'src/aavc/c64x').glob('aavc_c64x_*.c'))
 inc = ['-I', str(L / 'common/x86'), '-I', str(L / 'common'), '-I', str(L / 'decoder'), '-I', str(ROOT / 'src/aavc')]
+if a.test:
+    exe = str(Path(a.out).with_name('c64x_test.exe'))
+    subprocess.run(['gcc', '-O2', '-g', '-w'] + inc + ['-I', str(ROOT / 'src/aavc/c64x'), '-o', exe,
+                    str(L / 'common/ih264_inter_pred_filters.c'), str(ROOT / 'tools/aavc_host/c64x_test.c')] + c64,
+                   check=True)
+    sys.exit(subprocess.run([exe]).returncode)
+if a.c64x:
+    src += [Path(p) for p in c64]
+    inc += ['-DAAVC_C64X', '-idirafter', str(ROOT / 'src/aavc/c64x')]
 for main, out, extra in (('tools/aavc_host/aavc_host.c', a.out, []),
                          ('tools/aavc_host/aavc_dsp_host.c', str(Path(a.out).with_name('aavc_dsp_host.exe')),
                           ['-DAAVC_HOST', str(ROOT / 'src/aavc/aavc_dsp.c')])):
-    subprocess.run(['gcc', '-O2', '-g', '-w'] + inc + ['-o', out] + extra + [str(s) for s in src] + [str(ROOT / main)],
+    subprocess.run(['gcc', '-O2', '-g', '-w'] + a.cflags.split() + inc + ['-o', out] + extra + [str(s) for s in src] + [str(ROOT / main)],
                    check=True)
     print('built', out)

@@ -371,3 +371,15 @@ Our generic libavc build uses almost no C64x packed arithmetic (dis6x counts: ad
 mpyu4 13, packl4 22, dotpu4 4) and runs everything from SDRAM. The BMW decoder already loads
 the DSP to ~67 % at 800x480. So: profile, rewrite the heaviest libavc kernels with C64x intrinsics (own code,
 selected through aavc_arch.c, each checked byte-exact on the PC), then hot code/tables in L2.
+
+#### C64x kernels: first two (inter-prediction)
+PC profile (tools/aavc_host/sampler.c + profile.py; gprof gets no samples on mingw), 800x480
+stream, 1384 frames: inter_pred_chroma 24 %, inter_pred_luma_copy 9 %, fmt_conv_420sp_to_420p
+5 %, then deblocking, CAVLC and boundary strength spread at 1-2 % each.
+- `src/aavc/c64x/aavc_c64x_inter.c`: chroma bilinear (4 output bytes per step with MPYU4,
+  16-bit lanes) and luma copy (64-bit loads/stores). Selected in aavc_arch.c with AAVC_C64X
+  (always on in the DSP build).
+- `aavc_c64x_intrin.h`: the intrinsics in plain C on the PC.
+- Check: `python tools/aavc_host/build_host.py --test` (206600 cases, byte-exact) and
+  `--c64x` full decode: same checksums as generic (213fea48 800x480, 708e9351 720x270).
+Not yet measured on the DSP. Next: fmt_conv, deblocking, luma qpel filters, iquant/itrans.
