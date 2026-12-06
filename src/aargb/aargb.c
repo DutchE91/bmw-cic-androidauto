@@ -47,9 +47,14 @@ const uint32_t aa_hdr[8] = {
     (uint32_t)aa_process,           /* entry for the process() slot */
     0,                              /* original process(), written by dspload */
     0,                              /* 0 at load: state not zeroed yet */
-    0, 0, 0
+    0,                              /* the image's log(level, fmt, ...), written by dspload */
+    0, 0
 };
 #define HDR ((volatile uint32_t *)aa_hdr)
+
+/* lines in the DSP debug log (cicaalive.log "DSP(e7..."), level 10 like CreateDecoder's */
+typedef int (*LogFn)(int, const char *, ...);
+#define DLOG(...) do { LogFn lf_ = (LogFn)HDR[5]; if (lf_) lf_(10, __VA_ARGS__); } while (0)
 
 #define MAXW     1280u                     /* widest picture sent */
 #define ROWS     8u                        /* rows converted per PCI batch */
@@ -140,8 +145,10 @@ static int parse_cfg(const uint8_t *p, const uint8_t *end)
         }
         v[i] = x;
     }
-    if (v[1] < 64 || v[1] > MAXW || v[2] < 64 || v[2] > 720 || (v[1] & 1) || v[5] != 3) return 0;
+    if (v[1] < 64 || v[1] > MAXW || v[2] < 64 || v[2] > 720 || (v[1] & 1) || v[5] < 1 || v[5] > 3) return 0;
     if ((v[6] | v[7] | v[8] | v[9] | v[11]) & 3) return 0;
+    for (i = 0; i < (int)v[5]; i++) if (!v[7 + i]) return 0;   /* never a PCI write to bus 0 */
+    if (!v[6]) return 0;
     cfg.session = v[0]; cfg.w = v[1]; cfg.h = v[2]; cfg.pitch_over = v[3]; cfg.fmt_over = v[4];
     cfg.nbuf = v[5]; cfg.status_bus = v[6];
     cfg.buf_bus[0] = v[7]; cfg.buf_bus[1] = v[8]; cfg.buf_bus[2] = v[9];
@@ -167,6 +174,7 @@ static int parse_sps_pps(const uint8_t *p, const uint8_t *end)
         b[i] = (uint8_t)(hi << 4 | lo);
         p += 2;
     }
+    if (!st[S_AVC_SPS]) DLOG("AARG SPS/PPS %d bytes", n);
     aavc_set_sps_pps(b, n);
     st[S_AVC_SPS]++;
     return 1;
@@ -184,7 +192,12 @@ static void scan_sei(const uint8_t *p, uint32_t n)
         for (k = 2; k < 16 && p[k] == kUuid[k]; k++) ;
         if (k < 16) continue;
         if (parse_cfg(p + 16, end)) {
-            if (!have_cfg || st[S_SESSION] != cfg.session) st[S_SEQ] = 0;
+            if (!have_cfg || st[S_SESSION] != cfg.session) {
+                st[S_SEQ] = 0;
+                DLOG("AARG cfg session %x %dx%d flags %d status %x buf %x %x %x pitch %d",
+                     cfg.session, cfg.w, cfg.h, cfg.flags, cfg.status_bus, cfg.buf_bus[0], cfg.buf_bus[1],
+                     cfg.buf_bus[2], cfg.dst_pitch);
+            }
             have_cfg = 1;
             st[S_SESSION] = cfg.session;
             st[S_CFGS]++;
@@ -208,6 +221,7 @@ static uint32_t luma_pitch(uint32_t ysz)
 }
 
 static uint32_t buf_index;
+static int32_t last_state;
 
 /* planes -> UYVY, ROWS rows at a time, PCI-written to the next VRAM buffer. The picture is
  * cropped to cfg.w x cfg.h, centred when the decoded picture is larger. */
@@ -221,7 +235,7 @@ static void send_planes(const uint8_t *Y, const uint8_t *U, const uint8_t *V, ui
     if (hgt > ph) hgt = ph;
     x0 = ((pw - w) >> 1) & ~1u;
     y0 = ((ph - hgt) >> 1) & ~1u;
-    buf_index = buf_index >= 2 ? 0 : buf_index + 1;
+    buf_index = buf_index + 1 >= cfg.nbuf ? 0 : buf_index + 1;
     dst = cfg.buf_bus[buf_index];
     for (y = 0; y < hgt && !rc; y += r) {
         uint32_t *d32 = rowbuf, k;
@@ -242,7 +256,12 @@ static void send_planes(const uint8_t *Y, const uint8_t *U, const uint8_t *V, ui
                 rc = pci_write((uint8_t *)rowbuf + k * w * 2u, dst + (y + k) * cfg.dst_pitch, w * 2u);
     }
     st[S_SEND_US] = (aavc_ticks() - t0) * 8u / 600u;
-    if (rc) { st[S_PCIERR]++; return; }
+    if (rc) {
+        if (!st[S_PCIERR]) DLOG("AARG PCI write failed rc %d PCIIS %x dst %x", rc, st[S_PCIIS], dst);
+        st[S_PCIERR]++;
+        return;
+    }
+    if (!st[S_SEQ]) DLOG("AARG first picture to VRAM %x (%dx%d, %d us)", dst, w, hgt, st[S_SEND_US]);
     st[S_BUF] = buf_index;
     st[S_SEQ]++;
 }
@@ -317,7 +336,14 @@ int32_t aa_process(void *h, BufDesc *in, BufDesc *out, int32_t *inArgs, int32_t 
         for (z = st; z < st + 32; z++) *z = 0;
         have_cfg = 0;
         buf_index = 0;
+        last_state = 0;
         HDR[4] = 1;
+        DLOG("AARG v2 first call: libavc block, log %x", HDR[5]);
+    }
+    if (ok_in && st[S_CALLS] < 3) {
+        const uint8_t *b = in->bufs[0];
+        DLOG("AARG in %d: bytes %d size %d: %x %x %x %x %x %x %x %x", st[S_CALLS], inArgs[1], in->bufSizes[0],
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
     }
     if (ok_in) scan_sei(in->bufs[0], (uint32_t)in->bufSizes[0]);
     if (ok_in && have_cfg && (cfg.flags & F_AVC) && aavc_st.state >= 0)
@@ -331,6 +357,16 @@ int32_t aa_process(void *h, BufDesc *in, BufDesc *out, int32_t *inArgs, int32_t 
     }
     st[S_CALLS]++;
     st[S_RC] = (uint32_t)rc;
+    if (aavc_st.state != last_state) {
+        last_state = aavc_st.state;
+        DLOG("AARG avc state %d err %x size %dx%d arena %d", aavc_st.state, aavc_st.err, aavc_st.wd, aavc_st.ht,
+             aavc_st.arena_peak);
+    }
+    if (st[S_CALLS] % 300u == 1u)
+        DLOG("AARG calls %d cfg %d avc %d pics %d bad %d us avg %d max %d send %d seq %d pcierr %d",
+             st[S_CALLS], have_cfg, aavc_st.calls, aavc_st.pictures, aavc_st.bad_input,
+             aavc_st.calls ? aavc_st.sum_ticks / aavc_st.calls * 8u / 600u : 0, aavc_st.max_ticks * 8u / 600u,
+             st[S_SEND_US], st[S_SEQ], st[S_PCIERR]);
     if (have_cfg) send_status();
     return rc;
 }

@@ -72,9 +72,11 @@ static const struct Word kC13[] = {
     { 0x09b67cL, 0x0228a358u, 0x0204a358u },
 };
 #define N(a) ((int)(sizeof a / sizeof a[0]))
-static const struct { const char *name; long size; const struct Word *w; int n; long proc_off; unsigned proc_old; } kImage[] = {
-    { "C1A", 2363004L, kC1A, N(kC1A), 0x136310L, 0x8197d760u },
-    { "C13", 2356132L, kC13, N(kC13), 0x134ed0L, 0x8197cfe0u },
+/* log_fn: the image's debug print, log(level, fmt, ...) as CreateDecoder uses it (C1A
+ * 0x81f139ac..); 0 = not known (the DSP block then prints nothing) */
+static const struct { const char *name; long size; const struct Word *w; int n; long proc_off; unsigned proc_old, log_fn; } kImage[] = {
+    { "C1A", 2363004L, kC1A, N(kC1A), 0x136310L, 0x8197d760u, 0x81f97f80u },
+    { "C13", 2356132L, kC13, N(kC13), 0x134ed0L, 0x8197cfe0u, 0 },
 };
 #define AARGB_BASE 0x819f7000u
 #define AARGB_MAX   0x89000L        /* block up to libavc's arena at 0x81a80000 (aargb.cmd) */
@@ -165,6 +167,8 @@ static unsigned char *add_aargb(unsigned char *img, long *pn, int k, const char 
     if (be32(img + kImage[k].proc_off) != kImage[k].proc_old) { printf("PATCH process() slot 0x%08x unexpected\n", be32(img + kImage[k].proc_off)); free(blk); return NULL; }
     blk[12] = (unsigned char)kImage[k].proc_old; blk[13] = (unsigned char)(kImage[k].proc_old >> 8);
     blk[14] = (unsigned char)(kImage[k].proc_old >> 16); blk[15] = (unsigned char)(kImage[k].proc_old >> 24);
+    blk[20] = (unsigned char)kImage[k].log_fn; blk[21] = (unsigned char)(kImage[k].log_fn >> 8);
+    blk[22] = (unsigned char)(kImage[k].log_fn >> 16); blk[23] = (unsigned char)(kImage[k].log_fn >> 24);
     out = malloc(n + 8 + bn);
     if (!out) { printf("PATCH malloc failed\n"); free(blk); return NULL; }
     memcpy(out, img, term);
@@ -181,14 +185,41 @@ static unsigned char *add_aargb(unsigned char *img, long *pn, int k, const char 
     return out;
 }
 
+/* ORIG already links to an image with our block (reinstall): take the block section out and
+ * put the original process() back. Returns the image index, or -1. */
+static int strip_aargb(unsigned char *img, long *pn)
+{
+    long o = 4, n = *pn;
+    int i;
+    while (o + 8 <= n) {
+        unsigned sn = be32(img + o), sa = be32(img + o + 4);
+        long len = 8 + ((sn + 3) & ~3L);
+        if (sn == 0 || o + len > n) break;
+        if (sa == AARGB_BASE && sn >= 32 && be32(img + o + 8) == 0x47524141u) {   /* header word 0, "AARG" */
+            unsigned entry = be32(img + o + 16), orig = be32(img + o + 20);
+            memmove(img + o, img + o + len, n - o - len);
+            n -= len;
+            for (i = 0; i < N(kImage); i++)
+                if (n == kImage[i].size && orig == kImage[i].proc_old && be32(img + kImage[i].proc_off) == entry) {
+                    put_be32(img + kImage[i].proc_off, orig);
+                    *pn = n;
+                    printf("PATCH old aargb block removed (%u bytes), process() back to 0x%08x\n", sn, orig);
+                    return i;
+                }
+            return -1;
+        }
+        o += len;
+    }
+    return -1;
+}
+
 static int patch(const char *out, const char *aargb)
 {
     unsigned char *img; long n; int fd, i, k = -1; char tmp[256];
     fd = open(ORIG, O_RDONLY);
     if (fd < 0) { printf("PATCH open %s err=%d\n", ORIG, errno); return 1; }
     n = lseek(fd, 0, SEEK_END); lseek(fd, 0, SEEK_SET);
-    for (i = 0; i < N(kImage); i++) if (n == kImage[i].size) k = i;
-    if (k < 0) { printf("PATCH unknown DSP image size %ld\n", n); close(fd); return 1; }
+    if (n <= 0 || n > 0x400000L) { printf("PATCH unknown DSP image size %ld\n", n); close(fd); return 1; }
     img = malloc(n);
     if (!img) { printf("PATCH malloc %ld failed\n", n); close(fd); return 1; }
     {
@@ -196,6 +227,9 @@ static int patch(const char *out, const char *aargb)
         if (got != n) { printf("PATCH read failed got=%ld want=%ld err=%d\n", got, n, errno); close(fd); free(img); return 1; }
     }
     close(fd);
+    for (i = 0; i < N(kImage); i++) if (n == kImage[i].size) k = i;
+    if (k < 0) k = strip_aargb(img, &n);   /* ORIG may already be our image (symlink) */
+    if (k < 0) { printf("PATCH unknown DSP image size %ld\n", n); free(img); return 1; }
     for (i = 0; i < kImage[k].n; i++) {               /* check every word first: all or nothing */
         const struct Word *p = &kImage[k].w[i];
         unsigned w = be32(img + p->off);

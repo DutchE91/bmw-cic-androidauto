@@ -67,6 +67,7 @@ static struct {
     uint32_t saved_l1m, saved_l1da, saved_l1da2;
     unsigned char sei[512]; uint32_t sei_n;
     int avc;
+    unsigned nbuf;                  /* picture buffers in VRAM (1..3) */
     uint32_t pitch_over, fmt_over;
     pthread_t th;
     unsigned long flips, takes, gives;
@@ -129,7 +130,7 @@ static void *cm_thread(void *u)
         }
         if (cam) { cam_gone_ms = 0; cm_give("camera"); continue; }
         if (!cam_gone_ms) cam_gone_ms = t ? t : 1;
-        if (seq == last_seq || buf > 2) continue;
+        if (seq == last_seq || buf >= cm.nbuf) continue;
         if (!have_pic) { have_pic = 1; lg("CARMINE first picture from the DSP (seq %u)", (unsigned)seq); }
         last_seq = seq;
         if (!cm.taken) {
@@ -168,15 +169,28 @@ static int cm_init(void)
         return -1;
     }
     bpp = (dpi.format >> 8 & 0xff) == 2 ? 2 : 4;
-    for (i = 0; i < 4; i++) {
+    /* status surface first (small), then up to 3 picture buffers while libgf still places
+     * them in VRAM (car: only one 1280x480 fitted, the next ones came from system RAM) */
+    for (i = 3; ; i = i == 3 ? 0 : i + 1) {
         unsigned w = i < 3 ? CM_W * 2 / bpp : 64, h = i < 3 ? CM_H : 4;
-        if (gf_surface_create(&cm.surf[i], cm.dev, w, h, dpi.format, NULL, 0) != 0) { lg("CARMINE surface %u failed", i); return -1; }
+        uint32_t need;
+        if (gf_surface_create(&cm.surf[i], cm.dev, w, h, dpi.format, NULL, 0) != 0) { cm.surf[i] = 0; break; }
         gf_surface_get_info(cm.surf[i], &cm.si[i]);
         cm.off[i] = (uint32_t)(cm.si[i].paddr - cm.vram_cpu);
-        if (cm.si[i].stride & 63) { lg("CARMINE stride %u not a multiple of 64", cm.si[i].stride); return -1; }
+        need = cm.si[i].stride * h;
+        if (cm.si[i].paddr < cm.vram_cpu || cm.off[i] + need > (uint32_t)inf.BaseAddressSize[2] || (cm.si[i].stride & 63)) {
+            lg("CARMINE surface %u not usable (paddr 0x%llx, stride %u): not in VRAM", i,
+               (unsigned long long)cm.si[i].paddr, cm.si[i].stride);
+            gf_surface_free(cm.surf[i]); cm.surf[i] = 0;
+            break;
+        }
         lg("CARMINE surface %u stride %u VRAM 0x%08x bus 0x%08x", i, cm.si[i].stride, (unsigned)cm.off[i],
            (unsigned)(cm.vram_bus + cm.off[i]));
+        if (i < 3) cm.nbuf = i + 1;
+        if (i == 2) break;
     }
+    if (!cm.surf[3] || !cm.nbuf) { lg("CARMINE no VRAM for the status block and a picture buffer"); return -1; }
+    lg("CARMINE %u picture buffer(s) in VRAM", cm.nbuf);
     if (gf_vcap_attach(&cm.vcap, cm.dev, 0, 0) != 0) { cm.vcap = 0; lg("CARMINE gf_vcap_attach failed (capture stays bound)"); }
     return 0;
 }
@@ -230,7 +244,7 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         cm.avc = 1;
         lg("CARMINE step B on, libavc on the DSP");
         if (cm_init()) { lg("CARMINE init failed: step A picture only"); cm.on = 0; return; }
-        for (i = 0; i < 3; i++)                      /* black, UYVY */
+        for (i = 0; i < cm.nbuf; i++)                /* black, UYVY */
             for (y = 0; y < CM_H; y++) {
                 uint32_t *l = (uint32_t *)(cm.si[i].vaddr + y * cm.si[i].stride), x;
                 for (x = 0; x < CM_W / 2; x++) l[x] = 0x10801080u;
@@ -247,19 +261,18 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         char txt2[300], sps[300];
         uint32_t v[12], k, n2 = cm.avc ? cm_sps_pps_txt(sps, sizeof sps, avcc, avcc_n) : 0;
         if (cm.avc && !n2) lg("CARMINE SPS/PPS do not fit the SEI (avcC %u bytes): BMW decoder", (unsigned)avcc_n);
-        v[0] = cm.session; v[1] = cm.w; v[2] = cm.h; v[3] = cm.pitch_over; v[4] = cm.fmt_over; v[5] = 3;
+        v[0] = cm.session; v[1] = cm.w; v[2] = cm.h; v[3] = cm.pitch_over; v[4] = cm.fmt_over; v[5] = cm.nbuf;
         v[6] = (uint32_t)(cm.vram_bus + cm.off[3]);
-        v[7] = (uint32_t)(cm.vram_bus + cm.off[0]); v[8] = (uint32_t)(cm.vram_bus + cm.off[1]);
-        v[9] = (uint32_t)(cm.vram_bus + cm.off[2]); v[10] = n2 ? 1u : 0u;     /* libavc only with SPS/PPS */
+        v[7] = (uint32_t)(cm.vram_bus + cm.off[0]); v[8] = cm.nbuf > 1 ? (uint32_t)(cm.vram_bus + cm.off[1]) : 0;
+        v[9] = cm.nbuf > 2 ? (uint32_t)(cm.vram_bus + cm.off[2]) : 0; v[10] = n2 ? 1u : 0u;     /* libavc only with SPS/PPS */
         v[11] = cm.si[0].stride;
         memcpy(txt2, "AAB1", 4);
         for (k = 0; k < 12; k++) { sprintf(txt2 + 4 + k * 9, " %08x", (unsigned)v[k]); }
         cm.sei_n = cm_sei_nal(cm.sei, txt2, 4 + 12 * 9);
         if (n2) cm.sei_n += cm_sei_nal(cm.sei + cm.sei_n, sps, n2);
     }
-    lg("CARMINE session %08x: %ux%u, buffers bus 0x%08x 0x%08x 0x%08x status 0x%08x",
-       (unsigned)cm.session, (unsigned)cm.w, (unsigned)cm.h, (unsigned)(cm.vram_bus + cm.off[0]),
-       (unsigned)(cm.vram_bus + cm.off[1]), (unsigned)(cm.vram_bus + cm.off[2]), (unsigned)(cm.vram_bus + cm.off[3]));
+    lg("CARMINE session %08x: %ux%u, %u buffer(s) bus 0x%08x.., status 0x%08x", (unsigned)cm.session,
+       (unsigned)cm.w, (unsigned)cm.h, cm.nbuf, (unsigned)(cm.vram_bus + cm.off[0]), (unsigned)(cm.vram_bus + cm.off[3]));
 }
 
 static void cm_stop(void)
