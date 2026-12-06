@@ -404,3 +404,13 @@ stream, 1384 frames: inter_pred_chroma 24 %, inter_pred_luma_copy 9 %, fmt_conv_
   0 warnings, aargb.bin 504512 B.
 Not yet measured on the DSP. Left generic: fmt_conv (whole-picture copy to the output
 buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/CABAC.
+
+### Car run 2 (2026-12-11, build without the clock block)
+- `AARG v2 first call` arrives (~3 s after the first IDR), then `AARG calls N cfg 0 avc 0`
+  for 3000 calls: the config SEI was never found and no "AARG in" line was logged, so the
+  input check failed on every call: the descriptor layout {numBufs, bufs, bufSizes} was wrong.
+  TI XDM's XDM_BufDesc is {bufs, numBufs, bufSizes}. Fix: both orders recognised (desc_of),
+  raw descriptor words logged for the first 3 calls ("AARG raw"), the BMW decoder still gets
+  the caller's own pointers.
+- Only 1 picture buffer in VRAM (surfaces 1, 2 came from system RAM); DSP load 62-100 %
+  with the BMW decoder; resyncs as before (Margi path).

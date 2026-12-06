@@ -32,10 +32,13 @@
 #define L2WIWC  REG(0x01844014)      /*                              word count */
 
 /* ---- XDM 0.9 buffer descriptor (as the BMW vdd task passes it) ---- */
+/* buffer descriptor as used here; the caller's one is read through desc_of(): the field
+ * order was assumed {numBufs, bufs, bufSizes}, the car (2026-12-11) showed it is not (no input
+ * accepted in 3000 calls), TI XDM's is {bufs, numBufs, bufSizes}: both are recognised. */
 typedef struct { int32_t numBufs; uint8_t **bufs; int32_t *bufSizes; } BufDesc;
-typedef int32_t (*ProcessFn)(void *, BufDesc *, BufDesc *, int32_t *, int32_t *);
+typedef int32_t (*ProcessFn)(void *, void *, void *, int32_t *, int32_t *);
 
-int32_t aa_process(void *h, BufDesc *in, BufDesc *out, int32_t *inArgs, int32_t *outArgs);
+int32_t aa_process(void *h, void *in, void *out, int32_t *inArgs, int32_t *outArgs);
 
 /* ---- header at the load address, read and filled by dspload ---- */
 /* const: COFF places it in .aahdr as loaded data (non-const would need .cinit, and there is
@@ -361,11 +364,34 @@ static int32_t avc_process(BufDesc *in, int32_t *inArgs, int32_t *outArgs)
     return 0;
 }
 
-int32_t aa_process(void *h, BufDesc *in, BufDesc *out, int32_t *inArgs, int32_t *outArgs)
+/* SDRAM, or internal RAM (L2 0x100..0x3ffff: task stacks may live there) */
+static int is_ptr(uint32_t a) { return (a >= 0x80000000u && a < 0x84000000u) || (a >= 0x100u && a < 0x40000u); }
+
+/* the caller's descriptor in either field order; 0: not recognised. Order 1: {numBufs, bufs,
+ * bufSizes}, order 2: {bufs, numBufs, bufSizes} (XDM). */
+static int desc_of(const void *d, BufDesc *o)
+{
+    const uint32_t *w = (const uint32_t *)d;
+    if (!d || !is_ptr((uint32_t)d)) return 0;
+    if (w[0] >= 1u && w[0] <= 16u && is_ptr(w[1]) && is_ptr(w[2])) {
+        o->numBufs = (int32_t)w[0]; o->bufs = (uint8_t **)w[1]; o->bufSizes = (int32_t *)w[2];
+        return 1;
+    }
+    if (is_ptr(w[0]) && w[1] >= 1u && w[1] <= 16u && is_ptr(w[2])) {
+        o->bufs = (uint8_t **)w[0]; o->numBufs = (int32_t)w[1]; o->bufSizes = (int32_t *)w[2];
+        return 2;
+    }
+    return 0;
+}
+
+int32_t aa_process(void *h, void *in_raw, void *out_raw, int32_t *inArgs, int32_t *outArgs)
 {
     ProcessFn orig = (ProcessFn)HDR[3];
     int32_t rc;
-    int ok_in = in && in->numBufs >= 1 && in->bufs && in->bufs[0] && in->bufSizes && inArgs;
+    BufDesc bi, bo, *in = &bi, *out = &bo;
+    int lin = desc_of(in_raw, &bi), lout = desc_of(out_raw, &bo);
+    int ok_in = lin && bi.bufs[0] && is_ptr((uint32_t)bi.bufs[0]) && inArgs;
+    if (!lout) out = 0;
     if (!HDR[4]) {
         volatile uint32_t *z;
         aavc_boot();                 /* zeroes .bss/.far of the whole block, runs .cinit */
@@ -377,6 +403,15 @@ int32_t aa_process(void *h, BufDesc *in, BufDesc *out, int32_t *inArgs, int32_t 
         HDR[4] = 1;
         DLOG("AARG v3 first call: libavc block, log %x", HDR[5]);
     }
+    if (st[S_CALLS] < 3) {          /* raw descriptors, whatever their layout */
+        const uint32_t *a = (const uint32_t *)in_raw, *b = (const uint32_t *)out_raw;
+        DLOG("AARG raw %d: in %x [%x %x %x] out %x [%x %x %x] inArgs %x [%x %x %x] layout in %d out %d",
+             st[S_CALLS], (uint32_t)a, a && is_ptr((uint32_t)a) ? a[0] : 0, a && is_ptr((uint32_t)a) ? a[1] : 0,
+             a && is_ptr((uint32_t)a) ? a[2] : 0, (uint32_t)b, b && is_ptr((uint32_t)b) ? b[0] : 0,
+             b && is_ptr((uint32_t)b) ? b[1] : 0, b && is_ptr((uint32_t)b) ? b[2] : 0, (uint32_t)inArgs,
+             inArgs && is_ptr((uint32_t)inArgs) ? inArgs[0] : 0, inArgs && is_ptr((uint32_t)inArgs) ? inArgs[1] : 0,
+             inArgs && is_ptr((uint32_t)inArgs) ? inArgs[2] : 0, lin, lout);
+    }
     if (ok_in && st[S_CALLS] < 3) {
         const uint8_t *b = in->bufs[0];
         DLOG("AARG in %d: bytes %d size %d: %x %x %x %x %x %x %x %x", st[S_CALLS], inArgs[1], in->bufSizes[0],
@@ -386,7 +421,7 @@ int32_t aa_process(void *h, BufDesc *in, BufDesc *out, int32_t *inArgs, int32_t 
     if (ok_in && have_cfg && (cfg.flags & F_AVC) && aavc_st.state >= 0)
         rc = avc_process(in, inArgs, outArgs);
     else {
-        rc = orig(h, in, out, inArgs, outArgs);
+        rc = orig(h, in_raw, out_raw, inArgs, outArgs);
         if (have_cfg && outArgs && outArgs[4]) {
             st[S_OUTID] = (uint32_t)outArgs[4];
             send_margi(out);
