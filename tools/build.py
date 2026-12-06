@@ -272,7 +272,8 @@ def build_aargb(t, b):
     (d / 'obj').mkdir(exist_ok=True)
     c6('cl6x', opts + ['-O3', '--gcc', '-DNDEBUG', '--no_warnings', '-fr' + 'obj'] + inc + ['-c'] + avc)
     own = []
-    for f in ('aargb/aargb.c', 'aavc/aavc_dsp.c', 'aavc/aavc_arch.c', 'aavc/aavc_ithread.c', 'aavc/aavc_stack.asm',
+    shutil.copyfile(SRC / 'aargb/aargb_conv.h', d / 'aargb_conv.h')
+    for f in ('aargb/aargb.c', 'aargb/aargb_conv.c', 'aavc/aavc_dsp.c', 'aavc/aavc_arch.c', 'aavc/aavc_ithread.c', 'aavc/aavc_stack.asm',
               'aavc/c64x/aavc_c64x_inter.c', 'aavc/c64x/aavc_c64x_luma.c',
               'aavc/c64x/aavc_c64x_deblk.c', 'aavc/c64x/aavc_c64x_itrans.c',
               'aavc/c64x/aavc_c64x_intra.c'):

@@ -41,7 +41,11 @@ if a.test:
                     str(L / 'common/ih264_luma_intra_pred_filters.c'), str(L / 'common/ih264_chroma_intra_pred_filters.c'),
                     str(L / 'common/ih264_padding.c'), str(ROOT / 'tools/aavc_host/c64x_test.c')] + c64,
                    check=True)
-    sys.exit(subprocess.run([exe]).returncode)
+    r = subprocess.run([exe]).returncode
+    exe2 = str(Path(a.out).with_name('conv_test.exe'))
+    subprocess.run(['gcc', '-O2', '-g', '-w', '-I', str(ROOT / 'src/aavc/c64x'), '-I', str(ROOT / 'src/aargb'), '-o', exe2,
+                    str(ROOT / 'src/aargb/aargb_conv.c'), str(ROOT / 'tools/aavc_host/conv_test.c')], check=True)
+    sys.exit(r or subprocess.run([exe2]).returncode)
 if a.c64x:
     src += [Path(p) for p in c64]
     inc += ['-DAAVC_C64X', '-idirafter', str(ROOT / 'src/aavc/c64x')]

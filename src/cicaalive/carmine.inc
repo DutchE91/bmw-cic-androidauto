@@ -193,10 +193,11 @@ static void *cm_thread(void *u)
                (unsigned)stv[9], (unsigned)stv[10], (unsigned)stv[11], (int)stv[12], (unsigned)stv[13],
                (unsigned)stv[14], (unsigned)stv[15], (unsigned)stv[18], (unsigned)stv[19], cm.flips, cm.taken);
             if (stv[1] >= 2)
-                lg("CARMINE avc state=%d err=%08x size=%ux%u calls=%u pics=%u us last=%u max=%u avg=%u send=%u arena=%u bad=%u sps=%u",
+                lg("CARMINE avc state=%d err=%08x size=%ux%u calls=%u pics=%u us last=%u max=%u avg=%u send=%u arena=%u bad=%u sps=%u strips sent=%u same=%u",
                    (int)stv[20], (unsigned)stv[21], (unsigned)(stv[22] >> 16), (unsigned)(stv[22] & 0xffff),
                    (unsigned)stv[31], (unsigned)stv[23], (unsigned)stv[24], (unsigned)stv[25], (unsigned)stv[26],
-                   (unsigned)stv[30], (unsigned)stv[27], (unsigned)stv[28], (unsigned)stv[29]);
+                   (unsigned)stv[30], (unsigned)stv[27], (unsigned)stv[28], (unsigned)stv[29],
+                   (unsigned)(stv[1] >= 3 ? stv[40] : 0), (unsigned)(stv[1] >= 3 ? stv[41] : 0));
         }
         if (cam) { cam_gone_ms = 0; cm_give("camera"); continue; }
         if (!cam_gone_ms) cam_gone_ms = t ? t : 1;

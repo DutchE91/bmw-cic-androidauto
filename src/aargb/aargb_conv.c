@@ -1,0 +1,54 @@
+/* aargb picture helpers, pure functions (tested on the PC: tools/aavc_host/conv_test.c).
+ *  - conv_row: one row of planar 4:2:x (Y, Cb, Cr) -> UYVY, four pixels per step
+ *    (UNPKLU4/UNPKHU4 interleave, PACKL4 for the chroma pairs).
+ *  - strip_hash: hash of the source samples of a strip of rows, so that a strip equal to the
+ *    one already in a VRAM buffer is not converted nor sent again. */
+#include <stdint.h>
+#include "aavc_c64x_intrin.h"
+#include "aargb_conv.h"
+
+void conv_row(uint32_t *d, const uint8_t *yl, const uint8_t *ul, const uint8_t *vl, uint32_t w)
+{
+    uint32_t x = 0;
+    for (; x + 4 <= w; x += 4) {
+        uint32_t y4 = AAVC_LD4(yl + x);
+        uint32_t uv = (uint32_t)ul[x >> 1] | (uint32_t)ul[(x >> 1) + 1] << 8 |
+                      (uint32_t)vl[x >> 1] << 16 | (uint32_t)vl[(x >> 1) + 1] << 24;   /* U0 U1 V0 V1 */
+        uint32_t c = _packl4(uv >> 8, uv);                                           /* U0 V0 U1 V1 */
+        d[0] = _unpklu4(c) | _unpklu4(y4) << 8;                                      /* U0 Y0 V0 Y1 */
+        d[1] = _unpkhu4(c) | _unpkhu4(y4) << 8;                                      /* U1 Y2 V1 Y3 */
+        d += 2;
+    }
+    for (; x < w; x += 2)   /* UYVY bytes in memory: U Y0 V Y1 (little-endian word) */
+        *d++ = (uint32_t)ul[x >> 1] | (uint32_t)yl[x] << 8 | (uint32_t)vl[x >> 1] << 16 |
+               (uint32_t)yl[x + 1] << 24;
+}
+
+static inline uint32_t mix(uint32_t h, uint32_t v) { return ((h << 5) | (h >> 27)) ^ v; }
+
+/* n bytes from p (any alignment), into h */
+static uint32_t hash_bytes(uint32_t h, const uint8_t *p, uint32_t n)
+{
+    uint32_t i = 0, a = h, b = 0x9e3779b9u;
+    for (; i + 8 <= n; i += 8) {                 /* two independent chains */
+        a = mix(a, AAVC_LD4(p + i));
+        b = mix(b, AAVC_LD4(p + i + 4));
+    }
+    for (; i < n; i++) a = mix(a, p[i]);
+    return a ^ (b * 0x85ebca6bu);
+}
+
+uint32_t strip_hash(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint32_t pitch,
+                    uint32_t fmt, uint32_t x0, uint32_t yy0, uint32_t rows, uint32_t w)
+{
+    uint32_t h = 0x811c9dc5u ^ rows, k, cpitch = pitch >> 1;
+    for (k = 0; k < rows; k++) {
+        uint32_t yy = yy0 + k, cy = fmt == 1 ? yy >> 1 : yy;
+        h = hash_bytes(h, Y + yy * pitch + x0, w);
+        if (fmt != 1 || !(yy & 1) || k == 0) {   /* 4:2:0: each chroma row once */
+            h = hash_bytes(h, U + cy * cpitch + (x0 >> 1), w >> 1);
+            h = hash_bytes(h, V + cy * cpitch + (x0 >> 1), w >> 1);
+        }
+    }
+    return h;
+}

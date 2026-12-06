@@ -414,3 +414,13 @@ buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/
   the caller's own pointers.
 - Only 1 picture buffer in VRAM (surfaces 1, 2 came from system RAM); DSP load 62-100 %
   with the BMW decoder; resyncs as before (Margi path).
+
+### Output to VRAM: unchanged strips are not sent (2026-12-06)
+- Per VRAM buffer, a hash of the source samples of each 8-row strip; a strip whose hash is
+  the one already in that buffer is neither converted nor PCI-written. Table reset when the
+  geometry/session/buffer changes or after a PCI error; every 64 pictures a buffer is sent
+  whole. AA screens change little between frames, so most strips should be skipped.
+- UYVY conversion four pixels per step (aargb_conv.c, UNPKLU4/UNPKHU4/PACKL4).
+- Status words 40/41 (strips sent / unchanged), also in the "AARG calls" DSP line and the
+  host "CARMINE avc" line. Tests: tools/aavc_host/conv_test.c (conversion byte-exact, hash
+  changes on any changed sample).

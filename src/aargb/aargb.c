@@ -21,6 +21,7 @@
  */
 #include <stdint.h>
 #include "aavc_dsp.h"
+#include "aargb_conv.h"
 
 /* ---- DM642 registers ---- */
 #define REG(a) (*(volatile uint32_t *)(a))
@@ -78,7 +79,7 @@ static int have_cfg;
 
 /* status block written to VRAM (host side: cicaalive) */
 #pragma DATA_ALIGN(st, 128)
-static uint32_t st[40];
+static uint32_t st[48];                    /* >= S_WORDS (checked below) */
 enum { S_MAGIC, S_VER, S_SEQ, S_BUF, S_SESSION, S_NBUFS, S_YSZ, S_CSZ, S_PITCH, S_FMT,
        S_PCIERR, S_PCIIS, S_RC, S_OUTID, S_CALLS, S_Y, S_CB, S_CR, S_SKIP, S_CFGS,
        S_AVC_STATE, S_AVC_ERR, S_AVC_SIZE, S_AVC_PICS, S_AVC_LAST_US, S_AVC_MAX_US, S_AVC_AVG_US,
@@ -86,7 +87,9 @@ enum { S_MAGIC, S_VER, S_SEQ, S_BUF, S_SESSION, S_NBUFS, S_YSZ, S_CSZ, S_PITCH, 
        /* version 3: the BMW A/V reference clock (docs/CLOCK_BLOCK.md); the host takes a
           snapshot only when S_CLK_SEQ0 == S_CLK_SEQ1 (the PCI write goes in address order) */
        S_CLK_SEQ0, S_CLK_REF, S_CLK_COUNTER, S_CLK_STATE0, S_CLK_DSP_TICK, S_CLK_FLAGS,
-       S_CLK_REBASES, S_CLK_SEQ1, S_WORDS };
+       S_CLK_REBASES, S_CLK_SEQ1,
+       S_STRIPS_SENT, S_STRIPS_SAME, S_WORDS };
+typedef char st_fits[sizeof st / sizeof st[0] >= S_WORDS ? 1 : -1];
 
 /* BMW A/V clock in the C1A image (dvd_dm642.bin, 2363004 B): reference getter (-1 while the
    clock is not started, else base + 45 * (counter - snapshot)), its state and counter.
@@ -239,12 +242,19 @@ static uint32_t luma_pitch(uint32_t ysz)
 static uint32_t buf_index;
 static int32_t last_state;
 
+/* strips already in each VRAM buffer: hash of their source samples; a strip with the same
+ * hash is neither converted nor sent. The key (geometry) resets a buffer's table; every
+ * FULL_EVERY pictures a buffer is sent whole (heals a hash collision or a lost write). */
+#define MAXSTRIPS 96u                      /* 768 rows / ROWS */
+#define FULL_EVERY 64u
+static uint32_t strip_h[3][MAXSTRIPS], strip_key[3], strip_age[3];
+
 /* planes -> UYVY, ROWS rows at a time, PCI-written to the next VRAM buffer. The picture is
  * cropped to cfg.w x cfg.h, centred when the decoded picture is larger. */
 static void send_planes(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint32_t pitch,
                         uint32_t fmt, uint32_t pw, uint32_t ph)
 {
-    uint32_t w = cfg.w, hgt = cfg.h, x, y, r, cpitch = pitch >> 1, x0, y0, t0 = aavc_ticks();
+    uint32_t w = cfg.w, hgt = cfg.h, k, y, r, cpitch = pitch >> 1, x0, y0, t0 = aavc_ticks();
     uint32_t dst;
     int rc = 0;
     if (w > pw) w = pw & ~1u;
@@ -253,16 +263,24 @@ static void send_planes(const uint8_t *Y, const uint8_t *U, const uint8_t *V, ui
     y0 = ((ph - hgt) >> 1) & ~1u;
     buf_index = buf_index + 1 >= cfg.nbuf ? 0 : buf_index + 1;
     dst = cfg.buf_bus[buf_index];
+    {
+        uint32_t key = (w << 20) ^ (hgt << 8) ^ x0 ^ (y0 << 4) ^ (fmt << 30) ^ cfg.session ^ dst;
+        uint32_t *t = strip_h[buf_index];
+        if (strip_key[buf_index] != key || ++strip_age[buf_index] >= FULL_EVERY || hgt > MAXSTRIPS * ROWS) {
+            for (k = 0; k < MAXSTRIPS; k++) t[k] = 0;
+            strip_key[buf_index] = key;
+            strip_age[buf_index] = 0;
+        }
+    }
     for (y = 0; y < hgt && !rc; y += r) {
-        uint32_t *d32 = rowbuf, k;
+        uint32_t *d32 = rowbuf, hsh, si = y / ROWS;
         r = hgt - y < ROWS ? hgt - y : ROWS;
+        hsh = strip_hash(Y, U, V, pitch, fmt, x0, y0 + y, r, w) | 1u;    /* 0 = unknown */
+        if (si < MAXSTRIPS && strip_h[buf_index][si] == hsh) { st[S_STRIPS_SAME]++; continue; }
         for (k = 0; k < r; k++) {
             uint32_t yy = y0 + y + k, cy = fmt == 1 ? yy >> 1 : yy;
-            const uint8_t *yl = Y + yy * pitch + x0;
-            const uint8_t *ul = U + cy * cpitch + (x0 >> 1), *vl = V + cy * cpitch + (x0 >> 1);
-            for (x = 0; x < w; x += 2)   /* UYVY bytes in memory: U Y0 V Y1 (little-endian word) */
-                *d32++ = (uint32_t)ul[x >> 1] | (uint32_t)yl[x] << 8 |
-                         (uint32_t)vl[x >> 1] << 16 | (uint32_t)yl[x + 1] << 24;
+            conv_row(d32, Y + yy * pitch + x0, U + cy * cpitch + (x0 >> 1), V + cy * cpitch + (x0 >> 1), w);
+            d32 += w >> 1;
         }
         l2_wbinv(rowbuf, r * w * 2u);
         if (cfg.dst_pitch == w * 2u)
@@ -270,9 +288,12 @@ static void send_planes(const uint8_t *Y, const uint8_t *U, const uint8_t *V, ui
         else
             for (k = 0; k < r && !rc; k++)
                 rc = pci_write((uint8_t *)rowbuf + k * w * 2u, dst + (y + k) * cfg.dst_pitch, w * 2u);
+        if (si < MAXSTRIPS) strip_h[buf_index][si] = rc ? 0 : hsh;
+        st[S_STRIPS_SENT]++;
     }
     st[S_SEND_US] = (aavc_ticks() - t0) * 8u / 600u;
     if (rc) {
+        strip_key[buf_index] = 0;              /* buffer content unknown: send it whole next time */
         if (!st[S_PCIERR]) DLOG("AARG PCI write failed rc %d PCIIS %x dst %x", rc, st[S_PCIIS], dst);
         st[S_PCIERR]++;
         return;
@@ -435,10 +456,10 @@ int32_t aa_process(void *h, void *in_raw, void *out_raw, int32_t *inArgs, int32_
              aavc_st.arena_peak);
     }
     if (st[S_CALLS] % 300u == 1u)
-        DLOG("AARG calls %d cfg %d avc %d pics %d bad %d us avg %d max %d send %d seq %d pcierr %d",
+        DLOG("AARG calls %d cfg %d avc %d pics %d bad %d us avg %d max %d send %d seq %d pcierr %d strips %d same %d",
              st[S_CALLS], have_cfg, aavc_st.calls, aavc_st.pictures, aavc_st.bad_input,
              aavc_st.calls ? aavc_st.sum_ticks / aavc_st.calls * 8u / 600u : 0, aavc_st.max_ticks * 8u / 600u,
-             st[S_SEND_US], st[S_SEQ], st[S_PCIERR]);
+             st[S_SEND_US], st[S_SEQ], st[S_PCIERR], st[S_STRIPS_SENT], st[S_STRIPS_SAME]);
     if (have_cfg) send_status();
     return rc;
 }
