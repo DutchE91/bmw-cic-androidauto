@@ -86,6 +86,16 @@ the real end-to-end delay can be compared before and after.
 - What to read after the car run: ppm (offset drift), spread (how well one snapshot gives
   "now"), the start difference against the log line, and rebases at start / phone changes.
 
+## Step 2 as implemented (switch, off by default)
+
+- `vlead_ms.txt` with the word `dspclk` (e.g. `80 dspclk`): video PTS = DSP clock at the
+  frame's arrival + lead. DSP clock at host time h = h + the largest (ref us - host us) of the
+  last 32 snapshots (a snapshot is only ever read late). No valid clock (not started,
+  rebased, or no snapshot for 500 ms) -> the log-line PTS as before, logged ("DSPCLK ...").
+- First frame keeps PTS 0 (as today); audio PTS unchanged.
+- Known limit: the tracker is read without a lock (64-bit values on a 32-bit CPU): a rare
+  torn offset can shift one frame's PTS; acceptable for the test.
+
 ## Steps
 
 1. **Measure only**: DSP publishes words 32..39; host logs snapshots and the fit, and does

@@ -115,7 +115,27 @@ static struct {
     uint64_t w_host0, w_last_host, first_host;
     uint32_t w_ref0, w_last_ref, w_tick0, w_last_tick, w_n;
     int64_t w_min, w_max;                  /* (ref*1000/45 - host us) over the window */
+    int64_t off[32];                       /* step 2: recent (ref us - host us), newest at n % 32 */
+    uint32_t noff;
+    uint64_t last_host;                    /* host time of the last valid snapshot */
 } ck;
+
+/* Step 2 (switch "dspclk" in vlead_ms.txt): the DSP clock in us at host time h. A snapshot
+ * reaches the host late by the poll interval and the PCI path, never early, so the largest
+ * (ref - host) of the last 32 snapshots is the least delayed one. 0: no valid clock (not
+ * started, rebased, or no snapshot for 500 ms). */
+static int ck_dsp_us(uint64_t h, uint64_t *dsp_us)
+{
+    int64_t best;
+    uint32_t i, n;
+    if (!ck.started || !ck.noff || h - ck.last_host > 500000u) return 0;
+    n = ck.noff < 32u ? ck.noff : 32u;
+    best = ck.off[0];
+    for (i = 1; i < n; i++) if (ck.off[i] > best) best = ck.off[i];
+    if ((int64_t)h + best < 0) return 0;
+    *dsp_us = (uint64_t)((int64_t)h + best);
+    return 1;
+}
 
 static void ck_window_log(const char *why)
 {
@@ -161,12 +181,14 @@ static void ck_poll(volatile uint32_t *stv)
     }
     if (ck.w_n && (st0 != ck.last_state0 || (int32_t)(ref - ck.w_last_ref) < 0)) {
         ck.rebases++;
+        ck.noff = 0;                       /* old offsets belong to the old base */
         lg("CLKBLK rebase: state0 %d -> %d, ref %u -> %u", (int)ck.last_state0, (int)st0,
            (unsigned)ck.w_last_ref, (unsigned)ref);
         ck_window_log("before rebase");
     }
     ck.last_state0 = st0;
     d = (int64_t)ref * 1000 / 45 - (int64_t)h;
+    ck.off[ck.noff % 32u] = d; ck.noff++; ck.last_host = h;
     if (!ck.w_n) { ck.w_host0 = h; ck.w_ref0 = ref; ck.w_tick0 = tick; ck.w_min = ck.w_max = d; }
     if (d < ck.w_min) ck.w_min = d;
     if (d > ck.w_max) ck.w_max = d;

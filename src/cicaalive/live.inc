@@ -11,6 +11,8 @@ enum { FMT_PCMA = 1, FMT_DVDA = 2, FMT_AAC = 3, FMT_PCMB = 4 };  /* PCMB = PCMA 
 static const char *fmt_name(int f) { return f == FMT_PCMA ? "PCMA" : f == FMT_DVDA ? "DVDA" : f == FMT_PCMB ? "PCMB" : "M4AC"; }
 static int g_fmt = FMT_AAC;
 static int g_vmode;                /* 0 PTS+vlead, 1 no PTS, 2 PTS -1 (experimental) */
+static int g_dspclk;               /* "dspclk": video PTS from the DSP clock block (docs/CLOCK_BLOCK.md step 2) */
+static unsigned long g_dspclk_used, g_dspclk_fallback;
 static uint64_t g_apts;            /* next audio PTS (us, DSP timeline) */
 static unsigned long g_aframes, g_amix_media, g_amix_voice, g_aunder;
 static aring_hdr *g_ar;
@@ -284,6 +286,15 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         if (!have_hdr || (waiting_idr && !h.idr)) skipped++;
         else {
             uint32_t pts = (g_clk && h.pts_us > g_clk_us) ? (uint32_t)(h.pts_us - g_clk_us) + vlead : 0;
+            if (g_dspclk && frames) {      /* DSP clock at the frame's arrival + lead */
+                uint64_t dus;
+                if (ck_dsp_us(h.pts_us, &dus)) {
+                    pts = (uint32_t)dus + vlead;
+                    if (!g_dspclk_used++) lg("DSPCLK first video PTS from the DSP clock: %u ms (log-line way: %u ms)",
+                                             (unsigned)(pts / 1000u), (unsigned)(g_clk && h.pts_us > g_clk_us ? (uint32_t)(h.pts_us - g_clk_us + vlead) / 1000u : 0));
+                } else if (!g_dspclk_fallback++ || g_dspclk_fallback % 300u == 0)
+                    lg("DSPCLK no valid DSP clock: log-line PTS (%lu times)", g_dspclk_fallback);
+            }
             if (frames == 0) { if (prop(121, 3, 0) || prop(9, 0, 0x8fa5) || prop(14, 0, 0)) { rc = 1; break; } }
             else if (g_vmode == 1 && g_clk) { if (prop(121, 3, 0)) { rc = 1; break; } }          /* free-run: no PTS */
             else if (prop(121, 3, 0) || prop(14, 0, g_vmode == 2 && g_clk ? 0xffffffffu : pts)) { rc = 1; break; }
@@ -353,7 +364,11 @@ static int live(int secs_unused)
               if (!strcmp(w, "nopts")) g_vmode = 1;
               else if (!strcmp(w, "pts-1")) g_vmode = 2;
               else if (sscanf(w, "%u", &v) == 1 && v >= 50 && v <= 2000) vlead = v * 1000u;
-              if (fscanf(fp, "%15s", w2) == 1 && !strcmp(w2, "dbg100")) g_dbglvl = 100;
+              while (fscanf(fp, "%15s", w2) == 1) {          /* optional words, any order */
+                  if (!strcmp(w2, "dbg100")) g_dbglvl = 100;
+                  else if (!strcmp(w2, "dspclk")) g_dspclk = 1;
+              }
+              if (!strcmp(w, "dspclk")) g_dspclk = 1;
           }
           fclose(fp);
       } }
@@ -362,7 +377,8 @@ static int live(int secs_unused)
      * seen, the prefill falls back to "assume started now" seconds late and every video
      * PTS is off -> black screen (car 2026-11-27). */
     if (g_dsp_c13 && g_dbglvl < 60) g_dbglvl = 60;
-    lg("video lead %u ms dsp_dbg=%u mode=%s", (unsigned)(vlead / 1000), g_dbglvl, g_vmode == 1 ? "nopts" : g_vmode == 2 ? "pts-1" : "pts");
+    lg("video lead %u ms dsp_dbg=%u mode=%s%s", (unsigned)(vlead / 1000), g_dbglvl, g_vmode == 1 ? "nopts" : g_vmode == 2 ? "pts-1" : "pts",
+       g_dspclk ? " +dspclk" : "");
     r = ring_open(); if (!r) { lg("ring open failed errno=%d", errno); return 1; }
     r->reader_pid = (uint32_t)getpid();
     g_ring = r;
