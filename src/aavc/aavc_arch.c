@@ -15,6 +15,14 @@
 #ifdef AAVC_C64X
 void aavc_c64x_inter_pred_luma_copy(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
 void aavc_c64x_inter_pred_chroma(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32, WORD32);
+void aavc_c64x_inter_pred_luma_horz(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
+void aavc_c64x_inter_pred_luma_vert(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
+void aavc_c64x_inter_pred_luma_horz_qpel(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
+void aavc_c64x_inter_pred_luma_vert_qpel(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
+void aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
+void aavc_c64x_inter_pred_luma_horz_hpel_vert_hpel(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
+void aavc_c64x_inter_pred_luma_horz_qpel_vert_hpel(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
+void aavc_c64x_inter_pred_luma_horz_hpel_vert_qpel(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
 #endif
 
 void ih264d_init_function_ptr(dec_struct_t *ps_codec)
@@ -23,6 +31,21 @@ void ih264d_init_function_ptr(dec_struct_t *ps_codec)
 #ifdef AAVC_C64X
     ps_codec->apf_inter_pred_luma[0] = aavc_c64x_inter_pred_luma_copy;
     ps_codec->pf_inter_pred_chroma = aavc_c64x_inter_pred_chroma;
+    ps_codec->apf_inter_pred_luma[1] = aavc_c64x_inter_pred_luma_horz_qpel;
+    ps_codec->apf_inter_pred_luma[2] = aavc_c64x_inter_pred_luma_horz;
+    ps_codec->apf_inter_pred_luma[3] = aavc_c64x_inter_pred_luma_horz_qpel;
+    ps_codec->apf_inter_pred_luma[4] = aavc_c64x_inter_pred_luma_vert_qpel;
+    ps_codec->apf_inter_pred_luma[5] = aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel;
+    ps_codec->apf_inter_pred_luma[6] = aavc_c64x_inter_pred_luma_horz_hpel_vert_qpel;
+    ps_codec->apf_inter_pred_luma[7] = aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel;
+    ps_codec->apf_inter_pred_luma[8] = aavc_c64x_inter_pred_luma_vert;
+    ps_codec->apf_inter_pred_luma[9] = aavc_c64x_inter_pred_luma_horz_qpel_vert_hpel;
+    ps_codec->apf_inter_pred_luma[10] = aavc_c64x_inter_pred_luma_horz_hpel_vert_hpel;
+    ps_codec->apf_inter_pred_luma[11] = aavc_c64x_inter_pred_luma_horz_qpel_vert_hpel;
+    ps_codec->apf_inter_pred_luma[12] = aavc_c64x_inter_pred_luma_vert_qpel;
+    ps_codec->apf_inter_pred_luma[13] = aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel;
+    ps_codec->apf_inter_pred_luma[14] = aavc_c64x_inter_pred_luma_horz_hpel_vert_qpel;
+    ps_codec->apf_inter_pred_luma[15] = aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel;
 #endif
 }
 

@@ -82,6 +82,31 @@ static inline uint32_t _dotpu4(uint32_t a, uint32_t b)
     for (i = 0; i < 4; i++) r += ((a >> (8 * i)) & 0xff) * ((b >> (8 * i)) & 0xff);
     return r;
 }
+/* _dotpsu4: signed bytes of a times unsigned bytes of b, summed */
+static inline int32_t _dotpsu4(uint32_t a, uint32_t b)
+{
+    int32_t r = 0;
+    int i;
+    for (i = 0; i < 4; i++) r += (int8_t)(a >> (8 * i)) * (int32_t)((b >> (8 * i)) & 0xff);
+    return r;
+}
+/* _dotp2: two signed 16x16 products, summed */
+static inline int32_t _dotp2(uint32_t a, uint32_t b)
+{
+    return (int16_t)a * (int32_t)(int16_t)b + (int16_t)(a >> 16) * (int32_t)(int16_t)(b >> 16);
+}
+/* _mpy2ll: two signed 16x16 products; low lane -> low word, high lane -> high word */
+static inline aavc_u64 _mpy2ll(uint32_t a, uint32_t b)
+{
+    uint32_t lo = (uint32_t)((int16_t)a * (int32_t)(int16_t)b);
+    uint32_t hi = (uint32_t)((int16_t)(a >> 16) * (int32_t)(int16_t)(b >> 16));
+    return ((aavc_u64)hi << 32) | lo;
+}
+/* _pack2(a,b): low half of a -> high half, low half of b -> low half */
+static inline uint32_t _pack2(uint32_t a, uint32_t b) { return (a << 16) | (b & 0xffff); }
+/* _unpklu4/_unpkhu4: bytes 0,1 (resp. 2,3) zero-extended into the two halves */
+static inline uint32_t _unpklu4(uint32_t a) { return (a & 0xff) | ((a & 0xff00) << 8); }
+static inline uint32_t _unpkhu4(uint32_t a) { return (a >> 16 & 0xff) | ((a >> 8) & 0xff0000); }
 #define _mem4_const(p)     aavc_ld4(p)
 #define _mem8_const(p)     aavc_ld8(p)
 #endif

@@ -9,6 +9,29 @@
 
 void aavc_c64x_inter_pred_luma_copy(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
 void aavc_c64x_inter_pred_chroma(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32, WORD32);
+typedef void lfn(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
+lfn aavc_c64x_inter_pred_luma_horz, aavc_c64x_inter_pred_luma_vert, aavc_c64x_inter_pred_luma_horz_qpel,
+    aavc_c64x_inter_pred_luma_vert_qpel, aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel,
+    aavc_c64x_inter_pred_luma_horz_hpel_vert_hpel, aavc_c64x_inter_pred_luma_horz_qpel_vert_hpel,
+    aavc_c64x_inter_pred_luma_horz_hpel_vert_qpel;
+/* the decoder's table: index = dydx (y quarter * 4 + x quarter); slot 0 is the copy */
+static lfn *const gen[16] = {ih264_inter_pred_luma_copy, ih264_inter_pred_luma_horz_qpel,
+    ih264_inter_pred_luma_horz, ih264_inter_pred_luma_horz_qpel, ih264_inter_pred_luma_vert_qpel,
+    ih264_inter_pred_luma_horz_qpel_vert_qpel, ih264_inter_pred_luma_horz_hpel_vert_qpel,
+    ih264_inter_pred_luma_horz_qpel_vert_qpel, ih264_inter_pred_luma_vert,
+    ih264_inter_pred_luma_horz_qpel_vert_hpel, ih264_inter_pred_luma_horz_hpel_vert_hpel,
+    ih264_inter_pred_luma_horz_qpel_vert_hpel, ih264_inter_pred_luma_vert_qpel,
+    ih264_inter_pred_luma_horz_qpel_vert_qpel, ih264_inter_pred_luma_horz_hpel_vert_qpel,
+    ih264_inter_pred_luma_horz_qpel_vert_qpel};
+static lfn *const our[16] = {aavc_c64x_inter_pred_luma_copy, aavc_c64x_inter_pred_luma_horz_qpel,
+    aavc_c64x_inter_pred_luma_horz, aavc_c64x_inter_pred_luma_horz_qpel, aavc_c64x_inter_pred_luma_vert_qpel,
+    aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel, aavc_c64x_inter_pred_luma_horz_hpel_vert_qpel,
+    aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel, aavc_c64x_inter_pred_luma_vert,
+    aavc_c64x_inter_pred_luma_horz_qpel_vert_hpel, aavc_c64x_inter_pred_luma_horz_hpel_vert_hpel,
+    aavc_c64x_inter_pred_luma_horz_qpel_vert_hpel, aavc_c64x_inter_pred_luma_vert_qpel,
+    aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel, aavc_c64x_inter_pred_luma_horz_hpel_vert_qpel,
+    aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel};
+static UWORD8 tmp0[4096], tmp1[4096];
 
 #define STRD 64
 static UWORD8 src[STRD * 40], d0[STRD * 40], d1[STRD * 40];
@@ -42,11 +65,15 @@ int main(void)
                 int off = rand() % 8;            /* unaligned sources and destinations */
                 int doff = rand() % 8;
                 if (sz[i] >= 4 && sz[j] >= 4) {
-                    fill();
-                    ih264_inter_pred_luma_copy(src + off, d0 + doff, STRD, STRD, sz[j], sz[i], NULL, 0);
-                    aavc_c64x_inter_pred_luma_copy(src + off, d1 + doff, STRD, STRD, sz[j], sz[i], NULL, 0);
-                    check("luma_copy", sz[i], sz[j], off, doff);
-                    n++;
+                    int k;
+                    UWORD8 *s0 = src + 3 * STRD + 8 + off;     /* room for the 6-tap's reach */
+                    for (k = 0; k < 16; k++) {
+                        fill();
+                        gen[k](s0, d0 + doff, STRD, STRD, sz[j], sz[i], tmp0, k);
+                        our[k](s0, d1 + doff, STRD, STRD, sz[j], sz[i], tmp1, k);
+                        check("luma", k, sz[i], sz[j], off);
+                        n++;
+                    }
                 }
                 for (dx = 0; dx < 8; dx++)
                     for (dy = 0; dy < 8; dy++) {

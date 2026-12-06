@@ -382,4 +382,10 @@ stream, 1384 frames: inter_pred_chroma 24 %, inter_pred_luma_copy 9 %, fmt_conv_
 - `aavc_c64x_intrin.h`: the intrinsics in plain C on the PC.
 - Check: `python tools/aavc_host/build_host.py --test` (206600 cases, byte-exact) and
   `--c64x` full decode: same checksums as generic (213fea48 800x480, 708e9351 720x270).
-Not yet measured on the DSP. Next: fmt_conv, deblocking, luma qpel filters, iquant/itrans.
+- `src/aavc/c64x/aavc_c64x_luma.c`: all 15 luma quarter-pel positions. 6-tap horizontal with
+  DOTPSU4, vertical in 16-bit lanes (ADD2/SUB2), 2-D centre on 16-bit intermediates with
+  DOTP2/MPY2 in a local buffer (not pu1_tmp), quarter-pel averages with AVGU4. Reads up to 3
+  pixels past the generic filter's reach (inside the reference padding).
+- Test: 233600 kernel cases byte-exact; full decode equal to generic on 5 streams (800x480,
+  720x270, 720x576). DSP build: 0 warnings, aargb.bin 493120 B.
+Not yet measured on the DSP. Next: deblocking, iquant/itrans/recon, fmt_conv.
