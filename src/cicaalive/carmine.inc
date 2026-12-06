@@ -68,6 +68,8 @@ static struct {
     unsigned long flips, takes, gives;
 } cm;
 
+static uint64_t cm_sei_us;          /* last config SEI sent */
+
 static uint32_t cm_rd(unsigned o) { return cm.regs[o / 4]; }
 static void cm_wr(unsigned o, uint32_t v) { cm.regs[o / 4] = v; }
 static void cm_latch(void)
