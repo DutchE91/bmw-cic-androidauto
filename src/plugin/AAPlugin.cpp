@@ -1480,7 +1480,7 @@ static void* aa_poll_thread(void*) {
             g_park_want = 0; alog("AA video -> show again (fast switch)"); auto_request(0);
         } else if (want && !live_req && live_video_ready()) {
             live_req = 1; alog("AA video -> start display"); auto_request(1);
-        } else if (!want && live_req && proj && !g_park_want && g_live_disp && file_exists(AAP_FAST_ON)) {
+        } else if (!want && live_req && proj && !g_park_want && g_live_disp) {
             g_park_want = 1; alog("user left AA -> hide only (fast switch)"); auto_request(0);
         } else if (!want && live_req && (!proj || !g_park_want)) {
             live_req = 0; if (g_park_want) g_park_drop = 1; g_park_want = 0; unlink(AAP_PARK_FLAG);
