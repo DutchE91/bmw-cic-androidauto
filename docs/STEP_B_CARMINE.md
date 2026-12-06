@@ -91,20 +91,34 @@ separate process, so a crash cannot take down the AA session).
   800x480, 2 bytes/pixel UYVY; VRAM offset = surface paddr - BAR2 CPU address.
 - Capture: `gf_vcap_bind_to_layer(vcap, -1)` while we own L1, bind back to layer 1 when we
   give it back.
-- Registers (display 0, offsets from display base):
+- Registers (display 0, offsets from display base = BAR3 + 0x100000). Source column:
+  **TP** = seen in the third-party host library libcicplay.so (facts about the hardware
+  and the write sequence only, read from its disassembly/log strings; no code reused),
+  **DG** = devg-carmine.so of the CIC, **DS** = MB8629x datasheet family (unverified).
 
-| Reg | Offset | Source | Use |
+| Reg | Offset | Source | Use / value |
 |---|---|---|---|
-| DCM1 | 0x100 | MB8629x layout, unverified | display control |
-| DCM2 | 0x104 | MB8629x layout, unverified | bit 0 RUF: latch layer regs at next vsync |
-| L1M | 0x030 | MB8629x layout, unverified | L1 mode (YUV/RGB, stride) |
-| L1DA | 0x034 | MB8629x layout, unverified | L1 display address (flip) |
-| L1EM | 0x120 | devg-carmine.so (pair 0x120/0x124) | L1 extended mode |
-| L1WX/WY | 0x124 | devg-carmine.so | L1 window position |
-| L1YCR0/1, L1YCG0/1, L1YCB0/1 | 0x1e0..0x1f4 | devg-carmine.so `carmine_update_l1_matrix` (0x1bc + 36..56) | YC->RGB matrix |
+| HDP | 0x008 | TP | (v & 0xfff) + 1 = active width; sanity check before any write |
+| L1M | 0x030 | TP | 0xc0000000 (L1C, YUV 4:2:2) \| (stride/64) << 16; 1280 px: 0xc0280000. Without L1C: 8 bpp, double width, wrong colours |
+| L1DA | 0x034 | TP | VRAM offset of the buffer, written at each flip |
+| (L1DA 2nd) | 0x038 | TP | written with the same value as L1DA |
+| DCM1 | 0x100 | DS (TP logs it) | display control, read only for us |
+| DCM2 | 0x104 | TP | written 3 after a flip: bit 0 RUF (latch at vsync, clears itself), bit 1 RUM |
+| L1EM | 0x120 | DG, TP | CAOFS field (low 13 bits) must be 0, else Cb/Cr swap + 1 px shift |
+| L1WX/WY | 0x124 | DG | window position (TP logs L1WP/L1WS) |
+| L1YCR0/1, L1YCG0/1, L1YCB0/1 | 0x1e0..0x1f4 | DG, TP | YC->RGB matrix |
 
+  PCI: vendor 0x10cf, device 0x202b (TP). TP maps only 4 KB at BAR3 + 0x100000 with
+  PROT_NOCACHE and refuses to write if HDP does not match the display width.
   BT.601 limited matrix: YCR 0x0000012b 0x01f00198, YCG 0x079c012b 0x01f0072f,
-  YCB 0x0204012b 0x01f00000.
+  YCB 0x0204012b 0x01f00000 (TP compares the current matrix against it; DG computes
+  the same base values).
+- Capture: TP unbinds it with `gf_vcap_update` (display 0, layer -1; rc 22 = refused) and
+  binds it back at the hand-back, retrying; surfaces from `gf_surface_create_layer`.
+  aacarmine uses `gf_vcap_bind_to_layer` (signature known) behind the `unbind` option.
+- Hand-back (TP): when HmiMain shows cid 28 (its lmgrShowDisplayables), L1 is returned,
+  the matrix put back only if it is still the one written, capture re-bound; L1 taken again
+  ~1.5 s after cid 28 leaves.
 - Flip: write L1DA = buffer offset, set DCM2.RUF, wait until RUF reads 0 (vsync), then ack.
   Flip thread at RR priority above the HMI, below the audio threads.
 
@@ -112,12 +126,18 @@ separate process, so a crash cannot take down the AA session).
 
 ```
 aacarmine dump [log]                          read-only: BARs + display-0 regs 0x000..0x1ff
-aacarmine pattern <s> [w=800|1280] [da=<hex>] [unbind] [matrix] [log]
+aacarmine pattern <s> [w=800|1280] [unbind] [matrix] [log]
 ```
+Without a console: put `AACARMINE.TXT` on the stick root next to `AAP/` with one line,
+e.g. `dump` or `pattern 5 unbind matrix`. The installer (copie_scr.sh) runs it once from
+/tmp before installing anything, logs to `AALOGS/aacarmine.txt`, writes
+`AACARMINE_RUN/EXIT` into AAINSTALL.TXT and renames the trigger to `AACARMINE.DONE`.
+Unknown words in the line -> not run (`AACARMINE_BAD_LINE`). The installer splash is on
+screen at that moment: if it hides L1, the log is still the result.
 `pattern` allocates one gf surface, fills UYVY colour bars with a white frame, points L1 at
 it for <s> seconds and writes back every register it touched (also on SIGINT/SIGTERM).
-It refuses to write if the L1DA candidate does not hold a VRAM-looking value (exit 6).
-`da=` lets us retarget the address register after reading a dump in the car.
+It writes L1M (L1C + stride), L1DA, +0x38 and DCM2 RUM|RUF, waits for RUF to clear, and
+refuses to write anything if HDP at +0x08 does not match the display width (exit 6).
 
 ## HMI coexistence
 
@@ -133,8 +153,8 @@ HmiMain still owns layer 26 / cid 28 for the reverse camera, DVD/TV and our own 
 
 ## Risks / open questions
 
-- Register offsets L1M/L1DA/DCM2 not verified on the CIC: run `aacarmine dump` first (with AA
-  video on and off) and compare which word changes with the capture buffers.
+- L1M/L1DA/DCM2 now come from TP (seen working in their plugin) but not yet run by us:
+  `aacarmine dump` first, then `pattern`.
 - The vcap driver may rewrite L1DA every capture frame even when unbound -> needs `unbind`;
   check the "L1DA overwritten" log lines of `pattern`.
 - Watchdog: HmiMain and other supervised processes can reset the CIC if blocked.
@@ -149,9 +169,9 @@ HmiMain still owns layer 26 / cid 28 for the reverse camera, DVD/TV and our own 
 
 ## Next steps
 
-1. Car: `aacarmine dump` with AA video showing and not showing; `aacarmine pattern 5`, then
-   with `unbind`, then `matrix`, then `w=1280`.
-2. Fix the register table from the dumps; add an L1M/stride write once known.
+1. Car (AACARMINE.TXT): `dump`; `pattern 5`; `pattern 5 unbind`; `pattern 5 unbind matrix`;
+   then `w=1280`.
+2. Adjust from the logs (L1EM CAOFS, "L1 not ours any more" lines = capture still writing).
 3. DSP: locate the decoder output descriptor behind the 0x8197adf4 table (C1A), write the
    wrapper skeleton (forwarding only), get dspload to place it in the gap, prove the image
    still decodes.
