@@ -1,0 +1,6 @@
+--- a/decoder/ih264d_api.c
++++ b/decoder/ih264d_api.c
+@@ -1,1 +1,3 @@
+             size = MAX(256000, ps_dec->u2_pic_wd * ps_dec->u2_pic_ht * 3 / 2);
++            /* AAPlugin DM642: one AA access unit; 512 KB is ~4 s of 1 Mbit/s in one frame */
++            size = MIN(size, 512 * 1024);

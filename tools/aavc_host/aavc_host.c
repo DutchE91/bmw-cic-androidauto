@@ -52,7 +52,7 @@ static int set_mode(iv_obj_t *h, IVD_VIDEO_DECODE_MODE_T mode)
     ip.s_ivd_ctl_set_config_ip_t.e_sub_cmd = IVD_CMD_CTL_SETPARAMS;
     ip.s_ivd_ctl_set_config_ip_t.u4_disp_wd = 0;
     ip.s_ivd_ctl_set_config_ip_t.e_frm_skip_mode = IVD_SKIP_NONE;
-    ip.s_ivd_ctl_set_config_ip_t.e_frm_out_mode = IVD_DISPLAY_FRAME_OUT;
+    ip.s_ivd_ctl_set_config_ip_t.e_frm_out_mode = getenv("AAVC_DISPLAY_OUT") ? IVD_DISPLAY_FRAME_OUT : IVD_DECODE_FRAME_OUT;
     ip.s_ivd_ctl_set_config_ip_t.e_vid_dec_mode = mode;
     return api(h, &ip, &op) == IV_SUCCESS ? 0 : -1;
 }

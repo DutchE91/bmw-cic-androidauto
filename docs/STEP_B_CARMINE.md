@@ -320,3 +320,27 @@ That does **not** fit the 4.8 MB free gap. Options:
 2. Lower size: 1280x480 coded directly (AA allows only 800x480, 1280x720, 1920x1080;
    1280x720 with margins is the way to get 1280 px wide), so not an option for AA.
 Next step: find vdd's pool base/size in the image and how XDM algAlloc hands memory out.
+
+### Further trims (same pixels: aavc_host output compared byte for byte)
+- `row-buffers-*`: with one core libavc reconstructs every MB group right after parsing it
+  (ih264d_decode_recon_tfr_nmb); the coefficient, packed-prediction and MB-info buffers are
+  restarted after each group and sized for 4 MB rows instead of a frame. 720p: -5.0 MB.
+- Decoder run in IVD_DECODE_FRAME_OUT (no display delay: AA Baseline has no reordering):
+  2 pictures instead of 3 and a 1-entry slice ref map. Also outputs the last 2 frames that
+  display mode kept back. 720p: -3.2 MB. aavc_host uses it (AAVC_DISPLAY_OUT=1 for the old
+  mode); frames identical in both modes (800x480 300 frames, 1280x720 148 frames).
+- `bitstream-cap`: dynamic bitstream buffer max 512 KB (larger access units are truncated by
+  libavc itself, buflen = MIN(buflen, buf_size - 8)).
+
+| stream | peak now (PC, 64-bit pointers) |
+|---|---|
+| AA 800x480 | 3.63 MB |
+| 1280x720 Baseline | 6.75 MB: 2 pictures 3.23, MV bank 1.62, bitstream 0.52, coeff 0.40, slice map 0.32, rest 0.66 |
+
+### Memory plan for 1280x720 on the DSP
+- vdecHeap is 12800 KB (dm642_research PROGRESS, CreateDecoder failure log). Margi's memTabs
+  and vdd's frame pool (~8.3 MB, "only 9 frames allocated" at 800) come out of it, so with
+  the pool in place ~4.2 MB are left for the decoder memTabs.
+- Fits without touching the pool: code + tables (~0.5 MB) and the 2 pictures (3.23 MB) as
+  static buffers in the free 4.8 MB gap; the rest (~3.3 MB) through our IALG alloc memTabs in
+  vdecHeap instead of Margi's.
