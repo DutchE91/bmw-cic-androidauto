@@ -1,6 +1,6 @@
 /* carmine.inc: step B host side in cicaalive (included by cicaalive.c).
  *
- * On (AAP_CARMINE_TXT = "on"): 3 UYVY buffers 1280x480 + a status surface in Carmine VRAM
+ * Always on: 3 UYVY buffers 1280x480 + a status surface in Carmine VRAM
  * (libgf), their PCI bus addresses go to the DSP block (src/aargb) in a config SEI in front
  * of every IDR. The DSP writes each decoded picture into the next buffer and then the
  * status block; a flip thread polls the status and points display-0 layer L1 at the newest
@@ -10,7 +10,7 @@
  * L1 is given back (registers restored, capture bound again) while the reverse camera is
  * shown (the plugin keeps AAP_CAM_FLAG while HmiMain shows its camera / PDC view) and at the
  * end of the session; taken again 1.5 s after the camera view has gone.
- * "on avc": the DSP decodes AA with our libavc build instead of the BMW decoder; a second
+ * The DSP decodes AA with our libavc build instead of the BMW decoder; a second
  * SEI then carries the stream's SPS/PPS (from the avcC) as hex text.
  * Register facts: docs/STEP_B_CARMINE.md (and src/aacarmine, the test tool). */
 #include <sys/neutrino.h>
@@ -223,25 +223,12 @@ static uint32_t cm_sps_pps_txt(char *txt, uint32_t max, const uint8_t *c, uint32
 static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avcc_n)
 {
     static int tried;
-    char txt[16] = "";
     unsigned i, y;
     if (!tried) {
-        FILE *fp = fopen(AAP_CARMINE_TXT, "r");
         tried = 1;
-        if (fp) {
-            char tok[16];
-            if (fscanf(fp, "%15s", txt) != 1) txt[0] = 0;
-            while (fscanf(fp, "%15s", tok) == 1)
-                if (!strcmp(tok, "avc")) cm.avc = 1;
-                else if (tok[0] >= '0' && tok[0] <= '9') {    /* pitch, then fmt overrides */
-                    if (!cm.pitch_over) cm.pitch_over = (uint32_t)strtoul(tok, 0, 0);
-                    else cm.fmt_over = (uint32_t)strtoul(tok, 0, 0);
-                }
-            fclose(fp);
-        }
-        cm.on = !strcmp(txt, "on");
-        if (!cm.on) return;
-        lg("CARMINE step B on%s", cm.avc ? ", libavc on the DSP" : "");
+        cm.on = 1;
+        cm.avc = 1;
+        lg("CARMINE step B on, libavc on the DSP");
         if (cm_init()) { lg("CARMINE init failed: step A picture only"); cm.on = 0; return; }
         for (i = 0; i < 3; i++)                      /* black, UYVY */
             for (y = 0; y < CM_H; y++) {

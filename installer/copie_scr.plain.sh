@@ -117,7 +117,7 @@ fi
 # Settings are read at each AA start: they never trigger a reboot.
 # voice_out.txt is obsolete (voice route fixed in the code: FABNavi + 0x58, mic 0x2E).
 [ -f "$DIR/voice_out.txt" ] && { rm -f "$DIR/voice_out.txt"; echo "SETTING_REMOVED voice_out.txt (obsolete)"; }
-for N in geom keymap vlead_ms video driver gps fullscreen carmine; do
+for N in geom keymap vlead_ms video driver gps fullscreen; do
  typeset -u U=$N
  F=
  for S in "$USB/$N.txt" "$USB/$N.TXT" "$USB/$U.TXT"; do
@@ -137,6 +137,7 @@ done
 for N in geomzoom geomwide; do
  [ -f "$DIR/$N.txt" ] && { rm -f "$DIR/$N.txt"; echo "SETTING_REMOVED $N.txt (geometry is built in)"; }
 done
+[ -f "$DIR/carmine.txt" ] && { rm -f "$DIR/carmine.txt"; echo "SETTING_REMOVED carmine.txt (step B always on)"; }
 prog "45 PATCHING DSP"
 # DSP image: always rebuilt from the car's own copy, installed only if different
 # Unknown image: copy the car's DSP image to the stick (AADUMP/) so support can be added.
@@ -162,7 +163,7 @@ dump() {   # dump SRC NAME PCT LABEL: copy to the stick once, keep an existing c
  else rm -f "$USB/AADUMP/$2.part"; echo "DUMP_FAILED $1 (stick full?)"; fi
  flush
 }
-# Step B DSP block (inert until cicaalive sends its config SEI, i.e. carmine.txt = on).
+# Step B DSP block (inert until cicaalive sends its config SEI at each AA session).
 AARGB=; [ -f "$PAY/aargb.bin" ] && AARGB="$PAY/aargb.bin"
 if ! "$V" patch /tmp/aap_dsp.bin $AARGB; then
  echo DSP_PATCH_FAILED_UNKNOWN_DSP_IMAGE

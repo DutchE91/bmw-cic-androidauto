@@ -227,7 +227,7 @@ HmiMain still owns layer 26 / cid 28 for the reverse camera, DVD/TV and our own 
 - `outid`, `nbufs/ysz/csz/pitch/fmt`: what the decoder hands out (pitch 0 or fmt 0 =
   picture skipped: set the override in carmine.txt).
 - `pcierr`/`pciis`: PCI master result. `seq` grows + `CARMINE first picture` + flips: done.
-- Without `carmine.txt` the car behaves as before (step A).
+- (Later: carmine.txt removed, step B with libavc always on; see step C v1 below.)
 
 ## Step C: own H.264 decoder on the DSP (libavc port) for 1280 px
 
@@ -345,9 +345,9 @@ Next step: find vdd's pool base/size in the image and how XDM algAlloc hands mem
   static buffers in the free 4.8 MB gap; the rest (~3.3 MB) through our IALG alloc memTabs in
   vdecHeap instead of Margi's.
 
-## Step C v1: libavc in place of Margi for AA ("on avc" in carmine.txt)
+## Step C v1: libavc in place of Margi for AA (always on, no setting)
 Chain:
-- cicaalive (carmine.inc): `carmine.txt` = `on avc` -> config SEI flag 1 and a second SEI
+- cicaalive (carmine.inc): always (carmine.txt removed; the installer deletes an old one) -> config SEI flag 1 and a second SEI
   "AAP1 <n> <hex>" with SPS/PPS (start codes) taken from the avcC (BMW path gets the avcC
   out of band, libavc needs them in band). No SPS/PPS SEI possible -> flag 0 (BMW decoder).
 - DSP block (aargb.bin, ~490 KB: aargb + libavc + our glue, one boot-table section at
@@ -374,4 +374,4 @@ dspload patch run on the PC against the C1A image: 70 sections, block intact, sl
 Not known until the car: the format of process()'s input buffer (assumed: one access unit,
 4-byte lengths; else "bad" counts up and nothing is decoded), what vdd does when the decoder
 reports no picture for every call, the stack depth of libavc, real decode time.
-First car test: AA at 800x480, `on avc`, read the CARMINE avc lines.
+First car test: AA at 800x480, read the CARMINE avc lines.
