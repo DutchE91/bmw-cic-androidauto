@@ -13,6 +13,9 @@ static int g_fmt = FMT_AAC;
 static int g_vmode;                /* 0 PTS+vlead, 1 no PTS, 2 PTS -1 (experimental) */
 static int g_dspclk;               /* "dspclk": video PTS from the DSP clock block (docs/CLOCK_BLOCK.md step 2) */
 static unsigned long g_dspclk_used, g_dspclk_fallback;
+static int g_vonly;                /* "vonly": no audio track; the DSP clock starts on video alone */
+static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet) */
+#define VONLY_WAIT_US 3000000u     /* no clock by then: silent audio track as before (fallback) */
 static int g_flowctl;              /* "flowctl": wait while libavc has > FC_LIMIT pictures pending */
 #define FC_LIMIT   4u
 #define FC_WAIT_US 400000u         /* longer: catch up (resync) instead of waiting more */
@@ -213,6 +216,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
     pid_t parent = getppid();
     d.h = d.dbg = d.cmd = d.strm = 0; d.have_mem = 0;
     d.buf_back = d.started = d.stopped = d.errors = d.fatal = 0; d.mra = 0;
+    g_vonly_idr_us = 0;
     g_clk = 0; g_afull = 0; g_resync = 0; g_apts = 0; g_aframes = 0; g_drain_since = 0;
     memset(g_ac, 0, sizeof g_ac);
     if (g_ar) { int c; for (c = 0; c < 3; c++) { g_ac[c].rpos = g_ar->wpos[c]; g_ac[c].gen = g_ar->gen[c]; } }
@@ -337,8 +341,24 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
             g_fc_sent++;
             if (waiting_idr) lg("FIRST IDR sent len=%u", (unsigned)h.len);
-            if (!g_clk && !prefilled) {
+            if (g_vonly && !g_vonly_idr_us) {
+                g_vonly_idr_us = now_us();
+                lg("VONLY first picture sent: no audio track, waiting up to %u ms for the DSP clock", VONLY_WAIT_US / 1000u);
+            }
+            if (g_vonly && !g_clk && ck.started && !prefilled) {   /* clock block says it runs */
+                uint64_t hn = now_us(), dus;
+                if (ck_dsp_us(hn, &dus)) {
+                    g_clk_us = hn - dus; g_clk = 1;
+                    lg("VONLY DSP clock started %u ms after the first IDR (%lu pictures): no audio sent",
+                       (unsigned)((hn - g_vonly_idr_us) / 1000u), frames + 1);
+                }
+            }
+            if (!g_clk && !prefilled && g_vonly && now_us() - g_vonly_idr_us < VONLY_WAIT_US) {
+                /* video only: no prefill yet */
+            } else if (!g_clk && !prefilled) {
                 uint64_t tw;
+                if (g_vonly) lg("VONLY no DSP clock %u ms after the first IDR -> silent audio track (fallback)",
+                                (unsigned)((now_us() - g_vonly_idr_us) / 1000u));
                 prefilled = 1;
                 /* audio prefill (silence) until audio pipe full / clock start (cap 8 s PTS) */
                 if (send_audio_header()) { rc = 1; break; }
@@ -401,9 +421,11 @@ static int live(int secs_unused)
                   if (!strcmp(w2, "dbg100")) g_dbglvl = 100;
                   else if (!strcmp(w2, "dspclk")) g_dspclk = 1;
                   else if (!strcmp(w2, "flowctl")) g_flowctl = 1;
+                  else if (!strcmp(w2, "vonly")) g_vonly = 1;
               }
               if (!strcmp(w, "dspclk")) g_dspclk = 1;
               if (!strcmp(w, "flowctl")) g_flowctl = 1;
+              if (!strcmp(w, "vonly")) g_vonly = 1;
           }
           fclose(fp);
       } }
@@ -412,8 +434,8 @@ static int live(int secs_unused)
      * seen, the prefill falls back to "assume started now" seconds late and every video
      * PTS is off -> black screen (car 2026-11-27). */
     if (g_dsp_c13 && g_dbglvl < 60) g_dbglvl = 60;
-    lg("video lead %u ms dsp_dbg=%u mode=%s%s%s", (unsigned)(vlead / 1000), g_dbglvl, g_vmode == 1 ? "nopts" : g_vmode == 2 ? "pts-1" : "pts",
-       g_dspclk ? " +dspclk" : "", g_flowctl ? " +flowctl" : "");
+    lg("video lead %u ms dsp_dbg=%u mode=%s%s%s%s", (unsigned)(vlead / 1000), g_dbglvl, g_vmode == 1 ? "nopts" : g_vmode == 2 ? "pts-1" : "pts",
+       g_dspclk ? " +dspclk" : "", g_flowctl ? " +flowctl" : "", g_vonly ? " +vonly" : "");
     r = ring_open(); if (!r) { lg("ring open failed errno=%d", errno); return 1; }
     r->reader_pid = (uint32_t)getpid();
     g_ring = r;

@@ -122,3 +122,9 @@ the real end-to-end delay can be compared before and after.
   once the backlog is shown). Logs "FLOWCTL ...".
 - With `dspclk`: the PTS moves at most 5 ms per frame away from (last PTS + host time
   since); jumps over 1 s are taken at once. Logs "DSPCLK slew/jump".
+
+## Video only (2026-12-07, switch "vonly", off by default)
+- No audio header and no silent prefill: the DSP clock is expected to start on video alone.
+  The clock block (ck.started) or the log line sets the host's clock start.
+- Fallback (unlike a hard error): no clock 3 s after the first IDR -> silent audio track as
+  before. Logs "VONLY ...". Not yet done: switching avSync repeat/skip off.
