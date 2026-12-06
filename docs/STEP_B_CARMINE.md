@@ -177,3 +177,31 @@ HmiMain still owns layer 26 / cid 28 for the reverse camera, DVD/TV and our own 
    still decodes.
 4. DSP: UYVY conversion + PCI write of one static frame; then the mailbox and triple buffer.
 5. Host flip thread inside the AA session + coexistence with cid 28.
+
+## Findings for the DSP side (2026-12-10, C1A 2363004)
+
+- Disassembly: `python tools/dsp_dis6x.py <addr> <len>` (TI dis6x on the boot-table image,
+  absolute addresses). capstone's C64x mode mis-decodes this image (parallel bits, MVKH);
+  use dis6x.
+- Free memory for our code + .bss: the image's sections end at 0x819f3960 below 0x81ec0000
+  (0x81ec0000.. is the vdd/avSync code section itself, e.g. AVPipeReady 0x81f18d94, so the
+  earlier "gap at 0x81ec0000" note was wrong). TP loads its blob at 0x819f70e0..0x81b00200
+  (AVCB header: load 0x819f70e0, end incl. .bss 0x81b00200), car-proven by them: that range
+  is not used by the BMW image at run time. Our wrapper goes there too (< 1.1 MB: 800x480
+  UYVY staging = 750 KB).
+- vdd task (C1A): "vddGetPicture() error=%d" logged at 0x81f1e0b4, "Decoded %d frames, PTS"
+  at 0x81f1ff80, "Decoded frame has id = %d" at 0x81f20794, "display (%dx%d), active,
+  stream" at 0x81f20b48, avSyncShowFrame at 0x81f19af8/0x81f19c6c. The picture descriptor
+  read at 0x81f1e0c8.. (*(ctx+0x40) -> words 2,3,4,11,12,13) is the next thing to name.
+- Decoder interface table 0x8197adf4: entries [0..11] + [16..19]; [4] and [6] tail-call
+  0x81fa8060 (shared helper), [9] is a command switch (cmplt 5), [1]/[5] are the large ones
+  (decode / get-picture candidates).
+- DM642 PCI master (TP uses these registers; layout from TI SPRU581): base 0x01C00000,
+  PCIIS +0x08 (status, write-1-to-clear), DSPMA +0x10 (DSP address), PCIMA +0x14 (PCI
+  address), PCIMC +0x18 (count bytes << 16 | start: 1 = write to PCI), +0x2c used once.
+  Max 0xffff bytes per transfer -> 40 KB segments (TP: "40 KB segments" / "one segment per
+  row"). L2 must be written back (L2WBAR/L2WWC) before a transfer reads SDRAM.
+- Host -> DSP addresses: TP sends them in an H.264 SEI (user_data_unregistered, own UUID),
+  which is why it wraps the decoder API (it sees the bitstream). Same plan for us, own UUID
+  and payload; DSP -> host status can live in VRAM (written by the same PCI path), so no
+  host RAM mailbox is needed.
