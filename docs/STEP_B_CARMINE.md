@@ -483,3 +483,9 @@ buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/
   main and used in the flip thread (first time this path ran in the car).
 - Now: cm_thread attaches/detaches gf_vcap itself; log lines before each step of the take
   and at the first flip; the crash line also gives the faulting pc.
+
+### Car run 5 (2026-12-11): gf_vcap_bind_to_layer(-1) is the crash
+- `CARMINE take: capture unbind` then `CRASH sig=11 addr=0xffffffff pc=0x080426bc`: the return
+  address of the gf_vcap_bind_to_layer(vcap, -1) call, also with the handle attached in the
+  flip thread. Capture is now left bound (vcap.on brings the old behaviour back); L1DA is
+  written at every flip and a foreign write is logged ("L1DA ... written by someone else").

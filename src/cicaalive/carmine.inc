@@ -60,6 +60,7 @@ static struct {
     int pci; void *pdev;
     uint64_t vram_cpu, vram_bus;
     gf_dev_t dev; gf_vcap_t vcap;
+    uint32_t last_l1da; unsigned l1da_foreign;
     gf_surface_t surf[4];
     gf_surface_info_t si[4];
     uint32_t off[4];                 /* VRAM offsets: 0..2 pictures, 3 status */
@@ -227,8 +228,13 @@ static void *cm_thread(void *u)
     uint32_t last_seq = 0, cam_gone_ms = 0, last_log = 0, t = 0;
     int have_pic = 0;
     (void)u;
-    if (!cm.vcap && gf_vcap_attach(&cm.vcap, cm.dev, 0, 0) != 0) { cm.vcap = 0; lg("CARMINE gf_vcap_attach failed (capture stays bound)"); }
-    else lg("CARMINE capture attached in the flip thread (%p)", (void *)cm.vcap);
+    /* car run 5 (2026-12-11): gf_vcap_bind_to_layer(vcap, -1) SIGSEGVs (fault 0xffffffff),
+       also from this thread. Capture stays bound unless AAP_DIR/vcap.on exists; L1DA is
+       written again at every flip and a foreign write is logged. */
+    if (access(AAP_DIR "/vcap.on", F_OK) == 0) {
+        if (!cm.vcap && gf_vcap_attach(&cm.vcap, cm.dev, 0, 0) != 0) { cm.vcap = 0; lg("CARMINE gf_vcap_attach failed (capture stays bound)"); }
+        else lg("CARMINE capture attached in the flip thread (%p)", (void *)cm.vcap);
+    } else lg("CARMINE capture left bound (no vcap.on)");
     while (!cm.quit) {
         int cam = access(AAP_CAM_FLAG, F_OK) == 0;
         uint32_t magic = stv[0], session = stv[4], seq = stv[2], buf = stv[3];
@@ -257,7 +263,10 @@ static void *cm_thread(void *u)
             if (t - cam_gone_ms < 1500u && cm.gives) continue;   /* after the camera: wait 1.5 s */
             cm_take();
         }
+        if (cm.flips && cm_rd(CM_L1DA) != cm.last_l1da && cm.l1da_foreign++ < 5)
+            lg("CARMINE L1DA %08x written by someone else (ours %08x)", (unsigned)cm_rd(CM_L1DA), (unsigned)cm.last_l1da);
         cm_wr(CM_L1DA, cm.off[buf]); cm_wr(CM_L1DA2, cm.off[buf]);
+        cm.last_l1da = cm.off[buf];
         cm_latch();
         if (!cm.flips) lg("CARMINE first flip: buffer %u", (unsigned)buf);
         cm.flips++;
