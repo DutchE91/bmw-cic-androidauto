@@ -88,7 +88,8 @@ static uint32_t g_arena_peak;
 /* top of the arena, never handed to libavc: one input NAL with a start code in front
  * (the DSP's own framework hands process() bare NAL units, car run 2026-12-11) */
 #define RAW_MAX (256u * 1024u)
-#define ARENA_TOP ((uintptr_t)aa_arena_end - RAW_MAX)
+static uintptr_t g_arena_top;      /* aa_arena_end - RAW_MAX, set in aavc_boot() */
+#define ARENA_TOP g_arena_top
 
 static void *ar_alloc(void *ctxt, WORD32 align, WORD32 size)
 {
@@ -124,6 +125,7 @@ void aavc_boot(void)
         memcpy((void *)c[1], c + 2, n);
         c = (const uint32_t *)((const uint8_t *)(c + 2) + ((n + 7u) & ~7u));
     }
+    { volatile uintptr_t e = (uintptr_t)aa_arena_end; g_arena_top = e - RAW_MAX; }   /* after .bss zeroing */
     timer_start();
 }
 
