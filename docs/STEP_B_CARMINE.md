@@ -228,3 +228,63 @@ HmiMain still owns layer 26 / cid 28 for the reverse camera, DVD/TV and our own 
   picture skipped: set the override in carmine.txt).
 - `pcierr`/`pciis`: PCI master result. `seq` grows + `CARMINE first picture` + flips: done.
 - Without `carmine.txt` the car behaves as before (step A).
+
+## Step C: own H.264 decoder on the DSP (libavc port) for 1280 px (2026-12-10)
+
+Why: the BMW decoder (Margi) caps the picture: SPS total MBs <= 1620 (0x81952814, PAL area;
+1280x720 = 3600) and a 720 px wide output frame pool (0x81f148ac; 800 -> "ReEstablishVport:
+MEMORY ALLOCATION ERROR only 9 frames allocated", car_logs/v46b/CICDSP26.RUN.TXT). Even the
+step-B wrapper would get Margi's 720 px picture. Full screen (1280x480 out of a 1280x720 AA
+stream with margins) needs our own decoder.
+
+Source: libavc (Android external/libavc, Apache-2.0), official commit e67b0aa, already in
+04_analysis/dm642_research/libavc (with its earlier Margi research). Our files:
+- `src/aavc/c64x/ih264_platform_macros.h` (C64x intrinsics: _lmbd, _swap4/_rotl),
+  `src/aavc/aavc_arch.c` (generic C kernels), `src/aavc/aavc_ithread.c` (single thread).
+- With them all 49 libavc common+decoder files compile for C64x with cl6x
+  (`-mv6400 --abi=coffabi --mem_model:data=far --gcc -O3`) without errors: .text 360 KB,
+  tables ~100 KB (95 KB of them CABAC). Still needed from outside: __divi/__divu/__remi/
+  __remu/__mpyll (TI RTS helpers, no data), memcpy/memset/qsort/snprintf/strnlen (own small
+  versions), no assert (NDEBUG), and our own .cinit processing (no C start-up on the DSP).
+- `tools/aavc_host` (PC, gcc): the same build on the PC. Real AA capture
+  (corpus 9daa52e6..., Android 800x480 Baseline) decodes: 1382 frames, checksum 5ee76d43.
+
+### Memory (measured with aavc_host, peak of libavc's own allocations)
+| stream | peak | fixed at create | size dependent |
+|---|---|---|---|
+| AA 800x480 Baseline | 12.6 MB | 6.5 MB | 6.1 MB |
+| iOS 720x270 High, 4 refs | 11.4 MB | 6.5 MB | 4.9 MB |
+
+- Fixed: 256 PPS x 20296 B = 5.2 MB and 32 SPS x 20296 B = 0.65 MB (scaling lists in each).
+  AA uses PPS/SPS id 0: MAX_NUM_PIC_PARAMS / MAX_NUM_SEQ_PARAMS down to 4/4 saves ~5.7 MB
+  (needs a small libavc patch; ids above the limit are rejected by the parser).
+- Size dependent at 800x480: picture buffers 2.18 MB, colocated-MV bank 1.37 MB, display/
+  format buffer 0.77 MB, others ~1.3 MB. 1280x720 is 2.4x the area: ~15 MB as is. For AA
+  (Baseline, 1 reference, no B frames) the target is 2 padded pictures (~3.1 MB at 1280x720)
+  + small state: needs libavc's buffer counts bounded for Baseline, no display copy (convert
+  to UYVY strips straight from the decoded picture), no MV bank for B.
+
+### DSP memory map (C1A, from the boot table; dspimg sections)
+- 0x00000000..0x00037780 internal L2 used as SRAM by the image (222 KB of 256 KB); CCFG is
+  set at run time (0x8199a4a8, 0x81f9eddc). L2 is full: hot code/tables for the decoder
+  must reuse Margi's L2 work areas while Margi is not running (the earlier research maps
+  Margi's overlays).
+- 0x80000000..0x81894300 (24.6 MB): not in the image; run-time buffers (ES rings at
+  0x816d7080.., 0x817d7080.., 0x81808400.., 0x81871300..) and vdd's frame pool (~8.3 MB:
+  10 x 720x576 4:2:2, or 9 at 800 px).
+- 0x81894300..0x819f3960 code/data of the image.
+- **0x819f3960..0x81ec0000 (4.80 MB): no reference anywhere in the image** (no MVK/MVKH
+  constant, no data pointer). Free for us. TP uses 0x819f7000..0x81b00200 of it.
+- 0x81ec0000..0x81ff2990 vdd/avSync code and data.
+- So: code + tables (~0.5 MB) + 2 pictures at 1280x720 (~3.1 MB) + state fit in the 4.8 MB
+  gap only after the trims above; otherwise the decoder's memory must come from vdd's heap
+  through XDM algAlloc/memTab (what TP does: "memTab ... refused", "arena peak").
+
+### Next
+1. libavc patch (kept in `patches/`, applied by tools/build.py): small PPS/SPS limits, Baseline
+   buffer bounds; measure again with aavc_host (target < 4 MB at 1280x720).
+2. A 1280x720 Baseline test stream (libavc's own encoder, built on the PC) for aavc_host.
+3. DSP link of the whole decoder at 0x819f7000 (with our memcpy/memset, cinit, RTS helpers)
+   and an XDM IALG/IVIDDEC front end in the slots of the 0x8197adf4 table.
+4. Cycle count: run aavc_host-like decoding in TI's simulator? (not in cgt 7.4) -> first real
+   number comes from the DSP status block (decode us per picture).
