@@ -7,6 +7,7 @@
 #include "ih264_typedefs.h"
 #include "ih264_inter_pred_filters.h"
 #include "ih264_deblk_edge_filters.h"
+#include "ih264_trans_quant_itrans_iquant.h"
 
 void aavc_c64x_inter_pred_luma_copy(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
 void aavc_c64x_inter_pred_chroma(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32, WORD32);
@@ -95,6 +96,56 @@ static int deblk_cases(void)
     return n;
 }
 
+typedef void iqfn(WORD16 *, UWORD8 *, UWORD8 *, WORD32, WORD32, const UWORD16 *, const UWORD16 *,
+                  UWORD32, WORD16 *, WORD32, WORD16 *);
+typedef void iqcfn(WORD16 *, UWORD8 *, UWORD8 *, WORD32, WORD32, const UWORD16 *, const UWORD16 *,
+                   UWORD32, WORD16 *, WORD16 *);
+iqfn aavc_c64x_iquant_itrans_recon_4x4, aavc_c64x_iquant_itrans_recon_4x4_dc;
+iqcfn aavc_c64x_iquant_itrans_recon_chroma_4x4, aavc_c64x_iquant_itrans_recon_chroma_4x4_dc;
+
+/* inverse transform: random levels (mostly small, sometimes large), scales and qp */
+static int itrans_cases(void)
+{
+    static UWORD8 pred[16 * 8], o0[16 * 8], o1[16 * 8];
+    WORD16 src[16], t0[16], t1[16], dc[1];
+    UWORD16 is[16], ws[16];
+    int it, i, f, n = 0;
+    for (it = 0; it < 100000; it++) {
+        int big = rand() % 8 == 0;
+        UWORD32 qp = rand() % 9;
+        int iq1 = rand() & 1;
+        for (i = 0; i < 16; i++) {
+            src[i] = (WORD16)(big ? rand() % 4096 - 2048 : (rand() % 4 ? 0 : rand() % 41 - 20));
+            is[i] = (UWORD16)(10 + rand() % 16);
+            ws[i] = (UWORD16)(rand() % 4 ? 16 : 1 + rand() % 255);
+        }
+        dc[0] = (WORD16)(big ? rand() % 65536 - 32768 : rand() % 2001 - 1000);
+        for (i = 0; i < (int)sizeof pred; i++) pred[i] = (UWORD8)rand();
+        for (f = 0; f < 4; f++) {
+            for (i = 0; i < (int)sizeof o0; i++) o0[i] = o1[i] = (UWORD8)(i * 7);
+            memset(t0, 0, sizeof t0);
+            memset(t1, 0, sizeof t1);
+            if (f == 0) {
+                ih264_iquant_itrans_recon_4x4(src, pred, o0, 16, 16, is, ws, qp, t0, iq1, dc);
+                aavc_c64x_iquant_itrans_recon_4x4(src, pred, o1, 16, 16, is, ws, qp, t1, iq1, dc);
+            } else if (f == 1) {
+                ih264_iquant_itrans_recon_4x4_dc(src, pred, o0, 16, 16, is, ws, qp, t0, iq1, dc);
+                aavc_c64x_iquant_itrans_recon_4x4_dc(src, pred, o1, 16, 16, is, ws, qp, t1, iq1, dc);
+            } else if (f == 2) {
+                ih264_iquant_itrans_recon_chroma_4x4(src, pred + 1, o0 + 1, 16, 16, is, ws, qp, t0, dc);
+                aavc_c64x_iquant_itrans_recon_chroma_4x4(src, pred + 1, o1 + 1, 16, 16, is, ws, qp, t1, dc);
+            } else {
+                ih264_iquant_itrans_recon_chroma_4x4_dc(src, pred, o0, 16, 16, is, ws, qp, t0, dc);
+                aavc_c64x_iquant_itrans_recon_chroma_4x4_dc(src, pred, o1, 16, 16, is, ws, qp, t1, dc);
+            }
+            if (memcmp(o0, o1, sizeof o0) && fails++ < 10)
+                printf("FAIL itrans f%d qp %u big %d\n", f, (unsigned)qp, big);
+            n++;
+        }
+    }
+    return n;
+}
+
 #define STRD 64
 static UWORD8 src[STRD * 40], d0[STRD * 40], d1[STRD * 40];
 
@@ -146,6 +197,7 @@ int main(void)
                     }
             }
     n += deblk_cases();
+    n += itrans_cases();
     printf("deblocking: %d cases changed the picture\n", deblk_changed);
     printf("%ld cases, %d failures\n", n, fails);
     return fails != 0;

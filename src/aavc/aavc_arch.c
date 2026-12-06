@@ -33,6 +33,15 @@ void aavc_c64x_deblk_chroma_horz_bslt4(UWORD8 *, WORD32, WORD32, WORD32, WORD32,
                                        const UWORD8 *, const UWORD8 *);
 void aavc_c64x_deblk_chroma_vert_bslt4(UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32, UWORD32,
                                        const UWORD8 *, const UWORD8 *);
+void aavc_c64x_iquant_itrans_recon_4x4(WORD16 *, UWORD8 *, UWORD8 *, WORD32, WORD32, const UWORD16 *,
+                                       const UWORD16 *, UWORD32, WORD16 *, WORD32, WORD16 *);
+void aavc_c64x_iquant_itrans_recon_4x4_dc(WORD16 *, UWORD8 *, UWORD8 *, WORD32, WORD32, const UWORD16 *,
+                                          const UWORD16 *, UWORD32, WORD16 *, WORD32, WORD16 *);
+void aavc_c64x_iquant_itrans_recon_chroma_4x4(WORD16 *, UWORD8 *, UWORD8 *, WORD32, WORD32, const UWORD16 *,
+                                              const UWORD16 *, UWORD32, WORD16 *, WORD16 *);
+void aavc_c64x_iquant_itrans_recon_chroma_4x4_dc(WORD16 *, UWORD8 *, UWORD8 *, WORD32, WORD32,
+                                                 const UWORD16 *, const UWORD16 *, UWORD32, WORD16 *,
+                                                 WORD16 *);
 #endif
 
 void ih264d_init_function_ptr(dec_struct_t *ps_codec)
@@ -64,6 +73,10 @@ void ih264d_init_function_ptr(dec_struct_t *ps_codec)
     ps_codec->pf_deblk_chroma_vert_bs4 = aavc_c64x_deblk_chroma_vert_bs4;
     ps_codec->pf_deblk_chroma_horz_bslt4 = aavc_c64x_deblk_chroma_horz_bslt4;
     ps_codec->pf_deblk_chroma_vert_bslt4 = aavc_c64x_deblk_chroma_vert_bslt4;
+    ps_codec->pf_iquant_itrans_recon_luma_4x4 = aavc_c64x_iquant_itrans_recon_4x4;
+    ps_codec->pf_iquant_itrans_recon_luma_4x4_dc = aavc_c64x_iquant_itrans_recon_4x4_dc;
+    ps_codec->pf_iquant_itrans_recon_chroma_4x4 = aavc_c64x_iquant_itrans_recon_chroma_4x4;
+    ps_codec->pf_iquant_itrans_recon_chroma_4x4_dc = aavc_c64x_iquant_itrans_recon_chroma_4x4_dc;
 #endif
 }
 

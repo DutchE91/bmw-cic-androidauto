@@ -37,7 +37,7 @@ inc = ['-I', str(L / 'common/x86'), '-I', str(L / 'common'), '-I', str(L / 'deco
 if a.test:
     exe = str(Path(a.out).with_name('c64x_test.exe'))
     subprocess.run(['gcc', '-O2', '-g', '-w'] + inc + ['-I', str(ROOT / 'src/aavc/c64x'), '-o', exe,
-                    str(L / 'common/ih264_inter_pred_filters.c'), str(L / 'common/ih264_deblk_edge_filters.c'), str(ROOT / 'tools/aavc_host/c64x_test.c')] + c64,
+                    str(L / 'common/ih264_inter_pred_filters.c'), str(L / 'common/ih264_deblk_edge_filters.c'), str(L / 'common/ih264_iquant_itrans_recon.c'), str(ROOT / 'tools/aavc_host/c64x_test.c')] + c64,
                    check=True)
     sys.exit(subprocess.run([exe]).returncode)
 if a.c64x:

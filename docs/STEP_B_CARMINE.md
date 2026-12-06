@@ -388,4 +388,14 @@ stream, 1384 frames: inter_pred_chroma 24 %, inter_pred_luma_copy 9 %, fmt_conv_
   pixels past the generic filter's reach (inside the reference padding).
 - Test: 233600 kernel cases byte-exact; full decode equal to generic on 5 streams (800x480,
   720x270, 720x576). DSP build: 0 warnings, aargb.bin 493120 B.
-Not yet measured on the DSP. Next: deblocking, iquant/itrans/recon, fmt_conv.
+- `aavc_c64x_deblk.c`: deblocking, luma and chroma, horizontal and vertical edges, bS 4 and
+  bS < 4 (MBAFF variants stay generic). Four samples per word, decisions as byte masks
+  (SUBABS4/CMPGTU4/XPND4), arithmetic in 16-bit lanes; vertical luma edges through a 4x4 byte
+  transpose, vertical chroma edges two rows per word (Cb,Cr,Cb,Cr).
+- `aavc_c64x_itrans.c`: 4x4 inverse quantisation + transform + reconstruction, luma, chroma
+  and DC-only. Keeps generic's 16-bit intermediates; (x+32)>>6 done without overflow.
+  8x8 (High profile) stays generic.
+- Test: 713600 kernel cases byte-exact (deblocking: 62579 of 80000 cases really filter);
+  full decode equal to generic on 5 streams. DSP build 0 warnings, aargb.bin 500416 B.
+Not yet measured on the DSP. Left generic: fmt_conv (whole-picture copy to the output
+buffer), padding, intra prediction, 8x8 transform, CAVLC/CABAC parsing.

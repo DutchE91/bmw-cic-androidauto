@@ -274,7 +274,7 @@ def build_aargb(t, b):
     own = []
     for f in ('aargb/aargb.c', 'aavc/aavc_dsp.c', 'aavc/aavc_arch.c', 'aavc/aavc_ithread.c', 'aavc/aavc_stack.asm',
               'aavc/c64x/aavc_c64x_inter.c', 'aavc/c64x/aavc_c64x_luma.c',
-              'aavc/c64x/aavc_c64x_deblk.c'):
+              'aavc/c64x/aavc_c64x_deblk.c', 'aavc/c64x/aavc_c64x_itrans.c'):
         shutil.copyfile(SRC / f, d / Path(f).name)
         own.append(Path(f).name)
     shutil.copyfile(SRC / 'aargb/aargb.cmd', d / 'aargb.cmd')

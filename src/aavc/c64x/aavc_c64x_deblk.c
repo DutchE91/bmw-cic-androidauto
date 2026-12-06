@@ -135,7 +135,7 @@ static inline void chroma_edge(uint32_t *v, uint32_t a4, uint32_t b4, uint32_t t
     if (tc) {
         normal_p0q0(p1, p0, q0, q1, tc, &np0, &nq0);
     } else {
-        uint32_t a, b, c, d;
+        uint32_t a, b, c;
         strong_bytes(0, 0, p1, p0, q0, q1, &a, &b, &c, &np0);
         strong_bytes(0, 0, q1, q0, p0, p1, &a, &b, &c, &nq0);
     }
