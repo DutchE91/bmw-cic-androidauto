@@ -102,6 +102,16 @@ int av_native_stop(void)
     if(n.r){n.r->cfg_len=0;n.r->cfg_gen++;}
     return 0;
 }
+/* How far the DSP's picture is behind (ms), as cicaalive last reported it; 0 when no
+ * reader is attached or the report is older than 1 s. */
+int av_native_lag_ms(void)
+{
+    struct timespec t; uint32_t now;
+    if(!n.r || !n.r->reader_pid) return 0;
+    clock_gettime(CLOCK_MONOTONIC,&t); now=(uint32_t)(t.tv_sec*1000u+t.tv_nsec/1000000u);
+    if(now-n.r->lag_at_ms>1000u) return 0;
+    return (int)n.r->lag_ms;
+}
 /* aa_core asks: should we poke the phone for a new IDR (reader attached late)? */
 int av_native_want_idr(void)
 {

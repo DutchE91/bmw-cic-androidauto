@@ -53,6 +53,7 @@ typedef struct {
     /* video */
     int vfd; unsigned long vbytes, vframes; int vsession;
     int cfd; unsigned long cbytes;   /* v26 CAP1 framed capture */
+    int ack_pending; unsigned long long ack_since; unsigned long ack_held, ack_forced;
 } aa_t;
 
 static aa_t g_aa;
@@ -259,6 +260,30 @@ static unsigned long long mono_us(void)
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (unsigned long long)t.tv_sec * 1000000ULL + (unsigned long long)t.tv_nsec / 1000ULL;
 }
+
+/* Video flow control. The phone sends the next frame only after our ACK (max_unacked 1).
+ * Car log 2026-12: the DSP shows fewer pictures than the phone's 30 per second, the delay
+ * grew until the backlog watchdog resynced (picture frozen, then a fresh IDR = black
+ * flash) every 30 s. So the ACK is held while cicaalive reports the DSP more than 200 ms
+ * behind: the phone waits and its encoder skips frames, the stream stays valid and the
+ * DSP catches up. Never held more than 200 ms per frame (no stall if reports stop). */
+#define ACK_LAG_MS  200
+#define ACK_HOLD_US 200000ull
+static int video_ack_poll(aa_t *a)
+{
+    pb_t ack; int lag;
+    if (!a->ack_pending) return 0;
+    lag = av_native_lag_ms();
+    if (lag > ACK_LAG_MS) {
+        if (mono_us() - a->ack_since < ACK_HOLD_US) return 0;
+        a->ack_forced++;
+    }
+    if (mono_us() - a->ack_since >= 20000ull) a->ack_held++;
+    a->ack_pending = 0;
+    memset(&ack, 0, sizeof ack);
+    pb_u(&ack, 1, (unsigned long)a->vsession); pb_u(&ack, 2, 1);
+    return send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n) ? -1 : 0;
+}
 static void input_drain(aa_t *a);
 /* Optional settings (AAP_VIDEO_TXT, AAP_DRIVER_TXT), read at every connection. */
 static int read_small(const char *path, char *b, int size)
@@ -415,10 +440,10 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
     if (a->vframes < 3) hexline(a, "AA video", p + off, n - off);
     ++a->vframes;
     if (a->vframes % 30 == 1)
-        a->lg("AA video frames=%lu bytes=%lu", a->vframes, a->vbytes);
-    {   pb_t ack; memset(&ack, 0, sizeof ack);
-        pb_u(&ack, 1, (unsigned long)a->vsession); pb_u(&ack, 2, 1);
-        if (send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n)) return -1; }
+        a->lg("AA video frames=%lu bytes=%lu acks held=%lu forced=%lu lag=%d ms", a->vframes, a->vbytes,
+              a->ack_held, a->ack_forced, av_native_lag_ms());
+    a->ack_pending = 1; a->ack_since = mono_us();
+    if (video_ack_poll(a)) return -1;
     /* v47 LIVE1: reader (cicaalive) attached late -> force a fresh IDR by
        toggling video focus native(2) -> projected(1). */
     if (av_native_want_idr()) {
@@ -742,6 +767,7 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
         int r;
         if (av_failed()) { snprintf(summary,sn,"V13 video backend failure (see log)"); break; }
         input_drain(a);
+        if (video_ack_poll(a)) { snprintf(summary, sn, "video ACK send failed"); break; }
         r = read_msg(a, 20);
         if (r == 0) { ++idle; continue; }
         if (r < 0) {

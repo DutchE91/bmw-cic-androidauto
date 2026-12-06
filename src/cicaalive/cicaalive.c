@@ -189,6 +189,10 @@ static void backlog_watch(const unsigned char *b, unsigned n)
     }
     if (shown > elapsed + 1000000u) return;                     /* implausible */
     delay = (int32_t)(elapsed - shown);
+    if (g_ring) {                                               /* flow control (libcicaa) */
+        g_ring->lag_ms = delay > 0 ? (uint32_t)delay / 1000u : 0;
+        g_ring->lag_at_ms = (uint32_t)(now_us() / 1000u);
+    }
     since = g_drain_since;
     if (since) {                                                /* resync pending */
         if (now - since >= 2700000u) { g_drain_since = 0; lg("DRAIN %d (timeout)", (int)delay); return; }
