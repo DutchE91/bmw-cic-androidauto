@@ -117,15 +117,35 @@ static void *worker(void *arg)
     st("Waiting for phone on USB...");
     /* 30 s instead of 120 s: a Connect without phone used to stay armed for two minutes
        and then connected by surprise when the phone was plugged in later. */
-    if (aa_usb_open(lg, st, 30, &t) != 0) {
-        snprintf(g_result, sizeof g_result, "no Android Auto phone detected");
-        st("No phone");
-    } else {
-        stage = aa_session(&t, &pki, lg, st, sum, sizeof sum);
-        snprintf(g_result, sizeof g_result, "stage %d/7: %s", stage, sum);
-        st(stage >= 7 ? "Session ended" : "Session ended with error");
+    {
+        extern int g_aa_stale_frames;
+        int tries;
+        for (tries = 0; tries < 2; ++tries) {
+            g_aa_stale_frames = 0;
+            if (aa_usb_open(lg, st, 30, &t) != 0) {
+                snprintf(g_result, sizeof g_result, "no Android Auto phone detected");
+                st("No phone");
+                aa_usb_close();
+                break;
+            }
+            stage = aa_session(&t, &pki, lg, st, sum, sizeof sum);
+            snprintf(g_result, sizeof g_result, "stage %d/7: %s", stage, sum);
+            /* V61 (issue 45): version answered, TLS not, and frames of an old session seen:
+               the phone is stuck in the session that broke. USB reset of the phone and one
+               more attempt (it enumerates again and starts AA afresh). */
+            if (tries == 0 && stage == 1 && g_aa_stale_frames > 0) {
+                lg("V61 phone stuck in an old session (%d stale frames) -> USB reset, retry", g_aa_stale_frames);
+                st("AA: resetting the phone's USB");
+                aa_usb_reset();
+                aa_usb_close();
+                sleep(3);
+                continue;
+            }
+            st(stage >= 7 ? "Session ended" : "Session ended with error");
+            aa_usb_close();
+            break;
+        }
     }
-    aa_usb_close();
     free(crt); free(key);
     lg("RESULT %s", g_result);
     g_busy = 0;

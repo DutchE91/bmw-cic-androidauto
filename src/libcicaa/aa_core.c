@@ -56,6 +56,8 @@ typedef struct {
 } aa_t;
 
 static aa_t g_aa;
+/* V61: encrypted frames of an older session seen before TLS (phone still in it) */
+int g_aa_stale_frames;
 
 static const char *ctlname(int id)
 {
@@ -167,6 +169,7 @@ static int read_msg(aa_t *a, int timeout_ms)
                     memmove(a->rx, a->rx + hdr + sz, a->rxn - hdr - sz);
                     a->rxn -= hdr + sz;
                     a->lg("V60 skipped stale encrypted frame before TLS");
+                    g_aa_stale_frames++;
                     continue;
                 }
                 tin_push(a, a->rx + hdr, sz);
@@ -737,7 +740,21 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
         input_drain(a);
         r = read_msg(a, 20);
         if (r == 0) { ++idle; continue; }
-        if (r < 0) { lg("AA session read rc=%d", r); break; }
+        if (r < 0) {
+            lg("AA session read rc=%d", r);
+            /* V61 (issue 45): a broken record (MAC failure, -4) only ends our read side; the
+               write keys are still good. Without a goodbye the phone keeps this session open,
+               keeps sending its frames and ignores the next TLS handshake until the cable is
+               re-plugged. So ByeByeRequest is sent anyway (not after a USB error: nothing
+               would get through). */
+            if (r == -4) {
+                pb_t ev; memset(&ev, 0, sizeof ev); pb_u(&ev, 1, 1);
+                lg(send_msg(a, CH_CONTROL, 0, M_SHUTDOWN_REQ, ev.b, ev.n) ? "V61 session lost: SHUTDOWN_REQUEST failed"
+                                                                         : "V61 session lost: SHUTDOWN_REQUEST sent");
+                usleep(300000);
+            }
+            break;
+        }
         idle = 0;
         if (dispatch(a, &stage, summary, sn)) break;
         if (stage >= 7 && a->vframes % 60 == 0) {

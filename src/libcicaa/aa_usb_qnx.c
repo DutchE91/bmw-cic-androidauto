@@ -304,6 +304,19 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
     return -2;
 }
 
+/* V61: USB reset of the attached phone (port reset, the phone enumerates again). Used
+ * when the phone is stuck in an old AA session: the AOA restart alone does not end it
+ * (car log issue 45: same 18d1:2d00 device, no REMOVE/INSERT, TLS never answered). */
+int aa_usb_reset(void)
+{
+    int rc;
+    if (!g_acc) return -1;
+    if (g_in_pending && g_pin) { usbd_abort_pipe(g_pin); xw_wait(&g_win, 500); g_in_pending = 0; }
+    rc = usbd_reset_device(g_acc);
+    if (LG) LG("V61 USB reset of the phone rc=%d", rc);
+    return rc;
+}
+
 void aa_usb_close(void)
 {
     if (g_in_pending && g_pin) { usbd_abort_pipe(g_pin); xw_wait(&g_win, 500); g_in_pending = 0; }
