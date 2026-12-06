@@ -40,9 +40,10 @@ int main(int argc, char **argv)
                 if (t == 8) { aavc_set_sps_pps(sp, spn); spn = 0; }
             } else {
                 aavc_pic_t pic;
+                int raw = getenv("RAWNAL") != 0;     /* bare NAL per call, as the car's framework does */
                 nal[0] = (uint8_t)(len >> 24); nal[1] = (uint8_t)(len >> 16); nal[2] = (uint8_t)(len >> 8); nal[3] = (uint8_t)len;
                 memcpy(nal + 4, bs + s, (size_t)len);
-                if (aavc_decode(nal, (uint32_t)len + 4, &pic) > 0) {
+                if (aavc_decode(raw ? nal + 4 : nal, (uint32_t)len + (raw ? 0 : 4), &pic) > 0) {
                     /* same checksum as before: planar Y, then Cb, then Cr, rows without pitch */
                     uint32_t x, y, step = pic.fmt == 3 ? 2 : 1;
                     pics++;
@@ -61,7 +62,7 @@ int main(int argc, char **argv)
         }
         for (s = e; s + 3 < n && !(bs[s] == 0 && bs[s + 1] == 0 && bs[s + 2] == 1); s++) ;
     }
-    printf("== %u pictures %ux%u, checksum %08x, state %d err %x calls %u bad %u resets %u, arena peak %u B (%.2f MB)\n",
+    printf("raw %u\n", aavc_st.raw_nals); printf("== %u pictures %ux%u, checksum %08x, state %d err %x calls %u bad %u resets %u, arena peak %u B (%.2f MB)\n",
            pics, aavc_st.wd, aavc_st.ht, (unsigned)sum, (int)aavc_st.state, (unsigned)aavc_st.err, aavc_st.calls,
            aavc_st.bad_input, aavc_st.resets, aavc_st.arena_peak, aavc_st.arena_peak / 1048576.0);
     return 0;

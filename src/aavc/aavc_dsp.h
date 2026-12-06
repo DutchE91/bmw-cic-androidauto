@@ -10,6 +10,7 @@ typedef struct {
     uint32_t calls, pictures, bad_input, resets;
     uint32_t last_ticks, max_ticks, sum_ticks;   /* decode time, timer ticks (CPU/8) */
     uint32_t arena_peak;
+    uint32_t raw_nals;        /* inputs taken as one bare NAL unit */
 } aavc_stats_t;
 
 /* decoded picture, read in place: luma pitch, chroma pitch; fmt 3 = 4:2:0 semi-planar

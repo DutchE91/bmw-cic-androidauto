@@ -85,12 +85,16 @@ uint32_t aavc_ticks(void) { return g_timer ? TREG(g_timer, 8) : 0; }   /* CPU/8 
 /* ---- arena ---- */
 static uint8_t *g_arena;
 static uint32_t g_arena_peak;
+/* top of the arena, never handed to libavc: one input NAL with a start code in front
+ * (the DSP's own framework hands process() bare NAL units, car run 2026-12-11) */
+#define RAW_MAX (256u * 1024u)
+#define ARENA_TOP ((uintptr_t)aa_arena_end - RAW_MAX)
 
 static void *ar_alloc(void *ctxt, WORD32 align, WORD32 size)
 {
     uintptr_t a = ((uintptr_t)g_arena + (uintptr_t)align - 1u) & ~((uintptr_t)align - 1u);
     (void)ctxt;
-    if (size < 0 || a + (uintptr_t)size > (uintptr_t)aa_arena_end) return 0;
+    if (size < 0 || a + (uintptr_t)size > ARENA_TOP) return 0;
     g_arena = (uint8_t *)(a + (uintptr_t)size);
     if ((uint32_t)(g_arena - aa_arena_start) > g_arena_peak) g_arena_peak = (uint32_t)(g_arena - aa_arena_start);
     return (void *)a;
@@ -226,6 +230,23 @@ void aavc_set_sps_pps(const uint8_t *annexb, uint32_t n)
 
 static struct { uint8_t *s; uint32_t n; } g_arg;
 
+/* the input as Annex B: 4-byte lengths (AVC) rewritten in place; Annex B as it is; else one
+ * bare NAL unit (forbidden bit 0, type 1..23) copied behind a start code. 0: not usable. */
+static uint32_t input_annexb(uint8_t **ps, uint32_t n)
+{
+    uint8_t *s = *ps, *raw;
+    uint32_t m;
+    if (n >= 5 && (m = to_annexb(s, n)) != 0) return m;
+    if (n >= 4 && s[0] == 0 && s[1] == 0 && (s[2] == 1 || (s[2] == 0 && s[3] == 1))) return n;
+    if (!n || (s[0] & 0x80) || !(s[0] & 31) || (s[0] & 31) > 23 || n + 4 > RAW_MAX) return 0;
+    raw = (uint8_t *)ARENA_TOP;
+    raw[0] = 0; raw[1] = 0; raw[2] = 0; raw[3] = 1;
+    memcpy(raw + 4, s, n);
+    *ps = raw;
+    aavc_st.raw_nals++;
+    return n + 4;
+}
+
 static int32_t run(void *u)
 {
     uint32_t n, t0;
@@ -244,10 +265,13 @@ static int32_t run(void *u)
         g_sps_pps_fed = 1;
         aavc_st.state = 2;
     }
-    n = to_annexb(g_arg.s, g_arg.n);
-    if (!n) { aavc_st.bad_input++; return 0; }
-    t0 = aavc_ticks();
-    r = decode(g_arg.s, n);
+    {
+        uint8_t *in = g_arg.s;
+        n = input_annexb(&in, g_arg.n);
+        if (!n) { aavc_st.bad_input++; return 0; }
+        t0 = aavc_ticks();
+        r = decode(in, n);
+    }
     t0 = aavc_ticks() - t0;
     aavc_st.calls++;
     aavc_st.last_ticks = t0;

@@ -466,3 +466,12 @@ buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/
   are position independent: checked in the disassembly, no absolute code addresses, no
   calls out, no switch tables).
 - DSP log: "AARG kernels in L2 on/off". Compare "us avg/max" with and without the file.
+
+### Car run 3 (2026-12-11): config seen, libavc got nothing
+- `AARG cfg ... flags 3` and libavc created 800x480 (descriptor fix works), but every input
+  was rejected (`bad` = all input calls, avc calls 0): the DSP's framework hands process()
+  one bare NAL unit per call (no start code, no length: "67 42 80 1f..." = the SPS).
+- aavc now takes AVC (4-byte lengths), Annex B, or one bare NAL (copied behind a start code
+  into 256 KB reserved at the top of the arena). PC: same checksum fed bare NALs (RAWNAL=1).
+- Calls alternate input-only / output-only descriptors (raw 0/1/2): output-only calls still
+  go to the BMW decoder.
