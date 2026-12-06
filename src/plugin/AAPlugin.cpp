@@ -800,12 +800,14 @@ static void cam_tick() {
     typedef void (*SetAlpha)(void*, unsigned, unsigned);
     if (cur > 0 && cur != 8 && !g_cam_view) {
         g_cam_view = 1; g_cam_gone_ms = 0;
+        { int f = open(AAP_CAM_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }   /* step B: cicaalive gives L1 back */
         alog_val("camera guard: view on screen, sink source", cur);
         if (g_focus_hold_ms) { g_focus_hold_ms = 0; alog("camera guard: held focus event dropped"); }
         menu_restore();
         if (g_iba_layer && g_iba_mgr) ((SetAlpha)(*(unsigned long**)g_iba_mgr)[14])(g_iba_mgr, 26, g_iba_alpha);
     } else if (g_cam_view && cur >= 0 && (cur == 0 || cur == 8)) {
         g_cam_view = 0; g_cam_gone_ms = now;
+        unlink(AAP_CAM_FLAG);
         alog_val("camera guard: view gone, sink source", cur);
         if (cur == 8 && g_iba_layer) {
             geo_reset();                                     /* our rectangles again, fade-in again */
