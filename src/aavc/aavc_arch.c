@@ -42,6 +42,22 @@ void aavc_c64x_iquant_itrans_recon_chroma_4x4(WORD16 *, UWORD8 *, UWORD8 *, WORD
 void aavc_c64x_iquant_itrans_recon_chroma_4x4_dc(WORD16 *, UWORD8 *, UWORD8 *, WORD32, WORD32,
                                                  const UWORD16 *, const UWORD16 *, UWORD32, WORD16 *,
                                                  WORD16 *);
+void aavc_c64x_intra_pred_luma_16x16_mode_vert(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_intra_pred_luma_16x16_mode_horz(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_intra_pred_luma_16x16_mode_dc(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_intra_pred_luma_16x16_mode_plane(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_intra_pred_luma_4x4_mode_vert(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_intra_pred_luma_4x4_mode_horz(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_intra_pred_luma_4x4_mode_dc(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_intra_pred_chroma_8x8_mode_vert(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_intra_pred_chroma_8x8_mode_horz(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_intra_pred_chroma_8x8_mode_plane(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_pad_top(UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_pad_bottom(UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_pad_left_luma(UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_pad_right_luma(UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_pad_left_chroma(UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_pad_right_chroma(UWORD8 *, WORD32, WORD32, WORD32);
 #endif
 
 void ih264d_init_function_ptr(dec_struct_t *ps_codec)
@@ -77,6 +93,22 @@ void ih264d_init_function_ptr(dec_struct_t *ps_codec)
     ps_codec->pf_iquant_itrans_recon_luma_4x4_dc = aavc_c64x_iquant_itrans_recon_4x4_dc;
     ps_codec->pf_iquant_itrans_recon_chroma_4x4 = aavc_c64x_iquant_itrans_recon_chroma_4x4;
     ps_codec->pf_iquant_itrans_recon_chroma_4x4_dc = aavc_c64x_iquant_itrans_recon_chroma_4x4_dc;
+    ps_codec->apf_intra_pred_luma_16x16[0] = aavc_c64x_intra_pred_luma_16x16_mode_vert;
+    ps_codec->apf_intra_pred_luma_16x16[1] = aavc_c64x_intra_pred_luma_16x16_mode_horz;
+    ps_codec->apf_intra_pred_luma_16x16[2] = aavc_c64x_intra_pred_luma_16x16_mode_dc;
+    ps_codec->apf_intra_pred_luma_16x16[3] = aavc_c64x_intra_pred_luma_16x16_mode_plane;
+    ps_codec->apf_intra_pred_luma_4x4[0] = aavc_c64x_intra_pred_luma_4x4_mode_vert;
+    ps_codec->apf_intra_pred_luma_4x4[1] = aavc_c64x_intra_pred_luma_4x4_mode_horz;
+    ps_codec->apf_intra_pred_luma_4x4[2] = aavc_c64x_intra_pred_luma_4x4_mode_dc;
+    ps_codec->apf_intra_pred_chroma[0] = aavc_c64x_intra_pred_chroma_8x8_mode_vert;
+    ps_codec->apf_intra_pred_chroma[1] = aavc_c64x_intra_pred_chroma_8x8_mode_horz;
+    ps_codec->apf_intra_pred_chroma[3] = aavc_c64x_intra_pred_chroma_8x8_mode_plane;
+    ps_codec->pf_pad_top = aavc_c64x_pad_top;
+    ps_codec->pf_pad_bottom = aavc_c64x_pad_bottom;
+    ps_codec->pf_pad_left_luma = aavc_c64x_pad_left_luma;
+    ps_codec->pf_pad_right_luma = aavc_c64x_pad_right_luma;
+    ps_codec->pf_pad_left_chroma = aavc_c64x_pad_left_chroma;
+    ps_codec->pf_pad_right_chroma = aavc_c64x_pad_right_chroma;
 #endif
 }
 

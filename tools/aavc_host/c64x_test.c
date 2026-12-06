@@ -8,6 +8,8 @@
 #include "ih264_inter_pred_filters.h"
 #include "ih264_deblk_edge_filters.h"
 #include "ih264_trans_quant_itrans_iquant.h"
+#include "ih264_intra_pred_filters.h"
+#include "ih264_padding.h"
 
 void aavc_c64x_inter_pred_luma_copy(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
 void aavc_c64x_inter_pred_chroma(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32, WORD32);
@@ -146,6 +148,66 @@ static int itrans_cases(void)
     return n;
 }
 
+typedef void ipfn(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32);
+ipfn aavc_c64x_intra_pred_luma_16x16_mode_vert, aavc_c64x_intra_pred_luma_16x16_mode_horz,
+    aavc_c64x_intra_pred_luma_16x16_mode_dc, aavc_c64x_intra_pred_luma_16x16_mode_plane,
+    aavc_c64x_intra_pred_luma_4x4_mode_vert, aavc_c64x_intra_pred_luma_4x4_mode_horz,
+    aavc_c64x_intra_pred_luma_4x4_mode_dc, aavc_c64x_intra_pred_chroma_8x8_mode_vert,
+    aavc_c64x_intra_pred_chroma_8x8_mode_horz, aavc_c64x_intra_pred_chroma_8x8_mode_plane;
+typedef void padfn(UWORD8 *, WORD32, WORD32, WORD32);
+padfn aavc_c64x_pad_top, aavc_c64x_pad_bottom, aavc_c64x_pad_left_luma, aavc_c64x_pad_right_luma,
+    aavc_c64x_pad_left_chroma, aavc_c64x_pad_right_chroma;
+
+/* intra prediction (random neighbours, every availability) and padding */
+static int intra_pad_cases(void)
+{
+    static ipfn *const g[10] = {ih264_intra_pred_luma_16x16_mode_vert, ih264_intra_pred_luma_16x16_mode_horz,
+        ih264_intra_pred_luma_16x16_mode_dc, ih264_intra_pred_luma_16x16_mode_plane,
+        ih264_intra_pred_luma_4x4_mode_vert, ih264_intra_pred_luma_4x4_mode_horz,
+        ih264_intra_pred_luma_4x4_mode_dc, ih264_intra_pred_chroma_8x8_mode_vert,
+        ih264_intra_pred_chroma_8x8_mode_horz, ih264_intra_pred_chroma_8x8_mode_plane};
+    static ipfn *const o[10] = {aavc_c64x_intra_pred_luma_16x16_mode_vert, aavc_c64x_intra_pred_luma_16x16_mode_horz,
+        aavc_c64x_intra_pred_luma_16x16_mode_dc, aavc_c64x_intra_pred_luma_16x16_mode_plane,
+        aavc_c64x_intra_pred_luma_4x4_mode_vert, aavc_c64x_intra_pred_luma_4x4_mode_horz,
+        aavc_c64x_intra_pred_luma_4x4_mode_dc, aavc_c64x_intra_pred_chroma_8x8_mode_vert,
+        aavc_c64x_intra_pred_chroma_8x8_mode_horz, aavc_c64x_intra_pred_chroma_8x8_mode_plane};
+    static padfn *const gp[6] = {ih264_pad_top, ih264_pad_bottom, ih264_pad_left_luma, ih264_pad_right_luma,
+        ih264_pad_left_chroma, ih264_pad_right_chroma};
+    static padfn *const op[6] = {aavc_c64x_pad_top, aavc_c64x_pad_bottom, aavc_c64x_pad_left_luma,
+        aavc_c64x_pad_right_luma, aavc_c64x_pad_left_chroma, aavc_c64x_pad_right_chroma};
+    static UWORD8 nb[64], p0[96 * 96], p1[96 * 96];
+    int it, f, i, n = 0;
+    for (it = 0; it < 30000; it++) {
+        int flat = rand() % 4 == 0, base = rand() % 256, avail = rand() & 0x1f;
+        for (i = 0; i < 64; i++) nb[i] = (UWORD8)(flat ? base + rand() % 5 : rand());
+        for (f = 0; f < 10; f++) {
+            memset(p0, 0x33, 40 * 24);
+            memset(p1, 0x33, 40 * 24);
+            g[f](nb, p0 + 1, 0, 24, avail);
+            o[f](nb, p1 + 1, 0, 24, avail);
+            if (memcmp(p0, p1, 40 * 24) && fails++ < 10) printf("FAIL intra %d avail %x\n", f, avail);
+            n++;
+        }
+    }
+    for (it = 0; it < 2000; it++) {
+        int wd = 8 + 2 * (rand() % 28), pad = 2 * (rand() % 17), ht = 1 + rand() % 20;
+        for (i = 0; i < (int)sizeof p0; i++) p0[i] = (UWORD8)rand();
+        for (f = 0; f < 6; f++) {
+            UWORD8 *s0 = p0 + 40 * 96 + 36, *s1 = p1 + 40 * 96 + 36;
+            static UWORD8 keep[96 * 96];
+            memcpy(keep, p0, sizeof p0);
+            memcpy(p1, p0, sizeof p0);
+            if (f == 1) { s0 += 8 * 96; s1 += 8 * 96; }
+            gp[f](s0, 96, f < 2 ? wd : ht, pad);
+            op[f](s1, 96, f < 2 ? wd : ht, pad);
+            if (memcmp(p0, p1, sizeof p0) && fails++ < 10) printf("FAIL pad %d wd %d pad %d\n", f, wd, pad);
+            memcpy(p0, keep, sizeof p0);
+            n++;
+        }
+    }
+    return n;
+}
+
 #define STRD 64
 static UWORD8 src[STRD * 40], d0[STRD * 40], d1[STRD * 40];
 
@@ -198,6 +260,7 @@ int main(void)
             }
     n += deblk_cases();
     n += itrans_cases();
+    n += intra_pad_cases();
     printf("deblocking: %d cases changed the picture\n", deblk_changed);
     printf("%ld cases, %d failures\n", n, fails);
     return fails != 0;

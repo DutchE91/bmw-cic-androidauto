@@ -397,5 +397,10 @@ stream, 1384 frames: inter_pred_chroma 24 %, inter_pred_luma_copy 9 %, fmt_conv_
   8x8 (High profile) stays generic.
 - Test: 713600 kernel cases byte-exact (deblocking: 62579 of 80000 cases really filter);
   full decode equal to generic on 5 streams. DSP build 0 warnings, aargb.bin 500416 B.
+- `aavc_c64x_intra.c`: intra 16x16 (vertical, horizontal, DC, plane), 4x4 (vertical,
+  horizontal, DC), chroma (vertical, horizontal, plane) and picture padding (64-bit stores;
+  plane rows in 16-bit lanes).
+- Test: 1025600 kernel cases byte-exact; full decode equal to generic on 5 streams. DSP build
+  0 warnings, aargb.bin 504512 B.
 Not yet measured on the DSP. Left generic: fmt_conv (whole-picture copy to the output
-buffer), padding, intra prediction, 8x8 transform, CAVLC/CABAC parsing.
+buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/CABAC.
