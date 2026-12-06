@@ -119,7 +119,9 @@ static void *worker(void *arg)
        and then connected by surprise when the phone was plugged in later. */
     {
         extern int g_aa_stale_frames;
+        extern int g_aa_lost;
         int tries;
+        g_aa_lost = 0;
         for (tries = 0; tries < 2; ++tries) {
             g_aa_stale_frames = 0;
             if (aa_usb_open(lg, st, 30, &t) != 0) {

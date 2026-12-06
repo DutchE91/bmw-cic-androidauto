@@ -58,6 +58,10 @@ typedef struct {
 static aa_t g_aa;
 /* V61: encrypted frames of an older session seen before TLS (phone still in it) */
 int g_aa_stale_frames;
+/* V62: the last session broke (read/transport error after AUTH), not ended by the user or the
+ * phone: the plugin connects again by itself (cicaa_lost). */
+int g_aa_lost;
+int cicaa_lost(void) { return g_aa_lost; }
 
 static const char *ctlname(int id)
 {
@@ -742,6 +746,7 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
         if (r == 0) { ++idle; continue; }
         if (r < 0) {
             lg("AA session read rc=%d", r);
+            g_aa_lost = 1;
             /* V61 (issue 45): a broken record (MAC failure, -4) only ends our read side; the
                write keys are still good. Without a goodbye the phone keeps this session open,
                keeps sending its frames and ignores the next TLS handshake until the cable is

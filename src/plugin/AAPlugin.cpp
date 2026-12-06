@@ -246,6 +246,10 @@ static fn_input g_aa_input = 0;
 typedef void (*fn_vint)(int);
 static fn_vint g_aa_mic_hold = 0;          /* libcicaa: hold the car microphone while AA is shown */
 static fn_int g_aa_speech_want = 0;        /* libcicaa: 1 = audio connection 0x31 needed */
+static fn_int g_aa_lost = 0;               /* libcicaa: last session broke (optional export) */
+/* Reconnect after a broken session (issue 45), also with Autoconnect off: attempts left, and
+ * whether AA was off screen when it broke (then it comes back in the background). */
+static volatile int g_recover_n = 0, g_recover_hidden = 0;
 static volatile int g_user_off = 0;        /* Disconnect pressed: no autoconnect until Connect */
 static fn_void g_aa_project = 0;
 static volatile int g_aa_polling = 0;
@@ -1125,12 +1129,17 @@ static void dsess_apply() {
     if (g_dspaux_set && !g_dsess_old) dspaux_start("aux1");  /* writer gone: AUX1 back */
 }
 static int autoconnect_ready();
+static int recover_ready();
 static void aux_cb(void* epoch, int, void* runnable) {
     if ((unsigned long)epoch == g_iba_epoch && !auto_is_shutdown() && pthread_self() == g_hmi_tid &&
         runnable == (void*)g_aux_run && ((IbaCurrentPU)iba_a(0x08d5c528UL))() == g_iba_pu) {
         if (g_aux_job_connect) {
             g_aux_job_connect = 0;
             if (g_app && autoconnect_ready()) { alog("autoconnect"); onConnect(g_app, *reinterpret_cast<const bmw::Parcel*>(g_aux_parcel)); }
+            else if (g_app && recover_ready()) {
+                --g_recover_n; alog_val("reconnect after a broken session, attempts left", g_recover_n);
+                onConnect(g_app, *reinterpret_cast<const bmw::Parcel*>(g_aux_parcel));
+            }
         }
         speech_apply();
         dsess_apply();
@@ -1154,10 +1163,12 @@ static int aux_queue() {
 /* Autoconnect presses Connect only when that would really start a session: not while the
  * previous video is still closing or libcicaa is missing (onConnect would only rewrite the
  * status line every 2 s), not after Disconnect, and only when enabled in the menu. */
-static int autoconnect_ready() {
-    return !g_aa_polling && !g_user_off && !g_live_disp && file_exists(AAP_AUTO_ON) && file_exists(AAP_LIB) &&
+static int connect_ready() {
+    return !g_aa_polling && !g_user_off && !g_live_disp && file_exists(AAP_LIB) &&
            !auto_busy_control() && !g_iba.owns_resources() && !g_iba_layer && !g_iba_source_changed;
 }
+static int autoconnect_ready() { return file_exists(AAP_AUTO_ON) && connect_ready(); }
+static int recover_ready() { return g_recover_n > 0 && connect_ready(); }
 static volatile int g_ptt_state = 0;
 static volatile int g_aux_stop = 0;
 static int g_aux_tid = 0, g_aux_tid_ok = 0;
@@ -1172,7 +1183,8 @@ static void* aux_thread(void*) {
         int want = d && g_aa_speech_want ? g_aa_speech_want() : 0;
         if (speech_conn(want) != g_speech_have || dsess_dirty()) aux_queue();
         long now = mono_ms();
-        if (now - start >= 10000 && now - last_try >= 2000 && autoconnect_ready()) {
+        if (now - last_try >= 3000 && recover_ready()) { last_try = now; g_aux_job_connect = 1; aux_queue(); }
+        else if (now - start >= 10000 && now - last_try >= 2000 && autoconnect_ready()) {
             last_try = now; g_aux_job_connect = 1; aux_queue();
         }
     }
@@ -1224,7 +1236,7 @@ struct NativeBackend {
     const char* last_message() { return g_iba_msg[0] ? g_iba_msg : "Could not complete the operation."; }
     void message(const char* s) {
         /* AA video on screen -> open our TerminalUI page (iDrive keys come to us). */
-        if (str_eq(s, "Player started.")) { g_live_disp = 1; g_live_disp_ms = mono_ms(); alog("display ON"); app->triggerEvent(EVENT_OPEN_AA); }
+        if (str_eq(s, "Player started.")) { g_live_disp = 1; g_live_disp_ms = mono_ms(); g_recover_n = 0; alog("display ON"); app->triggerEvent(EVENT_OPEN_AA); }
         else if (g_live_disp && (str_eq(s, "Stopped.") || str_eq(s, "Error; resources released.") || str_eq(s, "Stopping and releasing resources..."))) {
             g_live_disp = 0; alog("display OFF");
             if (g_live_user) app->triggerEvent(EVENT_MAIN);
@@ -1372,6 +1384,7 @@ static void* aa_poll_thread(void*) {
     char st[96];
     int live_req = 0;
     g_live_user = 1; keymap_load();
+    if (g_recover_n && g_recover_hidden) { g_live_user = 0; g_focus_left = 1; }   /* reconnect in the background */
     alog("=== AA session ===");
     if (!dsp_patch_ensure()) { ui(app, MODEL_STATUS, "Could not load the patched DSP (reinstall)"); }
     while (app) {
@@ -1397,6 +1410,10 @@ static void* aa_poll_thread(void*) {
         if (!g_aa_busy()) break;
     }
     if (live_req) { alog("AA ended -> stop display"); auto_request(4); }
+    if (g_aa_lost && g_aa_lost() && !g_user_off) {
+        if (!g_recover_n) { g_recover_n = 3; g_recover_hidden = !live_req; }
+        alog_val("session broke -> reconnect by itself, attempts left", g_recover_n);
+    } else g_recover_n = 0;
     char rs[160]; snap(g_aa_result(), rs, sizeof rs);
     status_show(app, rs[0] ? rs : snap(g_aa_status(), st, sizeof st));
     g_aa_polling = 0;
@@ -1437,6 +1454,7 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
         g_aa_project = (fn_void)dlsym(h, "cicaa_project");
         g_aa_mic_hold = (fn_vint)dlsym(h, "cicaa_mic_hold");          /* optional: microphone */
         g_aa_speech_want = (fn_int)dlsym(h, "cicaa_speech_want");
+        g_aa_lost = (fn_int)dlsym(h, "cicaa_lost");
         if (!(g_aa_start && g_aa_busy && g_aa_status && g_aa_result)) { g_aa_start = 0; ui(app, MODEL_STATUS, "libcicaa.so incompatible"); return true; }
     }
     if (g_logs) mkdir(AAP_LOGDIR, 0755);
@@ -1481,7 +1499,7 @@ static bool onDisconnect(void*, const bmw::Parcel&) {
 }
 /* The Disconnect button (not Switch Audio, which also ends the session): no autoconnect
  * until Connect is pressed again. */
-static bool onDisconnectButton(void* obj, const bmw::Parcel& p) { g_user_off = 1; return onDisconnect(obj, p); }
+static bool onDisconnectButton(void* obj, const bmw::Parcel& p) { g_user_off = 1; g_recover_n = 0; return onDisconnect(obj, p); }
 /* Switch Audio: BT Audio <-> AA Audio (aaaudio.on: PCM on the music DSP, see dsess_apply).
  * The media channel is only announced at service discovery, so a running session is ended
  * (like Disconnect); the next Connect uses the new mode. */
