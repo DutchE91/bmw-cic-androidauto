@@ -212,6 +212,22 @@ def check_utf8(path):
         raise SystemExit(f'{path}: not valid UTF-8 ({e}); save it as UTF-8 without BOM')
 
 
+def build_aacarmine(t, b):
+    """Step B test tool: Carmine display-0 L1 test pattern; links against the car's libgf.so.1 (stub here)."""
+    stubs = b / 'stubs_carmine'
+    stubs.mkdir(exist_ok=True)
+    gf = stub_lib(t, stubs, 'libgf.so.1', {
+        'gf_dev_attach', 'gf_dev_detach', 'gf_display_attach', 'gf_surface_create', 'gf_surface_free',
+        'gf_surface_get_info', 'gf_vcap_attach', 'gf_vcap_detach', 'gf_vcap_bind_to_layer'})
+    o = b / 'aacarmine.o'
+    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-std=gnu99', '-D_QNX_SOURCE', '-Os', '-Wall',
+                              '-c', SRC / 'aacarmine/aacarmine.c', '-o', o])
+    out = b / 'aacarmine'
+    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', o, gf, '-o', out])
+    t.run('ntosh-strip', [out])
+    return out
+
+
 def build_plugin(t, b):
     check_utf8(SRC / 'plugin/aap_i18n.h')
     stubs = b / 'stubs'
@@ -251,6 +267,7 @@ def main():
         'dspload': build_dspload(t, b),
         'aadsp': build_aadsp(t, b),
         'aapsplash': build_aapsplash(t, b),
+        'aacarmine': build_aacarmine(t, b),
         'AAPlugin.so': build_plugin(t, b),
     }
     print(f"Warnings: {t.warn['own']} in our code, {t.warn['mbedtls']} in mbed TLS (not shown)")
