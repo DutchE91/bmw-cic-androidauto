@@ -6,6 +6,7 @@
 #include <string.h>
 #include "ih264_typedefs.h"
 #include "ih264_inter_pred_filters.h"
+#include "ih264_deblk_edge_filters.h"
 
 void aavc_c64x_inter_pred_luma_copy(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
 void aavc_c64x_inter_pred_chroma(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32, WORD32);
@@ -33,9 +34,69 @@ static lfn *const our[16] = {aavc_c64x_inter_pred_luma_copy, aavc_c64x_inter_pre
     aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel};
 static UWORD8 tmp0[4096], tmp1[4096];
 
+static int fails, deblk_changed;
+typedef void dfn4(UWORD8 *, WORD32, WORD32, WORD32);
+typedef void dfnl(UWORD8 *, WORD32, WORD32, WORD32, UWORD32, const UWORD8 *);
+typedef void dfc4(UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32);
+typedef void dfcl(UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32, UWORD32, const UWORD8 *, const UWORD8 *);
+dfn4 aavc_c64x_deblk_luma_horz_bs4, aavc_c64x_deblk_luma_vert_bs4;
+dfnl aavc_c64x_deblk_luma_horz_bslt4, aavc_c64x_deblk_luma_vert_bslt4;
+dfc4 aavc_c64x_deblk_chroma_horz_bs4, aavc_c64x_deblk_chroma_vert_bs4;
+dfcl aavc_c64x_deblk_chroma_horz_bslt4, aavc_c64x_deblk_chroma_vert_bslt4;
+
+/* deblocking: smooth picture plus small noise and a step at the edge, so that every branch
+ * of the filters is taken; whole buffer compared */
+#define DS 48
+static UWORD8 b0[DS * DS], b1[DS * DS];
+static int deblk_cases(void)
+{
+    int it, f, n = 0;
+    for (it = 0; it < 20000; it++) {
+        int i, x, y, base = rand() % 256, step = rand() % 40 - 20, noise = 1 + rand() % 12;
+        int alpha = rand() % 256, beta = rand() % 19, a2 = rand() % 256, b2 = rand() % 19;
+        UWORD32 bs = 0;
+        UWORD8 tab[5] = {0, (UWORD8)(rand() % 26), (UWORD8)(rand() % 26), (UWORD8)(rand() % 26), 0};
+        UWORD8 tab2[5] = {0, (UWORD8)(rand() % 26), (UWORD8)(rand() % 26), (UWORD8)(rand() % 26), 0};
+        int vert = rand() & 1;
+        for (i = 0; i < 4; i++) bs = bs << 8 | (UWORD32)(rand() % 4);
+        for (y = 0; y < DS; y++)
+            for (x = 0; x < DS; x++) {
+                int v = base + rand() % (2 * noise + 1) - noise + ((vert ? x : y) >= 16 ? step : 0);
+                b0[y * DS + x] = (UWORD8)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        if (rand() % 8 == 0) for (i = 0; i < DS * DS; i++) b0[i] = (UWORD8)rand();
+        for (f = 0; f < 4; f++) {
+            UWORD8 *e0 = b0 + 16 * DS + 16, *e1 = b1 + 16 * DS + 16;
+            memcpy(b1, b0, sizeof b0);
+            {
+                static UWORD8 keep[DS * DS];
+                memcpy(keep, b0, sizeof b0);
+                if (f == 0) {
+                    (vert ? ih264_deblk_luma_vert_bs4 : ih264_deblk_luma_horz_bs4)(e0, DS, alpha, beta);
+                    (vert ? aavc_c64x_deblk_luma_vert_bs4 : aavc_c64x_deblk_luma_horz_bs4)(e1, DS, alpha, beta);
+                } else if (f == 1) {
+                    (vert ? ih264_deblk_luma_vert_bslt4 : ih264_deblk_luma_horz_bslt4)(e0, DS, alpha, beta, bs, tab);
+                    (vert ? aavc_c64x_deblk_luma_vert_bslt4 : aavc_c64x_deblk_luma_horz_bslt4)(e1, DS, alpha, beta, bs, tab);
+                } else if (f == 2) {
+                    (vert ? ih264_deblk_chroma_vert_bs4 : ih264_deblk_chroma_horz_bs4)(e0, DS, alpha, beta, a2, b2);
+                    (vert ? aavc_c64x_deblk_chroma_vert_bs4 : aavc_c64x_deblk_chroma_horz_bs4)(e1, DS, alpha, beta, a2, b2);
+                } else {
+                    (vert ? ih264_deblk_chroma_vert_bslt4 : ih264_deblk_chroma_horz_bslt4)(e0, DS, alpha, beta, a2, b2, bs, tab, tab2);
+                    (vert ? aavc_c64x_deblk_chroma_vert_bslt4 : aavc_c64x_deblk_chroma_horz_bslt4)(e1, DS, alpha, beta, a2, b2, bs, tab, tab2);
+                }
+                if (memcmp(b0, b1, sizeof b0) && fails++ < 10)
+                    printf("FAIL deblk f%d vert %d alpha %d beta %d bs %08x\n", f, vert, alpha, beta, (unsigned)bs);
+                deblk_changed += memcmp(b0, keep, sizeof b0) != 0;
+                memcpy(b0, keep, sizeof b0);
+            }
+            n++;
+        }
+    }
+    return n;
+}
+
 #define STRD 64
 static UWORD8 src[STRD * 40], d0[STRD * 40], d1[STRD * 40];
-static int fails;
 
 static void fill(void)
 {
@@ -84,6 +145,8 @@ int main(void)
                         n++;
                     }
             }
+    n += deblk_cases();
+    printf("deblocking: %d cases changed the picture\n", deblk_changed);
     printf("%ld cases, %d failures\n", n, fails);
     return fails != 0;
 }

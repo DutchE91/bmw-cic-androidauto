@@ -23,6 +23,16 @@ void aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel(UWORD8 *, UWORD8 *, WORD32, W
 void aavc_c64x_inter_pred_luma_horz_hpel_vert_hpel(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
 void aavc_c64x_inter_pred_luma_horz_qpel_vert_hpel(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
 void aavc_c64x_inter_pred_luma_horz_hpel_vert_qpel(UWORD8 *, UWORD8 *, WORD32, WORD32, WORD32, WORD32, UWORD8 *, WORD32);
+void aavc_c64x_deblk_luma_horz_bs4(UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_deblk_luma_vert_bs4(UWORD8 *, WORD32, WORD32, WORD32);
+void aavc_c64x_deblk_luma_horz_bslt4(UWORD8 *, WORD32, WORD32, WORD32, UWORD32, const UWORD8 *);
+void aavc_c64x_deblk_luma_vert_bslt4(UWORD8 *, WORD32, WORD32, WORD32, UWORD32, const UWORD8 *);
+void aavc_c64x_deblk_chroma_horz_bs4(UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32);
+void aavc_c64x_deblk_chroma_vert_bs4(UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32);
+void aavc_c64x_deblk_chroma_horz_bslt4(UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32, UWORD32,
+                                       const UWORD8 *, const UWORD8 *);
+void aavc_c64x_deblk_chroma_vert_bslt4(UWORD8 *, WORD32, WORD32, WORD32, WORD32, WORD32, UWORD32,
+                                       const UWORD8 *, const UWORD8 *);
 #endif
 
 void ih264d_init_function_ptr(dec_struct_t *ps_codec)
@@ -46,6 +56,14 @@ void ih264d_init_function_ptr(dec_struct_t *ps_codec)
     ps_codec->apf_inter_pred_luma[13] = aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel;
     ps_codec->apf_inter_pred_luma[14] = aavc_c64x_inter_pred_luma_horz_hpel_vert_qpel;
     ps_codec->apf_inter_pred_luma[15] = aavc_c64x_inter_pred_luma_horz_qpel_vert_qpel;
+    ps_codec->pf_deblk_luma_horz_bs4 = aavc_c64x_deblk_luma_horz_bs4;
+    ps_codec->pf_deblk_luma_vert_bs4 = aavc_c64x_deblk_luma_vert_bs4;
+    ps_codec->pf_deblk_luma_horz_bslt4 = aavc_c64x_deblk_luma_horz_bslt4;
+    ps_codec->pf_deblk_luma_vert_bslt4 = aavc_c64x_deblk_luma_vert_bslt4;
+    ps_codec->pf_deblk_chroma_horz_bs4 = aavc_c64x_deblk_chroma_horz_bs4;
+    ps_codec->pf_deblk_chroma_vert_bs4 = aavc_c64x_deblk_chroma_vert_bs4;
+    ps_codec->pf_deblk_chroma_horz_bslt4 = aavc_c64x_deblk_chroma_horz_bslt4;
+    ps_codec->pf_deblk_chroma_vert_bslt4 = aavc_c64x_deblk_chroma_vert_bslt4;
 #endif
 }
 

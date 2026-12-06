@@ -107,6 +107,48 @@ static inline uint32_t _pack2(uint32_t a, uint32_t b) { return (a << 16) | (b & 
 /* _unpklu4/_unpkhu4: bytes 0,1 (resp. 2,3) zero-extended into the two halves */
 static inline uint32_t _unpklu4(uint32_t a) { return (a & 0xff) | ((a & 0xff00) << 8); }
 static inline uint32_t _unpkhu4(uint32_t a) { return (a >> 16 & 0xff) | ((a >> 8) & 0xff0000); }
+static inline uint32_t _packh2(uint32_t a, uint32_t b) { return (a & 0xffff0000u) | (b >> 16); }
+static inline uint32_t _shru2(uint32_t a, uint32_t s)
+{
+    s &= 15;
+    return ((a & 0xffff) >> s) | (((a >> 16) >> s) << 16);
+}
+static inline uint32_t aavc_l2(uint32_t a, int hi) { return hi ? a >> 16 : a & 0xffff; }
+static inline uint32_t _min2(uint32_t a, uint32_t b)
+{
+    int16_t l = (int16_t)a < (int16_t)b ? (int16_t)a : (int16_t)b;
+    int16_t h = (int16_t)(a >> 16) < (int16_t)(b >> 16) ? (int16_t)(a >> 16) : (int16_t)(b >> 16);
+    return (uint16_t)l | ((uint32_t)(uint16_t)h << 16);
+}
+static inline uint32_t _max2(uint32_t a, uint32_t b)
+{
+    int16_t l = (int16_t)a > (int16_t)b ? (int16_t)a : (int16_t)b;
+    int16_t h = (int16_t)(a >> 16) > (int16_t)(b >> 16) ? (int16_t)(a >> 16) : (int16_t)(b >> 16);
+    return (uint16_t)l | ((uint32_t)(uint16_t)h << 16);
+}
+/* _subabs4: four |a-b| of u8; _cmpgtu4: bit i set when byte i of a > byte i of b;
+ * _xpnd4: bits 0..3 -> bytes 0x00/0xff */
+static inline uint32_t _subabs4(uint32_t a, uint32_t b)
+{
+    uint32_t r = 0;
+    int i;
+    for (i = 0; i < 4; i++) {
+        int x = (int)((a >> (8 * i)) & 0xff) - (int)((b >> (8 * i)) & 0xff);
+        r |= (uint32_t)(x < 0 ? -x : x) << (8 * i);
+    }
+    return r;
+}
+static inline uint32_t _cmpgtu4(uint32_t a, uint32_t b)
+{
+    uint32_t r = 0;
+    int i;
+    for (i = 0; i < 4; i++) r |= (((a >> (8 * i)) & 0xff) > ((b >> (8 * i)) & 0xff)) << i;
+    return r;
+}
+static inline uint32_t _xpnd4(uint32_t a)
+{
+    return (a & 1 ? 0xffu : 0) | (a & 2 ? 0xff00u : 0) | (a & 4 ? 0xff0000u : 0) | (a & 8 ? 0xff000000u : 0);
+}
 #define _mem4_const(p)     aavc_ld4(p)
 #define _mem8_const(p)     aavc_ld8(p)
 #endif
