@@ -65,13 +65,16 @@ for T in "$USB/AACARMINE.TXT" "$USB/aacarmine.txt"; do
  done
  case "$A" in dump*|pattern\ *) ;; *) OK=0;; esac
  mkdir -p "$USB/AALOGS"
- if [ "$OK" = 1 ] && cp "$PAY/aacarmine" /tmp/aacarmine && chmod 755 /tmp/aacarmine; then
+ if [ "$OK" != 1 ]; then echo "AACARMINE_BAD_LINE $A"
+ elif ! { cp "$PAY/aacarmine" /tmp/aacarmine && chmod 755 /tmp/aacarmine; }; then
+  echo "AACARMINE_NO_TMP (copy to /tmp failed)"; ls -ld /tmp; df /tmp 2>/dev/null
+ else
   prog "4 CARMINE TEST"
   echo "AACARMINE_RUN $A"
   LD_LIBRARY_PATH=/usr/lib:/lib:/lib/dll:/proc/boot:$LD_LIBRARY_PATH /tmp/aacarmine $A "$USB/AALOGS/aacarmine.txt" </dev/null >/dev/null 2>&1
   echo "AACARMINE_EXIT $?"
   rm -f /tmp/aacarmine
- else echo "AACARMINE_BAD_LINE $A"; fi
+ fi
  flush
  break
 done
