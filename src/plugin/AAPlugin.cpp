@@ -29,7 +29,13 @@
 namespace bmw {
 class IDispatcher;
 class Bundle;
-class Parcel;
+class Parcel {
+public:
+    explicit Parcel(bool);          /* libCoreFramework: one bool value (component property) */
+    ~Parcel();                      /* libAppFramework */
+private:
+    unsigned int reserved[64];      /* native object is ~20 bytes */
+};
 class Variant { public: unsigned int type() const; };
 template <class K, class V> class Map {
 public:
@@ -61,6 +67,7 @@ public:
     void updateModel(unsigned, const char*);
     void updateModel(unsigned, const BasicString<unsigned short>&);
     void triggerEvent(unsigned);
+    void setProperty(unsigned component, unsigned property, const Parcel&);
 private:
     unsigned int reserved[128];   /* deliberately oversized (native layout >= 268 B) */
 };
@@ -119,6 +126,7 @@ enum {
     ACTION_AUDIO = 189, ACTION_AUTO = 191,
     MODEL_STATUS = 182,            /* connection status text (kept, no label on the page) */
     MODEL_SCREEN = 186,
+    BTN_DISCONNECT = 15,           /* AAPlugin.xml button id of Disconnect */
     MODEL_BTN_FIRST = 240,         /* 240..245: button labels, same order as kBtnText */            /* "Screen: <mode>[ | Logs ON]" line */
     PAGE_MAIN = 10, PAGE_MAIN_FIRST = 11,
     AA_SCREEN = 210, AA_KEYS = 211,
@@ -1417,6 +1425,7 @@ static void* aa_poll_thread(void*) {
     char rs[160]; snap(g_aa_result(), rs, sizeof rs);
     status_show(app, rs[0] ? rs : snap(g_aa_status(), st, sizeof st));
     g_aa_polling = 0;
+    status_line(app);                  /* Disconnect hidden again */
     return 0;
 }
 static void location_activate(bmw::PluginApp* app);
@@ -1463,6 +1472,7 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
     g_aa_polling = 1;
     if (spawn(&aa_poll_thread) != 0) { g_aa_polling = 0; ui(app, MODEL_STATUS, "Error creating thread"); return true; }
     ui(app, MODEL_STATUS, "Connect the phone via USB...");
+    status_line(app);                  /* Disconnect shown */
     return true;
 }
 /* The one status line of the page: "Screen: Normal | BT Audio" (+ " | Auto", " | Logs ON").
@@ -1474,7 +1484,21 @@ static void status_line(bmw::PluginApp* app) {
     g_dra_mode = file_exists(AAP_AAUDIO_ON);
     g_iba_keep_audio = 0;               /* IBA C4 always released: AA media plays on the music DSP */
     static const char* const kBtnText[] = {"Connect", "Disconnect", "Zoom Mode", "Switch Audio", "Logging", "Autoconnect"};
-    for (unsigned i = 0; i < sizeof kBtnText / sizeof kBtnText[0]; ++i) ui(app, MODEL_BTN_FIRST + i, kBtnText[i]);
+    /* Toggle buttons show their state in the label ("Logging: ON"): no need to read the
+       status line to know what a press will change. */
+    const char* state[sizeof kBtnText / sizeof kBtnText[0]] = {0, 0, tr(kMode[screen_mode()]), g_dra_mode ? "AA" : "BT",
+                                                               g_logs ? "ON" : "OFF", file_exists(AAP_AUTO_ON) ? "ON" : "OFF"};
+    for (unsigned i = 0; i < sizeof kBtnText / sizeof kBtnText[0]; ++i) {
+        if (!state[i]) { ui(app, MODEL_BTN_FIRST + i, kBtnText[i]); continue; }
+        char l[96]; unsigned k = put_str(l, 0, tr(kBtnText[i]));
+        k = put_str(l, k, ": "); k = put_str(l, k, state[i]); l[k] = 0;
+        ui(app, MODEL_BTN_FIRST + i, l);
+    }
+    {   /* Disconnect only while AA is connected. RHMI component property 3 = visible. */
+        UiGuard g;
+        bmw::Parcel visible(g_aa_polling != 0);
+        app->setProperty(BTN_DISCONNECT, 3, visible);
+    }
     char b[128]; unsigned n = put_str(b, 0, tr("Screen: "));
     n = put_str(b, n, tr(kMode[screen_mode()]));
     n = put_str(b, n, tr(g_dra_mode ? " | AA Audio" : " | BT Audio"));
