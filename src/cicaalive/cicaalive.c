@@ -17,6 +17,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
+#include <ucontext.h>
+#include <sys/neutrino.h>
 #include <time.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -229,10 +231,15 @@ static int g_logfd = -1;
 static void hexw(char *o, unsigned v) { int i; for (i = 7; i >= 0; i--) { o[i] = "0123456789abcdef"[v & 15]; v >>= 4; } }
 static void on_fault(int sig, siginfo_t *si, void *ctx)
 {
-    char b[64] = "CRASH sig=00 addr=0x00000000 pc?\n"; (void)ctx;
+    char b[64] = "CRASH sig=00 addr=0x00000000 pc=0x00000000\n";
     b[10] = (char)('0' + sig / 10); b[11] = (char)('0' + sig % 10);
     hexw(b + 20, si ? (unsigned)si->si_addr : 0);
-    if (g_logfd >= 0) write(g_logfd, b, 33);
+#ifdef GET_REGIP
+    hexw(b + 34, ctx ? (unsigned)GET_REGIP(&((ucontext_t *)ctx)->uc_mcontext.cpu) : 0);
+#else
+    (void)ctx;
+#endif
+    if (g_logfd >= 0) write(g_logfd, b, 43);
     _exit(139);
 }
 

@@ -475,3 +475,11 @@ buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/
   into 256 KB reserved at the top of the arena). PC: same checksum fed bare NALs (RAWNAL=1).
 - Calls alternate input-only / output-only descriptors (raw 0/1/2): output-only calls still
   go to the BMW decoder.
+
+### Car run 4 (2026-12-11): libavc decodes, cicaalive crashes at the first L1 take
+- `AARG first picture to VRAM` (25 ms for the IDR): the bare-NAL fix works.
+- cicaalive: `CARMINE first picture from the DSP (seq 1)` then `CRASH sig=11 addr=0xffffffff`,
+  before "L1 taken": in cm_take, i.e. gf_vcap_bind_to_layer with the handle attached in
+  main and used in the flip thread (first time this path ran in the car).
+- Now: cm_thread attaches/detaches gf_vcap itself; log lines before each step of the take
+  and at the first flip; the crash line also gives the faulting pc.

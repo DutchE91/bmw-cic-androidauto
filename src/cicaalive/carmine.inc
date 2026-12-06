@@ -87,7 +87,9 @@ static void cm_latch(void)
 static void cm_take(void)
 {
     if (cm.taken) return;
+    lg("CARMINE take: capture unbind (vcap %p)", (void *)cm.vcap);
     if (cm.vcap && gf_vcap_bind_to_layer(cm.vcap, -1) != 0) lg("CARMINE capture unbind refused");
+    lg("CARMINE take: registers");
     cm.saved_l1m = cm_rd(CM_L1M); cm.saved_l1da = cm_rd(CM_L1DA); cm.saved_l1da2 = cm_rd(CM_L1DA2);
     cm_wr(CM_L1M, CM_L1M_L1C | (cm.si[0].stride / 64u) << 16);
     cm.taken = 1; cm.takes++;
@@ -225,6 +227,8 @@ static void *cm_thread(void *u)
     uint32_t last_seq = 0, cam_gone_ms = 0, last_log = 0, t = 0;
     int have_pic = 0;
     (void)u;
+    if (!cm.vcap && gf_vcap_attach(&cm.vcap, cm.dev, 0, 0) != 0) { cm.vcap = 0; lg("CARMINE gf_vcap_attach failed (capture stays bound)"); }
+    else lg("CARMINE capture attached in the flip thread (%p)", (void *)cm.vcap);
     while (!cm.quit) {
         int cam = access(AAP_CAM_FLAG, F_OK) == 0;
         uint32_t magic = stv[0], session = stv[4], seq = stv[2], buf = stv[3];
@@ -255,9 +259,11 @@ static void *cm_thread(void *u)
         }
         cm_wr(CM_L1DA, cm.off[buf]); cm_wr(CM_L1DA2, cm.off[buf]);
         cm_latch();
+        if (!cm.flips) lg("CARMINE first flip: buffer %u", (unsigned)buf);
         cm.flips++;
     }
     cm_give("session end");
+    if (cm.vcap) { gf_vcap_detach(cm.vcap); cm.vcap = 0; }
     return 0;
 }
 
@@ -307,7 +313,8 @@ static int cm_init(void)
     }
     if (!cm.surf[3] || !cm.nbuf) { lg("CARMINE no VRAM for the status block and a picture buffer"); return -1; }
     lg("CARMINE %u picture buffer(s) in VRAM", cm.nbuf);
-    if (gf_vcap_attach(&cm.vcap, cm.dev, 0, 0) != 0) { cm.vcap = 0; lg("CARMINE gf_vcap_attach failed (capture stays bound)"); }
+    /* gf_vcap is attached by cm_thread itself, the thread that binds/unbinds it (car run 4,
+       2026-12-11: SIGSEGV at the first L1 take with the handle attached here, in main) */
     return 0;
 }
 
@@ -401,7 +408,6 @@ static void cm_stop(void)
     cm.quit = 1;
     pthread_join(cm.th, 0);
     lg("CARMINE end: flips %lu, taken %lu, given back %lu", cm.flips, cm.takes, cm.gives);
-    if (cm.vcap) gf_vcap_detach(cm.vcap);
     for (i = 0; i < 4; i++) if (cm.surf[i]) gf_surface_free(cm.surf[i]);
     if (cm.dev) gf_dev_detach(cm.dev);
     if (cm.regs) munmap_device_memory((void *)cm.regs, 0x1000);
