@@ -228,6 +228,49 @@ def build_aacarmine(t, b):
     return out
 
 
+AARGB_BASE = 0x819f7000
+
+
+def build_aargb(t, b):
+    """Step B DSP code (C64x, TI cgt): raw bytes of the block linked at AARGB_BASE.
+    Needs the TI C6000 tools (env C6X_ROOT, default ~/Downloads/c6000_7.4.24)."""
+    root = Path(os.environ.get('C6X_ROOT', Path.home() / 'Downloads/c6000_7.4.24'))
+    if not (root / 'bin' / exe('cl6x')).exists():
+        raise SystemExit(f'TI C6000 code generation tools not found in {root} (set C6X_ROOT)')
+    d = b / 'aargb'
+    d.mkdir(exist_ok=True)
+
+    def c6(tool, args):
+        r = subprocess.run([str(root / 'bin' / exe(tool))] + [str(a) for a in args], cwd=d,
+                           capture_output=True, text=True)
+        out = r.stdout + r.stderr
+        if r.returncode:
+            raise SystemExit(f'FAILED: {tool}\n{out}')
+        for line in out.splitlines():
+            if 'warning' in line.lower() or 'remark' in line.lower():
+                print('  ' + line)
+                t.warn['own'] += 1
+        return out
+
+    shutil.copyfile(SRC / 'aargb/aargb.c', d / 'aargb.c')
+    shutil.copyfile(SRC / 'aargb/aargb.cmd', d / 'aargb.cmd')
+    c6('cl6x', ['-mv6400', '--abi=coffabi', '--mem_model:data=far', '-O2', '-ms0', '-q',
+                '--display_error_number', '-I' + str(root / 'include'), '-c', 'aargb.c'])
+    c6('lnk6x', ['--abi=coffabi', '-q', '-o', 'aargb.out', '-m', 'aargb.map', 'aargb.obj', 'aargb.cmd'])
+    (d / 'aargb.hcmd').write_text('aargb.out\n-b\n-image\n-fill 0xffffffff\n-order L\n'
+                                  '-romwidth 32\n-memwidth 32\n-o aargb.bin\n'
+                                  'ROMS { R: o = 0x%x, l = 0x9000 }\n' % AARGB_BASE)
+    c6('hex6x', ['-q', 'aargb.hcmd'])
+    raw = (d / 'aargb.bin').read_bytes()
+    end = len(raw.rstrip(b'\xff'))
+    raw = raw[:(end + 3) & ~3]
+    if raw[:4] != b'AARG':
+        raise SystemExit('aargb.bin: header "AARG" not at the start')
+    out = b / 'aargb.bin'
+    out.write_bytes(raw)
+    return out
+
+
 def build_plugin(t, b):
     check_utf8(SRC / 'plugin/aap_i18n.h')
     stubs = b / 'stubs'
@@ -268,6 +311,7 @@ def main():
         'aadsp': build_aadsp(t, b),
         'aapsplash': build_aapsplash(t, b),
         'aacarmine': build_aacarmine(t, b),
+        'aargb.bin': build_aargb(t, b),
         'AAPlugin.so': build_plugin(t, b),
     }
     print(f"Warnings: {t.warn['own']} in our code, {t.warn['mbedtls']} in mbed TLS (not shown)")
