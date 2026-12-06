@@ -37,3 +37,14 @@ def patched_libavc(src, dst):
             f.write_text(apply_patch(f.read_text(encoding='latin-1').replace('\r\n', '\n'), patch, pf.name),
                          encoding='latin-1', newline='\n')
     return dst
+
+
+def find_libavc():
+    """LIBAVC_DIR, else 04_analysis/dm642_research/libavc in a parent folder of the repo."""
+    import os
+    if os.environ.get('LIBAVC_DIR'):
+        return Path(os.environ['LIBAVC_DIR'])
+    for d in ROOT.parents:
+        if (d / '04_analysis/dm642_research/libavc/decoder').is_dir():
+            return d / '04_analysis/dm642_research/libavc'
+    return None

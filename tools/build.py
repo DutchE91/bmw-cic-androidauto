@@ -257,14 +257,32 @@ def build_aargb(t, b):
                 t.warn['own'] += 1
         return out
 
-    shutil.copyfile(SRC / 'aargb/aargb.c', d / 'aargb.c')
+    sys.path.insert(0, str(ROOT / 'tools'))
+    from libavc_tree import patched_libavc, find_libavc
+    src_avc = find_libavc()
+    if not src_avc:
+        raise SystemExit('libavc source tree not found (set LIBAVC_DIR, official commit e67b0aa)')
+    L = patched_libavc(src_avc, d / 'libavc')
+    inc = ['-I' + str(root / 'include'), '-I' + str(SRC / 'aavc/c64x'), '-I' + str(L / 'common'),
+           '-I' + str(L / 'decoder'), '-I' + str(SRC / 'aavc')]
+    opts = ['-mv6400', '--abi=coffabi', '--mem_model:data=far', '-q']
+    # libavc (third party, Apache-2.0): its own warnings are not counted
+    avc = [p for s in ('common', 'decoder') for p in sorted((L / s).glob('*.c'))
+           if p.name not in ('ithread.c', 'ih264_resi_trans_quant.c')]
+    (d / 'obj').mkdir(exist_ok=True)
+    c6('cl6x', opts + ['-O3', '--gcc', '-DNDEBUG', '--no_warnings', '-fr' + 'obj'] + inc + ['-c'] + avc)
+    own = []
+    for f in ('aargb/aargb.c', 'aavc/aavc_dsp.c', 'aavc/aavc_arch.c', 'aavc/aavc_ithread.c', 'aavc/aavc_stack.asm'):
+        shutil.copyfile(SRC / f, d / Path(f).name)
+        own.append(Path(f).name)
     shutil.copyfile(SRC / 'aargb/aargb.cmd', d / 'aargb.cmd')
-    c6('cl6x', ['-mv6400', '--abi=coffabi', '--mem_model:data=far', '-O2', '-ms0', '-q',
-                '--display_error_number', '-I' + str(root / 'include'), '-c', 'aargb.c'])
-    c6('lnk6x', ['--abi=coffabi', '-q', '-o', 'aargb.out', '-m', 'aargb.map', 'aargb.obj', 'aargb.cmd'])
+    c6('cl6x', opts + ['-O2', '-ms0', '--gcc', '--display_error_number', '-fr' + 'obj'] + inc + ['-c'] + own)
+    objs = sorted(str(p.relative_to(d)) for p in (d / 'obj').glob('*.obj'))
+    c6('lnk6x', ['--abi=coffabi', '-q', '-o', 'aargb.out', '-m', 'aargb.map'] + objs +
+       [str(root / 'lib' / 'rts6400.lib'), 'aargb.cmd'])
     (d / 'aargb.hcmd').write_text('aargb.out\n-b\n-image\n-fill 0xffffffff\n-order L\n'
                                   '-romwidth 32\n-memwidth 32\n-o aargb.bin\n'
-                                  'ROMS { R: o = 0x%x, l = 0x9000 }\n' % AARGB_BASE)
+                                  'ROMS { R: o = 0x%x, l = 0x89000 }\n' % AARGB_BASE)
     c6('hex6x', ['-q', 'aargb.hcmd'])
     raw = (d / 'aargb.bin').read_bytes()
     end = len(raw.rstrip(b'\xff'))

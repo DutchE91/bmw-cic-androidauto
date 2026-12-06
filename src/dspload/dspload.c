@@ -77,7 +77,7 @@ static const struct { const char *name; long size; const struct Word *w; int n; 
     { "C13", 2356132L, kC13, N(kC13), 0x134ed0L, 0x8197cfe0u },
 };
 #define AARGB_BASE 0x819f7000u
-#define AARGB_MAX  0x9000L
+#define AARGB_MAX   0x89000L        /* block up to libavc's arena at 0x81a80000 (aargb.cmd) */
 
 static int dsp_reboot(void)
 {
@@ -140,31 +140,33 @@ static void put_be32(unsigned char *p, unsigned v) { p[0] = v >> 24; p[1] = v >>
 /* step B block into the boot table; returns the new image (malloc) or NULL */
 static unsigned char *add_aargb(unsigned char *img, long *pn, int k, const char *blk_path)
 {
-    unsigned char blk[AARGB_MAX], *out;
+    unsigned char *blk, *out;
     long bn, o = 4, term = -1, n = *pn, i;
     unsigned entry, end;
     int fd = open(blk_path, O_RDONLY);
     if (fd < 0) { printf("PATCH open %s err=%d\n", blk_path, errno); return NULL; }
-    bn = read_full(fd, blk, sizeof blk);
+    blk = malloc(AARGB_MAX);
+    if (!blk) { close(fd); printf("PATCH malloc failed\n"); return NULL; }
+    bn = read_full(fd, blk, AARGB_MAX);
     close(fd);
-    if (bn < 64 || (bn & 3) || bn == (long)sizeof blk) { printf("PATCH %s size %ld\n", blk_path, bn); return NULL; }
+    if (bn < 64 || (bn & 3) || bn == AARGB_MAX) { printf("PATCH %s size %ld\n", blk_path, bn); free(blk); return NULL; }
     end = AARGB_BASE + (unsigned)bn;
     entry = (unsigned)blk[8] | (unsigned)blk[9] << 8 | (unsigned)blk[10] << 16 | (unsigned)blk[11] << 24;
-    if (memcmp(blk, "AARG", 4) || entry < AARGB_BASE + 32 || entry >= end) { printf("PATCH %s bad header\n", blk_path); return NULL; }
+    if (memcmp(blk, "AARG", 4) || entry < AARGB_BASE + 32 || entry >= end) { printf("PATCH %s bad header\n", blk_path); free(blk); return NULL; }
     while (o + 4 <= n) {                               /* walk the sections, check no overlap */
         unsigned sn = be32(img + o), sa;
         if (sn == 0) { term = o; break; }              /* terminator: one zero word, file end */
         if (o + 8 > n) break;
         sa = be32(img + o + 4);
-        if (sa < end && sa + sn > AARGB_BASE) { printf("PATCH section 0x%08x+0x%x overlaps the block\n", sa, sn); return NULL; }
+        if (sa < end && sa + sn > AARGB_BASE) { printf("PATCH section 0x%08x+0x%x overlaps the block\n", sa, sn); free(blk); return NULL; }
         o += 8 + ((sn + 3) & ~3L);
     }
-    if (term < 0) { printf("PATCH no boot-table terminator\n"); return NULL; }
-    if (be32(img + kImage[k].proc_off) != kImage[k].proc_old) { printf("PATCH process() slot 0x%08x unexpected\n", be32(img + kImage[k].proc_off)); return NULL; }
+    if (term < 0) { printf("PATCH no boot-table terminator\n"); free(blk); return NULL; }
+    if (be32(img + kImage[k].proc_off) != kImage[k].proc_old) { printf("PATCH process() slot 0x%08x unexpected\n", be32(img + kImage[k].proc_off)); free(blk); return NULL; }
     blk[12] = (unsigned char)kImage[k].proc_old; blk[13] = (unsigned char)(kImage[k].proc_old >> 8);
     blk[14] = (unsigned char)(kImage[k].proc_old >> 16); blk[15] = (unsigned char)(kImage[k].proc_old >> 24);
     out = malloc(n + 8 + bn);
-    if (!out) { printf("PATCH malloc failed\n"); return NULL; }
+    if (!out) { printf("PATCH malloc failed\n"); free(blk); return NULL; }
     memcpy(out, img, term);
     put_be32(out + term, (unsigned)bn);
     put_be32(out + term + 4, AARGB_BASE);
@@ -175,6 +177,7 @@ static unsigned char *add_aargb(unsigned char *img, long *pn, int k, const char 
     *pn = n + 8 + bn;
     printf("PATCH aargb %ld bytes at 0x%08x, process() 0x%08x -> 0x%08x\n", bn, AARGB_BASE, kImage[k].proc_old, entry);
     free(img);
+    free(blk);
     return out;
 }
 

@@ -1,0 +1,22 @@
+/* aavc_dsp: libavc on the DM642 (see aavc_dsp.c) */
+#ifndef AAVC_DSP_H
+#define AAVC_DSP_H
+#include <stdint.h>
+
+typedef struct {
+    int32_t state;            /* 0 not started, 1 created, 2 SPS/PPS taken, < 0 error */
+    uint32_t err;             /* last libavc error code */
+    uint32_t wd, ht;          /* coded picture size */
+    uint32_t calls, pictures, bad_input, resets;
+    uint32_t last_ticks, max_ticks, sum_ticks;   /* decode time, timer ticks (CPU/8) */
+    uint32_t arena_peak;
+} aavc_stats_t;
+
+typedef struct { const uint8_t *y, *u, *v; uint32_t wd, ht, pitch; } aavc_pic_t;
+
+extern aavc_stats_t aavc_st;
+void aavc_boot(void);                                     /* once, before anything else */
+void aavc_set_sps_pps(const uint8_t *annexb, uint32_t n); /* from the host's SEI */
+int32_t aavc_decode(uint8_t *avc, uint32_t n, aavc_pic_t *pic);  /* 1 = picture; avc rewritten */
+uint32_t aavc_ticks(void);
+#endif

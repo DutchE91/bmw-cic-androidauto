@@ -1,0 +1,261 @@
+/* aavc_dsp: libavc as the AA H.264 decoder on the DM642, called from aargb's process()
+ * wrapper in place of the BMW decoder (Margi).
+ *
+ * - No C start-up exists for our block: aavc_boot() (aargb, first call) zeroes .bss/.far and
+ *   runs .cinit itself.
+ * - Memory: a bump arena between the end of our block and the row buffers (link symbols, see
+ *   aargb.cmd). libavc frees only on a size change or delete; then the arena starts again.
+ * - Stack: libavc runs on its own 64 KB stack (aavc_on_stack, aavc_stack.asm); the BMW
+ *   VideoDecode task stack is 20 KB.
+ * - Time: a DM642 timer that nobody runs (HLD = 0) is started free-running at CPU/8.
+ * - Input: AVC format (4-byte big-endian NAL lengths), rewritten to Annex B start codes in
+ *   place. SPS/PPS come from the host in our config SEI (the BMW path gets them as avcC).
+ * - Output: 4:2:0 planar into an arena buffer, cropped and converted by aargb.
+ */
+#include <stdint.h>
+#include <string.h>
+#include "ih264_typedefs.h"
+#include "iv.h"
+#include "ivd.h"
+#include "ih264d.h"
+#include "aavc_dsp.h"
+
+/* ---- link symbols (aargb.cmd) ---- */
+extern uint8_t aa_zero_start[], aa_zero_end[];    /* .bss + .far of the block */
+extern uint8_t aa_cinit[];                        /* .cinit records (COFF) */
+extern uint8_t aa_arena_start[], aa_arena_end[];
+#ifdef AAVC_HOST
+#undef aa_arena_end
+#define aa_arena_end (aa_arena_start + (16u << 20))
+#endif
+extern uint8_t aa_stack_top[];
+
+int32_t aavc_on_stack(int32_t (*fn)(void *), void *arg, void *stack_top);
+
+/* ---- small C library pieces libavc needs (memcpy/memset/divisions come from rts6400) ---- */
+int snprintf(char *s, size_t n, const char *fmt, ...) { (void)fmt; if (n) s[0] = 0; return 0; }
+size_t strnlen(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
+void qsort(void *base, size_t num, size_t size, int (*cmp)(const void *, const void *))
+{   /* insertion sort: libavc sorts at most 32 picture pointers */
+    uint8_t *b = (uint8_t *)base, tmp[16];
+    size_t i, j;
+    if (size > sizeof tmp) return;
+    for (i = 1; i < num; i++)
+        for (j = i; j > 0 && cmp(b + (j - 1) * size, b + j * size) > 0; j--) {
+            memcpy(tmp, b + j * size, size);
+            memcpy(b + j * size, b + (j - 1) * size, size);
+            memcpy(b + (j - 1) * size, tmp, size);
+        }
+}
+
+/* ---- timer ---- */
+#define TREG(t, o) (*(volatile uint32_t *)((t) + (o)))
+static uint32_t g_timer;           /* base of the timer we run, 0 = none */
+static const uint32_t kTimers[3] = { 0x01940000u, 0x01980000u, 0x01ac0000u };
+
+#ifdef AAVC_HOST            /* PC test build (tools/aavc_host/aavc_dsp_host.c) */
+#include <time.h>
+static void timer_start(void) { g_timer = 1; }
+uint32_t aavc_ticks(void) { return (uint32_t)((uint64_t)clock() * 75000000u / CLOCKS_PER_SEC); }
+#else
+static void timer_start(void)
+{
+    int i;
+    for (i = 2; i >= 0; i--) {
+        uint32_t t = kTimers[i];
+        if (TREG(t, 0) & 0xc0u) continue;      /* GO or HLD set: someone runs it */
+        TREG(t, 0) = 0x200u;                   /* CLKSRC = CPU/8, held */
+        TREG(t, 4) = 0xffffffffu;              /* PRD */
+        TREG(t, 0) = 0x2c0u;                   /* CLKSRC | HLD | GO: count from 0 */
+        g_timer = t;
+        return;
+    }
+}
+uint32_t aavc_ticks(void) { return g_timer ? TREG(g_timer, 8) : 0; }   /* CPU/8 */
+
+#endif
+
+/* ---- arena ---- */
+static uint8_t *g_arena;
+static uint32_t g_arena_peak;
+
+static void *ar_alloc(void *ctxt, WORD32 align, WORD32 size)
+{
+    uintptr_t a = ((uintptr_t)g_arena + (uintptr_t)align - 1u) & ~((uintptr_t)align - 1u);
+    (void)ctxt;
+    if (size < 0 || a + (uintptr_t)size > (uintptr_t)aa_arena_end) return 0;
+    g_arena = (uint8_t *)(a + (uintptr_t)size);
+    if ((uint32_t)(g_arena - aa_arena_start) > g_arena_peak) g_arena_peak = (uint32_t)(g_arena - aa_arena_start);
+    return (void *)a;
+}
+static void ar_free(void *ctxt, void *p) { (void)ctxt; (void)p; }
+
+/* ---- decoder state ---- */
+static iv_obj_t *g_h;
+static uint8_t *g_yuv;             /* 4:2:0 output */
+static uint32_t g_wd, g_ht;
+static uint8_t g_sps_pps[256];
+static uint32_t g_sps_pps_n, g_sps_pps_fed;
+
+aavc_stats_t aavc_st;
+
+void aavc_boot(void)
+{
+    uint8_t *p;
+    const uint32_t *c;
+    for (p = aa_zero_start; p < aa_zero_end; p++) *p = 0;
+    /* COFF .cinit: { size, address, data[size] padded to 8 } ..., size 0 */
+    c = (const uint32_t *)aa_cinit;
+    while (c[0]) {
+        uint32_t n = c[0];
+        memcpy((void *)c[1], c + 2, n);
+        c = (const uint32_t *)((const uint8_t *)(c + 2) + ((n + 7u) & ~7u));
+    }
+    timer_start();
+}
+
+static IV_API_CALL_STATUS_T api(void *ip, void *op) { return ih264d_api_function(g_h, ip, op); }
+
+static int set_mode(IVD_VIDEO_DECODE_MODE_T mode)
+{
+    ih264d_ctl_set_config_ip_t ip;
+    ih264d_ctl_set_config_op_t op;
+    memset(&ip, 0, sizeof ip); memset(&op, 0, sizeof op);
+    ip.s_ivd_ctl_set_config_ip_t.u4_size = sizeof ip;
+    op.s_ivd_ctl_set_config_op_t.u4_size = sizeof op;
+    ip.s_ivd_ctl_set_config_ip_t.e_cmd = IVD_CMD_VIDEO_CTL;
+    ip.s_ivd_ctl_set_config_ip_t.e_sub_cmd = IVD_CMD_CTL_SETPARAMS;
+    ip.s_ivd_ctl_set_config_ip_t.e_frm_skip_mode = IVD_SKIP_NONE;
+    ip.s_ivd_ctl_set_config_ip_t.e_frm_out_mode = IVD_DECODE_FRAME_OUT;  /* AA: no reordering */
+    ip.s_ivd_ctl_set_config_ip_t.e_vid_dec_mode = mode;
+    return api(&ip, &op) == IV_SUCCESS ? 0 : -1;
+}
+
+static int create(void)
+{
+    ih264d_create_ip_t ip;
+    ih264d_create_op_t op;
+    g_arena = aa_arena_start;
+    g_h = 0; g_yuv = 0; g_wd = g_ht = 0; g_sps_pps_fed = 0;
+    memset(&ip, 0, sizeof ip); memset(&op, 0, sizeof op);
+    ip.s_ivd_create_ip_t.u4_size = sizeof ip;
+    op.s_ivd_create_op_t.u4_size = sizeof op;
+    ip.s_ivd_create_ip_t.e_cmd = IVD_CMD_CREATE;
+    ip.s_ivd_create_ip_t.e_output_format = IV_YUV_420P;
+    ip.s_ivd_create_ip_t.pf_aligned_alloc = ar_alloc;
+    ip.s_ivd_create_ip_t.pf_aligned_free = ar_free;
+    if (ih264d_api_function(0, &ip, &op) != IV_SUCCESS) { aavc_st.err = op.s_ivd_create_op_t.u4_error_code; return -1; }
+    g_h = (iv_obj_t *)op.s_ivd_create_op_t.pv_handle;
+    g_h->pv_fxns = (void *)ih264d_api_function;
+    g_h->u4_size = sizeof(iv_obj_t);
+    return set_mode(IVD_DECODE_HEADER) ? -3 : 0;
+}
+
+/* one decode call; returns 1 with a picture in g_yuv, 0 without, < 0 error */
+static int32_t decode(const uint8_t *s, uint32_t n)
+{
+    ih264d_video_decode_ip_t ip;
+    ih264d_video_decode_op_t op;
+    memset(&ip, 0, sizeof ip); memset(&op, 0, sizeof op);
+    ip.s_ivd_video_decode_ip_t.u4_size = sizeof ip;
+    op.s_ivd_video_decode_op_t.u4_size = sizeof op;
+    ip.s_ivd_video_decode_ip_t.e_cmd = IVD_CMD_VIDEO_DECODE;
+    ip.s_ivd_video_decode_ip_t.pv_stream_buffer = (void *)s;
+    ip.s_ivd_video_decode_ip_t.u4_num_Bytes = n;
+    if (g_yuv) {
+        ip.s_ivd_video_decode_ip_t.s_out_buffer.u4_num_bufs = 3;
+        ip.s_ivd_video_decode_ip_t.s_out_buffer.pu1_bufs[0] = g_yuv;
+        ip.s_ivd_video_decode_ip_t.s_out_buffer.pu1_bufs[1] = g_yuv + g_wd * g_ht;
+        ip.s_ivd_video_decode_ip_t.s_out_buffer.pu1_bufs[2] = g_yuv + g_wd * g_ht * 5u / 4u;
+        ip.s_ivd_video_decode_ip_t.s_out_buffer.u4_min_out_buf_size[0] = g_wd * g_ht;
+        ip.s_ivd_video_decode_ip_t.s_out_buffer.u4_min_out_buf_size[1] = g_wd * g_ht / 4u;
+        ip.s_ivd_video_decode_ip_t.s_out_buffer.u4_min_out_buf_size[2] = g_wd * g_ht / 4u;
+    }
+    api(&ip, &op);
+    aavc_st.err = op.s_ivd_video_decode_op_t.u4_error_code;
+    if (!g_yuv && op.s_ivd_video_decode_op_t.u4_pic_wd) {          /* header known */
+        g_wd = op.s_ivd_video_decode_op_t.u4_pic_wd;
+        g_ht = op.s_ivd_video_decode_op_t.u4_pic_ht;
+        aavc_st.wd = g_wd; aavc_st.ht = g_ht;
+        g_yuv = (uint8_t *)ar_alloc(0, 128, (WORD32)(g_wd * g_ht * 3u / 2u));
+        if (!g_yuv || set_mode(IVD_DECODE_FRAME)) return -4;
+        return 0;
+    }
+    return op.s_ivd_video_decode_op_t.u4_output_present ? 1 : 0;
+}
+
+/* AVC (4-byte lengths) -> Annex B in place: each length becomes 00 00 00 01 (same size; the
+ * access unit is not used again after process()). Checked whole before anything is changed.
+ * Returns n, or 0 if the buffer is not a chain of length-prefixed NAL units. */
+static uint32_t to_annexb(uint8_t *s, uint32_t n)
+{
+    uint32_t i = 0;
+    while (i + 4 <= n) {
+        uint32_t len = (uint32_t)s[i] << 24 | (uint32_t)s[i + 1] << 16 | (uint32_t)s[i + 2] << 8 | s[i + 3];
+        if (!len || len > n - i - 4) return 0;
+        i += 4 + len;
+    }
+    if (i != n) return 0;
+    for (i = 0; i < n; ) {
+        uint32_t len = (uint32_t)s[i] << 24 | (uint32_t)s[i + 1] << 16 | (uint32_t)s[i + 2] << 8 | s[i + 3];
+        s[i] = 0; s[i + 1] = 0; s[i + 2] = 0; s[i + 3] = 1;
+        i += 4 + len;
+    }
+    return n;
+}
+
+void aavc_set_sps_pps(const uint8_t *annexb, uint32_t n)
+{
+    if (n > sizeof g_sps_pps) return;
+    if (n == g_sps_pps_n && !memcmp(annexb, g_sps_pps, n)) return;
+    memcpy(g_sps_pps, annexb, n);
+    g_sps_pps_n = n;
+    aavc_st.resets++;
+    if (g_h) g_h = 0;               /* new stream parameters: start again on the next AU */
+}
+
+static struct { uint8_t *s; uint32_t n; } g_arg;
+
+static int32_t run(void *u)
+{
+    uint32_t n, t0;
+    int32_t r;
+    (void)u;
+    if (!g_h) {
+        int32_t c = create();
+        if (c) { aavc_st.state = c; return c; }
+        aavc_st.state = 1;
+    }
+    if (!g_sps_pps_fed) {
+        if (!g_sps_pps_n) return 0;
+        r = decode(g_sps_pps, g_sps_pps_n);
+        if (r < 0) { aavc_st.state = r; g_h = 0; return r; }
+        if (!g_yuv) { aavc_st.state = -5; g_h = 0; return -5; }   /* SPS not understood */
+        g_sps_pps_fed = 1;
+        aavc_st.state = 2;
+    }
+    n = to_annexb(g_arg.s, g_arg.n);
+    if (!n) { aavc_st.bad_input++; return 0; }
+    t0 = aavc_ticks();
+    r = decode(g_arg.s, n);
+    t0 = aavc_ticks() - t0;
+    aavc_st.calls++;
+    aavc_st.last_ticks = t0;
+    aavc_st.sum_ticks += t0;
+    if (t0 > aavc_st.max_ticks) aavc_st.max_ticks = t0;
+    aavc_st.arena_peak = g_arena_peak;
+    if (r > 0) aavc_st.pictures++;
+    return r;
+}
+
+int32_t aavc_decode(uint8_t *s, uint32_t n, aavc_pic_t *pic)
+{
+    int32_t r;
+    g_arg.s = s; g_arg.n = n;
+    r = aavc_on_stack(run, 0, aa_stack_top);
+    if (r > 0 && pic) {
+        pic->y = g_yuv; pic->u = g_yuv + g_wd * g_ht; pic->v = g_yuv + g_wd * g_ht * 5u / 4u;
+        pic->wd = g_wd; pic->ht = g_ht; pic->pitch = g_wd;
+    }
+    return r;
+}

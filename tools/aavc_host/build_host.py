@@ -27,9 +27,12 @@ sys.path.insert(0, str(ROOT / 'tools'))
 from libavc_tree import patched_libavc       # our patches applied to a copy
 L = patched_libavc(L, Path(a.out).parent / 'libavc_patched')
 src = [p for d in ('common', 'decoder') for p in sorted((L / d).glob('*.c')) if p.name not in SKIP]
-src += [ROOT / 'src/aavc/aavc_arch.c', ROOT / 'src/aavc/aavc_ithread.c', ROOT / 'tools/aavc_host/aavc_host.c']
+src += [ROOT / 'src/aavc/aavc_arch.c', ROOT / 'src/aavc/aavc_ithread.c']
 Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-cmd = ['gcc', '-O2', '-g', '-w', '-I', str(L / 'common/x86'), '-I', str(L / 'common'), '-I', str(L / 'decoder'),
-       '-o', a.out] + [str(s) for s in src]
-subprocess.run(cmd, check=True)
-print('built', a.out)
+inc = ['-I', str(L / 'common/x86'), '-I', str(L / 'common'), '-I', str(L / 'decoder'), '-I', str(ROOT / 'src/aavc')]
+for main, out, extra in (('tools/aavc_host/aavc_host.c', a.out, []),
+                         ('tools/aavc_host/aavc_dsp_host.c', str(Path(a.out).with_name('aavc_dsp_host.exe')),
+                          ['-DAAVC_HOST', str(ROOT / 'src/aavc/aavc_dsp.c')])):
+    subprocess.run(['gcc', '-O2', '-g', '-w'] + inc + ['-o', out] + extra + [str(s) for s in src] + [str(ROOT / main)],
+                   check=True)
+    print('built', out)
