@@ -135,7 +135,7 @@ for N in geom keymap vlead_ms video driver gps fullscreen; do
  else cp "$F" "$DIR/$N.txt" && echo "SETTING_INSTALLED $N.txt: $W"; fi
 done
 # Test switches (flag files): dspl2.on on the stick root -> installed, missing -> removed.
-for N in dspl2; do
+for N in dspl2 fastswitch; do
  if [ -f "$USB/$N.on" ] || [ -f "$USB/$N.ON" ]; then
   [ -f "$DIR/$N.on" ] && echo "SWITCH_SAME $N.on" || { : > "$DIR/$N.on" && echo "SWITCH_ON $N.on"; }
  else

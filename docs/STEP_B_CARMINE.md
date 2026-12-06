@@ -489,3 +489,10 @@ buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/
   address of the gf_vcap_bind_to_layer(vcap, -1) call, also with the handle attached in the
   flip thread. Capture is now left bound (vcap.on brings the old behaviour back); L1DA is
   written at every flip and a foreign write is logged ("L1DA ... written by someone else").
+
+### Fast switch (2026-12-07, fastswitch.on, off by default)
+- Leaving AA (focus loss, MENU...) while the session runs: the plugin only hides layer 26 and
+  writes /dev/shmem/aap.park; cicaalive gives L1 back as for the camera. IBA, cicaalive, the
+  DSP session and libavc keep running. Coming back: layer 26 on, park flag removed,
+  cicaalive takes L1 at the next picture. AA exit / session end stops everything as before.
+- Plugin log: "hide only (fast switch)", "fast switch: AA hidden / shown again".

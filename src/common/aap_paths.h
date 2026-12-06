@@ -26,6 +26,8 @@
 #define AAP_DSP_ORIG  "/mnt/EFS_RO/DSP/DM642/dvd_dm642.bin"
 #define AAP_STOP      "/dev/shmem/aap.stop"         /* RAM: asks cicaalive to stop */
 #define AAP_CAM_FLAG  "/dev/shmem/aap.cam"          /* RAM: HmiMain shows its camera view (step B: L1 given back) */
+#define AAP_PARK_FLAG "/dev/shmem/aap.park"         /* RAM: AA left but kept running (fastswitch): L1 given back */
+#define AAP_FAST_ON   AAP_DIR "/fastswitch.on"      /* exists = leaving AA only hides it (decoder keeps running) */
 #define AAP_SEED      "/dev/shmem/aap.seed"         /* RAM: entropy chaining (CIC has no /dev/random) */
 /* Optional read-only overrides (never created by the plugin): */
 #define AAP_KEYMAP    AAP_DIR "/keymap.txt"         /* lines "cic_key android_key" */

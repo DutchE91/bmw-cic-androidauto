@@ -840,7 +840,37 @@ static void geo_read(short r[2][4]) {
     for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j)
         r[i][j] = ((short*)iba_off(g_iba_sink, (i ? 0xbfc : 0xb78) + 124))[j];
 }
+/* Fast switch (fastswitch.on): leaving AA only hides layer 26 and gives Carmine L1 back
+ * (AAP_PARK_FLAG, cicaalive); IBA, cicaalive, the DSP session and the decoder keep running,
+ * so coming back is immediate (no IBA start, no new DSP session, no IDR wait). */
+static volatile int g_park_want = 0;
+static int g_parked = 0;
+static volatile int g_park_drop = 0;     /* display being stopped while hidden: forget, never re-show */
+static void park_tick(bmw::PluginApp* app) {
+    if (g_park_drop) { g_park_drop = 0; g_parked = 0; g_park_want = 0; unlink(AAP_PARK_FLAG); return; }
+    if (g_park_want == g_parked || !g_iba_mgr) return;
+    unsigned long* vt = *(unsigned long**)g_iba_mgr;
+    typedef void (*SetAlpha)(void*, unsigned, unsigned);
+    typedef void (*Enable)(int);
+    if (g_park_want) {
+        if (!g_iba_layer) return;
+        int fd = open(AAP_PARK_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (fd >= 0) close(fd);
+        menu_restore();
+        ((SetAlpha)vt[14])(g_iba_mgr, 26, g_iba_alpha);
+        ((Enable)iba_a(kLayerHelper))(0);
+        g_parked = 1; g_live_disp = 0; alog("fast switch: AA hidden, decoder keeps running");
+    } else {
+        unlink(AAP_PARK_FLAG);
+        ((Enable)iba_a(kLayerHelper))(1);
+        ((SetAlpha)vt[14])(g_iba_mgr, 26, 255);
+        if (screen_mode() != MODE_NORMAL) menu_hide_for_video();
+        g_parked = 0; g_live_disp = 1; g_live_disp_ms = mono_ms();
+        alog("fast switch: AA shown again");
+        app->triggerEvent(EVENT_OPEN_AA);
+    }
+}
 static void geometry_hold(bmw::PluginApp* app) {
+    if (g_parked) return;                /* fast switch: layer hidden on purpose */
     if (!g_iba_layer || !g_iba_sink || !g_iba_mgr) {
         for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j) g_geo_seen[i][j] = 0;
         g_geo_stable = g_geo_ticks = g_geo_visible = 0;
@@ -1309,13 +1339,14 @@ static void auto_tick(bmw::PluginApp* app) {
     }
     cam_tick();
     menu_hold(mono_ms());
+    park_tick(app);
     geometry_hold(app);
     pthread_mutex_lock(g_auto_mtx);
     /* Also keep ticking while a focus loss is held or the camera view is on: cam_tick()
        applies the one and watches the other. Car test: once the display was running the
        ticks stopped, the held MENU focus loss was never applied and AA stayed black until
        the session ended. */
-    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || g_focus_hold_ms || g_cam_view);
+    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || g_focus_hold_ms || g_cam_view || g_park_want != g_parked || g_park_drop);
     pthread_mutex_unlock(g_auto_mtx);
 }
 static void* auto_worker(void*) {
@@ -1445,15 +1476,20 @@ static void* aa_poll_thread(void*) {
             if (g_live_disp) { g_live_user = 0; g_focus_left = 1; alog("focus lost -> leave AA display (poll thread)"); }
         }
         int want = g_live_user && proj;
-        if (want && !live_req && live_video_ready()) {
+        if (want && live_req && g_park_want) {                 /* fast switch: back */
+            g_park_want = 0; alog("AA video -> show again (fast switch)"); auto_request(0);
+        } else if (want && !live_req && live_video_ready()) {
             live_req = 1; alog("AA video -> start display"); auto_request(1);
-        } else if (!want && live_req) {
-            live_req = 0; alog(proj ? "user left AA -> stop display" : "AA exit -> stop display");
+        } else if (!want && live_req && proj && !g_park_want && g_live_disp && file_exists(AAP_FAST_ON)) {
+            g_park_want = 1; alog("user left AA -> hide only (fast switch)"); auto_request(0);
+        } else if (!want && live_req && (!proj || !g_park_want)) {
+            live_req = 0; if (g_park_want) g_park_drop = 1; g_park_want = 0; unlink(AAP_PARK_FLAG);
+            alog(proj ? "user left AA -> stop display" : "AA exit -> stop display");
             auto_request(4);
         }
         if (!g_aa_busy()) break;
     }
-    if (live_req) { alog("AA ended -> stop display"); auto_request(4); }
+    if (live_req) { if (g_park_want) g_park_drop = 1; g_park_want = 0; unlink(AAP_PARK_FLAG); alog("AA ended -> stop display"); auto_request(4); }
     if (g_aa_lost && g_aa_lost() && !g_user_off) {
         if (!g_recover_n) { g_recover_n = 3; g_recover_hidden = !live_req; }
         alog_val("session broke -> reconnect by itself, attempts left", g_recover_n);

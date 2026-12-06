@@ -236,7 +236,7 @@ static void *cm_thread(void *u)
         else lg("CARMINE capture attached in the flip thread (%p)", (void *)cm.vcap);
     } else lg("CARMINE capture left bound (no vcap.on)");
     while (!cm.quit) {
-        int cam = access(AAP_CAM_FLAG, F_OK) == 0;
+        int cam = access(AAP_CAM_FLAG, F_OK) == 0 || access(AAP_PARK_FLAG, F_OK) == 0;   /* camera view, or AA hidden (fast switch) */
         uint32_t magic = stv[0], session = stv[4], seq = stv[2], buf = stv[3];
         usleep(2000); t += 2;
         if (magic != 0x53524141u || session != cm.session) continue;
