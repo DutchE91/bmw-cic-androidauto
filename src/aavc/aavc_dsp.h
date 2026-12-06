@@ -21,4 +21,5 @@ void aavc_boot(void);                                     /* once, before anythi
 void aavc_set_sps_pps(const uint8_t *annexb, uint32_t n); /* from the host's SEI */
 int32_t aavc_decode(uint8_t *avc, uint32_t n, aavc_pic_t *pic);  /* 1 = picture; avc rewritten */
 uint32_t aavc_ticks(void);
+extern uint32_t aavc_l2_on;   /* kernels in internal L2 (set before the first decode) */
 #endif

@@ -452,3 +452,17 @@ buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/
 - Strip hash: was rotate-xor (linear: two equal changes 256 B apart cancelled); now with a
   multiply per step; conv_test checks that case. The car build of 6501f43 still has the
   linear hash (worst case: a strip refreshed only by the 64-picture full send).
+
+### C64x kernels in internal L2 (2026-12-06, test switch, off by default)
+- aargb.cmd: section `.aavc_l2` (all aavc_c64x_*.obj .text, 0x3f40 B) loaded in our block,
+  run address 0x00023780 = Margi's largest code overlay area (0x5620 B). That range is below
+  image sections at 0x30980, so it is SRAM whatever CCFG says.
+- With `dspl2.on` in the AAP folder (config SEI flag bit 1): around each libavc decode,
+  aavc_dsp.c saves Margi's 16 KB there, copies the kernels in, writes back/invalidates
+  L1D and invalidates L1P over the range, decodes, then puts Margi's bytes back (same
+  cache steps). Only the video task uses that overlay area (overlay loader in vdd + Margi),
+  and our decode runs in that task in place of Margi.
+- Without the switch, the function pointers are moved to the load copy in SDRAM (kernels
+  are position independent: checked in the disassembly, no absolute code addresses, no
+  calls out, no switch tables).
+- DSP log: "AARG kernels in L2 on/off". Compare "us avg/max" with and without the file.

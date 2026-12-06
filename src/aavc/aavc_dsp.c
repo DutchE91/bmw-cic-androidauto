@@ -258,11 +258,54 @@ static int32_t run(void *u)
     return r;
 }
 
+/* ---- C64x kernels in internal L2 (aargb.cmd .aavc_l2, run address in Margi's overlay
+ * area). Set before the decoder is created (function pointers, aavc_arch.c). ---- */
+uint32_t aavc_l2_on;
+#ifdef __TI_COMPILER_VERSION__
+extern uint8_t aa_l2_load[], aa_l2_run[], aa_l2_size[];
+#define L2_MAX 0x5620u
+#pragma DATA_ALIGN(l2_save, 128)
+static uint8_t l2_save[L2_MAX];
+#define CREG(a) (*(volatile uint32_t *)(a))
+/* L1D write-back + invalidate, then L1P invalidate, of [p, p+n): the CPU wrote code there */
+static void l1_sync(const void *p, uint32_t n)
+{
+    uint32_t a = (uint32_t)p & ~127u, words = (((uint32_t)p + n + 127u) & ~127u) - a, t = 0;
+    words >>= 2;
+    CREG(0x01844030) = a; CREG(0x01844034) = words;          /* L1DWIBAR / L1DWIWC */
+    while (CREG(0x01844034) && ++t < 1000000u) ;
+    t = 0;
+    CREG(0x01844020) = a; CREG(0x01844024) = words;          /* L1PIBAR / L1PIWC */
+    while (CREG(0x01844024) && ++t < 1000000u) ;
+}
+static uint32_t l2_in(void)
+{
+    uint32_t n = (uint32_t)aa_l2_size;
+    if (!aavc_l2_on || n > L2_MAX) return 0;
+    memcpy(l2_save, aa_l2_run, n);          /* Margi's overlay bytes */
+    memcpy(aa_l2_run, aa_l2_load, n);
+    l1_sync(aa_l2_run, n);
+    return n;
+}
+static void l2_out(uint32_t n)
+{
+    if (!n) return;
+    memcpy(aa_l2_run, l2_save, n);
+    l1_sync(aa_l2_run, n);
+}
+#else
+static uint32_t l2_in(void) { return 0; }
+static void l2_out(uint32_t n) { (void)n; }
+#endif
+
 int32_t aavc_decode(uint8_t *s, uint32_t n, aavc_pic_t *pic)
 {
     int32_t r;
+    uint32_t l2n;
     g_arg.s = s; g_arg.n = n;
+    l2n = l2_in();
     r = aavc_on_stack(run, 0, aa_stack_top);
+    l2_out(l2n);
     if (r > 0 && pic) {
         const iv_yuv_buf_t *f = &((dec_struct_t *)g_h->pv_codec_handle)->s_disp_frame_info;
         pic->y = (const uint8_t *)f->pv_y_buf;

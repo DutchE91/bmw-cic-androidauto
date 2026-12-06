@@ -75,6 +75,7 @@ static struct {
     uint32_t dst_pitch;
 } cfg;
 #define F_AVC 1u
+#define F_L2  2u                           /* bit 1: C64x kernels in internal L2 (dspl2.on) */
 static int have_cfg;
 
 /* status block written to VRAM (host side: cicaalive) */
@@ -445,6 +446,10 @@ int32_t aa_process(void *h, void *in_raw, void *out_raw, int32_t *inArgs, int32_
              b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
     }
     if (ok_in) scan_sei(in->bufs[0], (uint32_t)in->bufSizes[0]);
+    if (have_cfg && aavc_st.state == 0 && aavc_l2_on != ((cfg.flags & F_L2) != 0)) {   /* before create only */
+        aavc_l2_on = (cfg.flags & F_L2) != 0;
+        DLOG("AARG kernels in L2 %s", aavc_l2_on ? "on (0x23780)" : "off");
+    }
     if (ok_in && have_cfg && (cfg.flags & F_AVC) && aavc_st.state >= 0)
         rc = avc_process(in, inArgs, outArgs);
     else {

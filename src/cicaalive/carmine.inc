@@ -337,7 +337,8 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         v[0] = cm.session; v[1] = cm.w; v[2] = cm.h; v[3] = cm.pitch_over; v[4] = cm.fmt_over; v[5] = cm.nbuf;
         v[6] = (uint32_t)(cm.vram_bus + cm.off[3]);
         v[7] = (uint32_t)(cm.vram_bus + cm.off[0]); v[8] = cm.nbuf > 1 ? (uint32_t)(cm.vram_bus + cm.off[1]) : 0;
-        v[9] = cm.nbuf > 2 ? (uint32_t)(cm.vram_bus + cm.off[2]) : 0; v[10] = n2 ? 1u : 0u;     /* libavc only with SPS/PPS */
+        v[9] = cm.nbuf > 2 ? (uint32_t)(cm.vram_bus + cm.off[2]) : 0; v[10] = (n2 ? 1u : 0u)     /* libavc only with SPS/PPS */
+                | (access(AAP_DSPL2_ON, F_OK) == 0 ? 2u : 0u);   /* kernels in L2 (test switch) */
         v[11] = cm.si[0].stride;
         memcpy(txt2, "AAB1", 4);
         for (k = 0; k < 12; k++) { sprintf(txt2 + 4 + k * 9, " %08x", (unsigned)v[k]); }
