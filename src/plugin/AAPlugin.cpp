@@ -1115,8 +1115,18 @@ static void dspaux_start(const char* mode) {
 }
 static volatile int g_dsess_reclaim = 0;   /* aux_thread: AA picture back -> take the speakers again */
 static void dsess_apply() {
-    if (g_dsess_reclaim) { g_dsess_reclaim = 0; if (dsess_want()) dsess_rebuild("dsp audio: AA shown again -> audio connection again"); }
     typedef int (*Connection)(void*, unsigned short, unsigned short);
+    /* AA shown again: ask for our connection again WITHOUT removing it first. Remove + build
+       (dsess_rebuild) cut the music for a moment every time AA came back, also when nothing
+       had taken the speakers (car test 2026-12-11). Build alone: no-op while it is still
+       ours, takes the speakers back from radio/CD. rc logged to check that in the car. */
+    if (g_dsess_reclaim) {
+        g_dsess_reclaim = 0;
+        if (dsess_want() && g_dsess_conn && g_iba_cm) {
+            int rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
+            alog("dsp audio: AA shown again -> build conn again (no remove)"); alog_val("dsp audio: reclaim build rc", rc);
+        }
+    }
     if (g_dsess_old > 0) { int st = 0; if (waitpid(g_dsess_old, &st, WNOHANG) != 0) g_dsess_old = 0; }
     if (g_dsess_pid > 0) { int st = 0; if (waitpid(g_dsess_pid, &st, WNOHANG) == g_dsess_pid) { alog_val("dsp audio: writer exited", st); g_dsess_pid = 0; } }
     if (dsess_want()) {
