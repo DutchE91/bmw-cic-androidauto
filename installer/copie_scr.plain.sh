@@ -117,7 +117,7 @@ fi
 # Settings are read at each AA start: they never trigger a reboot.
 # voice_out.txt is obsolete (voice route fixed in the code: FABNavi + 0x58, mic 0x2E).
 [ -f "$DIR/voice_out.txt" ] && { rm -f "$DIR/voice_out.txt"; echo "SETTING_REMOVED voice_out.txt (obsolete)"; }
-for N in geom keymap vlead_ms video driver gps fullscreen; do
+for N in geom keymap vlead_ms video driver gps fullscreen carmine; do
  typeset -u U=$N
  F=
  for S in "$USB/$N.txt" "$USB/$N.TXT" "$USB/$U.TXT"; do
@@ -162,7 +162,9 @@ dump() {   # dump SRC NAME PCT LABEL: copy to the stick once, keep an existing c
  else rm -f "$USB/AADUMP/$2.part"; echo "DUMP_FAILED $1 (stick full?)"; fi
  flush
 }
-if ! "$V" patch /tmp/aap_dsp.bin; then
+# Step B DSP block (inert until cicaalive sends its config SEI, i.e. carmine.txt = on).
+AARGB=; [ -f "$PAY/aargb.bin" ] && AARGB="$PAY/aargb.bin"
+if ! "$V" patch /tmp/aap_dsp.bin $AARGB; then
  echo DSP_PATCH_FAILED_UNKNOWN_DSP_IMAGE
  prog "46 COPYING DSP IMAGE TO USB"
  dump /mnt/EFS_RO/DSP/DM642/dvd_dm642.bin dvd_dm642.bin 46 "COPYING DSP IMAGE"
