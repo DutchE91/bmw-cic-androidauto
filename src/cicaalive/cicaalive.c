@@ -353,6 +353,8 @@ static int data(const unsigned char *s, uint32_t len)
     return 0;
 }
 
+#include "carmine.inc"
+
 /* ---------------- 1 MiB boundary of the DSP video buffer ----------------
  * Car finding (2026-11): the DM642 firmware keeps the video elementary stream in a
  * 1 MiB ring. A NAL unit that straddles the 1 MiB wrap is decoded wrongly: freezes,
@@ -408,6 +410,7 @@ static int send_header(const uint8_t *avcc, uint32_t n, unsigned w, unsigned h)
     if (d.mra == 0) g_vpos = 0;      /* first packet of this DSP session: empty ring */
     g_vpos += n;
     lg("HEADER avcC=%u %ux%u", (unsigned)n, w, h);
+    cm_session(w, h);
     return 0;
 }
 
@@ -431,6 +434,7 @@ int main(int argc, char **argv)
     lg("cicaalive " AAP_VERSION " start pid=%d", getpid());
     g_dsp_c13 = argc > 3 && !strcmp(argv[3], "c13");
     rc = live(0);
+    cm_stop();
     g_quit = 1; usleep(120000); mq_drain();
     lg("cicaalive exit rc=%d", rc);
     if (g_log) fclose(g_log);

@@ -25,6 +25,8 @@
 #define AAP_DSP_IMG   AAP_DIR "/dvd_dm642_aa.bin"   /* DSP image patched at install from the car's own copy */
 #define AAP_DSP_ORIG  "/mnt/EFS_RO/DSP/DM642/dvd_dm642.bin"
 #define AAP_STOP      "/dev/shmem/aap.stop"         /* RAM: asks cicaalive to stop */
+#define AAP_CAM_FLAG  "/dev/shmem/aap.cam"          /* RAM: HmiMain shows its camera view (step B: L1 given back) */
+#define AAP_CARMINE_TXT AAP_DIR "/carmine.txt"      /* "on [pitch] [fmt]": step B, AA picture straight into VRAM */
 #define AAP_SEED      "/dev/shmem/aap.seed"         /* RAM: entropy chaining (CIC has no /dev/random) */
 /* Optional read-only overrides (never created by the plugin): */
 #define AAP_KEYMAP    AAP_DIR "/keymap.txt"         /* lines "cic_key android_key" */

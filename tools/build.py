@@ -147,12 +147,17 @@ def build_cicaalive(t, b):
     stubs.mkdir(exist_ok=True)
     names = json.loads((ROOT / 'tools/libdspipc_symbols.json').read_text())
     dspipc = stub_lib(t, stubs, 'libdspipc.so', names)
+    gfs = stubs / 'gf_cicaalive'
+    gfs.mkdir(exist_ok=True)
+    gf = stub_lib(t, gfs, 'libgf.so.1', {   # step B (carmine.inc)
+        'gf_dev_attach', 'gf_dev_detach', 'gf_display_attach', 'gf_surface_create', 'gf_surface_free',
+        'gf_surface_get_info', 'gf_vcap_attach', 'gf_vcap_detach', 'gf_vcap_bind_to_layer'})
     o = b / 'cicaalive.o'
     t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-std=gnu99', '-D_QNX_SOURCE', '-Os', '-Wall',
                               '-I' + str(SRC / 'libcicaa'), '-I' + str(SRC / 'common'),
                               '-c', SRC / 'cicaalive/cicaalive.c', '-o', o])
     out = b / 'cicaalive'
-    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', o, dspipc, '-o', out])
+    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', o, dspipc, gf, '-o', out])
     t.run('ntosh-strip', [out])
     return out
 
