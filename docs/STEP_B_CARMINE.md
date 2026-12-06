@@ -229,7 +229,7 @@ HmiMain still owns layer 26 / cid 28 for the reverse camera, DVD/TV and our own 
 - `pcierr`/`pciis`: PCI master result. `seq` grows + `CARMINE first picture` + flips: done.
 - Without `carmine.txt` the car behaves as before (step A).
 
-## Step C: own H.264 decoder on the DSP (libavc port) for 1280 px (2026-12-10)
+## Step C: own H.264 decoder on the DSP (libavc port) for 1280 px
 
 Why: the BMW decoder (Margi) caps the picture: SPS total MBs <= 1620 (0x81952814, PAL area;
 1280x720 = 3600) and a 720 px wide output frame pool (0x81f148ac; 800 -> "ReEstablishVport:
@@ -288,3 +288,11 @@ Source: libavc (Android external/libavc, Apache-2.0), official commit e67b0aa, a
    and an XDM IALG/IVIDDEC front end in the slots of the 0x8197adf4 table.
 4. Cycle count: run aavc_host-like decoding in TI's simulator? (not in cgt 7.4) -> first real
    number comes from the DSP status block (decode us per picture).
+
+### Trims applied (patches/libavc-e67b0aa-*.patch, applied to a copy by tools/libavc_tree.py)
+- SPS/PPS limits 32/256 -> 4/4 (ids above rejected): -0.2 MB.
+- Film-grain SEI skipped and its tables cut to 1 interval (constant defined twice:
+  common/ih264_defs.h and decoder/ivd.h, both must change or structs differ between files):
+  every `sei` copy (inside each of 256 pic_buffer_t, plus 32 SPS slots) was 20 KB.
+- Result on the AA 800x480 capture: same checksum 5ee76d43, peak **6.89 MB** (was 12.6).
+  Left at 800x480: pictures 2.18 MB, MV bank 1.37 MB, display 0.77+0.85 MB, bits 0.25 MB.

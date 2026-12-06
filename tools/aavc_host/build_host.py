@@ -5,7 +5,7 @@ aavc_ithread.c and the C64x-neutral generic kernels, as on the DSP.
 
 DIR: libavc source tree (env LIBAVC_DIR, default ../04_analysis/dm642_research/libavc
 in the first parent folder that has it)."""
-import argparse, os, subprocess
+import argparse, os, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,10 +23,13 @@ ap.add_argument('--libavc', default=os.environ.get('LIBAVC_DIR') or default_liba
 ap.add_argument('--out', default=str(ROOT / 'out/aavc_host.exe'))
 a = ap.parse_args()
 L = Path(a.libavc)
+sys.path.insert(0, str(ROOT / 'tools'))
+from libavc_tree import patched_libavc       # our patches applied to a copy
+L = patched_libavc(L, Path(a.out).parent / 'libavc_patched')
 src = [p for d in ('common', 'decoder') for p in sorted((L / d).glob('*.c')) if p.name not in SKIP]
 src += [ROOT / 'src/aavc/aavc_arch.c', ROOT / 'src/aavc/aavc_ithread.c', ROOT / 'tools/aavc_host/aavc_host.c']
 Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-cmd = ['gcc', '-O2', '-w', '-I', str(L / 'common/x86'), '-I', str(L / 'common'), '-I', str(L / 'decoder'),
+cmd = ['gcc', '-O2', '-g', '-w', '-I', str(L / 'common/x86'), '-I', str(L / 'common'), '-I', str(L / 'decoder'),
        '-o', a.out] + [str(s) for s in src]
 subprocess.run(cmd, check=True)
 print('built', a.out)
