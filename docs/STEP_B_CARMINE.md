@@ -296,3 +296,27 @@ Source: libavc (Android external/libavc, Apache-2.0), official commit e67b0aa, a
   every `sei` copy (inside each of 256 pic_buffer_t, plus 32 SPS slots) was 20 KB.
 - Result on the AA 800x480 capture: same checksum 5ee76d43, peak **6.89 MB** (was 12.6).
   Left at 800x480: pictures 2.18 MB, MV bank 1.37 MB, display 0.77+0.85 MB, bits 0.25 MB.
+
+### 1280x720 measured (after the trims)
+Test stream: AA capture decoded, scaled to 1280x720, re-encoded Baseline/CAVLC, 1 ref, no B
+(libavc's own encoder built on the PC with gcc, generic kernels). aavc_host: 148 frames OK.
+Peak **15.4 MB**:
+| block | size | note |
+|---|---|---|
+| pictures (u1_pic_bufs = 3) | 4.84 MB | 1.61 MB each (padded 4:2:0); 2 is the floor |
+| MV bank (2 bufs) | 3.30 MB | already at libavc's minimum of 2 |
+| coeff data | 2.04 MB | per-frame, size of whole picture |
+| frame MB info / slice bufs | 1.84 MB | |
+| packed pred info | 1.62 MB | 32 entries per MB |
+| dynamic bitstream buffer | 1.38 MB | w*h*3/2; could be capped (~0.5 MB) |
+| rest | ~0.4 MB | |
+
+Conclusion: even with 2 pictures and a capped bitstream buffer libavc needs ~12 MB at
+1280x720 because it keeps whole-frame side buffers (it parses a frame, then reconstructs).
+That does **not** fit the 4.8 MB free gap. Options:
+1. Take the memory from vdd's frame pool (~8.3 MB, 0x80000000..0x81894300 area) while AA
+   runs: Margi is not decoding then. Needs the pool's exact address range from vdd (algAlloc
+   / memTab path, as TP does: its log speaks of memTab "refused" and an "arena peak").
+2. Lower size: 1280x480 coded directly (AA allows only 800x480, 1280x720, 1920x1080;
+   1280x720 with margins is the way to get 1280 px wide), so not an option for AA.
+Next step: find vdd's pool base/size in the image and how XDM algAlloc hands memory out.
