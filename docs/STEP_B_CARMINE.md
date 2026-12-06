@@ -375,3 +375,10 @@ Not known until the car: the format of process()'s input buffer (assumed: one ac
 4-byte lengths; else "bad" counts up and nothing is decoded), what vdd does when the decoder
 reports no picture for every call, the stack depth of libavc, real decode time.
 First car test: AA at 800x480, read the CARMINE avc lines.
+
+### Required next: C64x kernels (decided 2026-12-11)
+The reference CarPlay DSP decoder ("c64avc") uses 10-20x more C64x packed arithmetic than our
+generic libavc build (dis6x counts: add2 972/42, mpyu4 281/13, packl4 212/22, dotpu4 39/4) and
+runs hot code and tables from internal L2. The BMW decoder already loads the DSP to ~67 % at
+800x480. So: profile, rewrite the heaviest libavc kernels with C64x intrinsics (own code,
+selected through aavc_arch.c, each checked byte-exact on the PC), then hot code/tables in L2.
