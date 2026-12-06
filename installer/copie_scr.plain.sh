@@ -134,6 +134,14 @@ for N in geom keymap vlead_ms video driver gps fullscreen; do
  if "$V" verify "$DIR/$N.txt" "$F"; then echo "SETTING_SAME $N.txt"
  else cp "$F" "$DIR/$N.txt" && echo "SETTING_INSTALLED $N.txt: $W"; fi
 done
+# Test switches (flag files): dspl2.on on the stick root -> installed, missing -> removed.
+for N in dspl2; do
+ if [ -f "$USB/$N.on" ] || [ -f "$USB/$N.ON" ]; then
+  [ -f "$DIR/$N.on" ] && echo "SWITCH_SAME $N.on" || { : > "$DIR/$N.on" && echo "SWITCH_ON $N.on"; }
+ else
+  [ -f "$DIR/$N.on" ] && { rm -f "$DIR/$N.on"; echo "SWITCH_OFF $N.on"; }
+ fi
+done
 for N in geomzoom geomwide; do
  [ -f "$DIR/$N.txt" ] && { rm -f "$DIR/$N.txt"; echo "SETTING_REMOVED $N.txt (geometry is built in)"; }
 done
