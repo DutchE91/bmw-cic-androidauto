@@ -1002,8 +1002,13 @@ static void dsess_rebuild(const char* why);
 static int speech_conn(int want) {
     return want == 2 ? SPEECH_CONN_VOICE : want ? SPEECH_CONN_MIC : 0;
 }
+/* Voice/assistant connection while AA's picture is shown; in AA audio mode for the whole
+ * session (navigation prompts also over the car's menus, like AA media). In BT audio mode
+ * the CIC's own source is left alone outside AA. */
+static int g_dra_mode;
+static int speech_scope() { return g_dra_mode ? g_aa_polling : g_live_disp; }
 static void speech_apply() {
-    int want = g_live_disp && g_aa_speech_want ? g_aa_speech_want() : 0;
+    int want = speech_scope() && g_aa_speech_want ? g_aa_speech_want() : 0;
     int conn = speech_conn(want);
     if (conn == g_speech_have) return;
     if (!g_iba_cm) {                                   /* MICDBG: route can never come up */
@@ -1039,7 +1044,7 @@ static void speech_apply() {
  * 2) writer, 3) ~1.5 s later (decoder ours) the connection; at the session end the reverse.
  * Voice (0x58) and microphone (0x2E) connections stay as they are: navigation prompts and the
  * Assistant keep going through FABNavi. */
-static int g_dra_mode = 0;                 /* aaaudio.on, set by status_line */
+/* g_dra_mode (aaaudio.on, set by status_line) is declared above speech_apply() */
 static int g_dsess_pid = 0, g_dsess_conn = 0, g_dsess_old = 0, g_dsess_path = 0;   /* path: 0 none, 1 0x80, 2 0x9A */
 static int g_dspaux_pid = 0, g_dspaux_set = 0, g_dspaux_failed = 0;   /* set: AUX1 is DEC2 now */
 static char g_dspaux_mode = 0;                                         /* 'd' dec2, 'a' aux1 running */
@@ -1095,7 +1100,9 @@ static void dspaux_start(const char* mode) {
     if (!g_dspaux_pid) { if (mode[0] == 'd') g_dspaux_failed = 1; else g_dspaux_set = 0; }
     alog(mode[0] == 'd' ? "dsp audio: aux dec2" : "dsp audio: aux aux1"); alog_val("dsp audio: aux pid", g_dspaux_pid);
 }
+static volatile int g_dsess_reclaim = 0;   /* aux_thread: AA picture back -> take the speakers again */
 static void dsess_apply() {
+    if (g_dsess_reclaim) { g_dsess_reclaim = 0; if (dsess_want()) dsess_rebuild("dsp audio: AA shown again -> audio connection again"); }
     typedef int (*Connection)(void*, unsigned short, unsigned short);
     if (g_dsess_old > 0) { int st = 0; if (waitpid(g_dsess_old, &st, WNOHANG) != 0) g_dsess_old = 0; }
     if (g_dsess_pid > 0) { int st = 0; if (waitpid(g_dsess_pid, &st, WNOHANG) == g_dsess_pid) { alog_val("dsp audio: writer exited", st); g_dsess_pid = 0; } }
@@ -1182,14 +1189,20 @@ static volatile int g_aux_stop = 0;
 static int g_aux_tid = 0, g_aux_tid_ok = 0;
 static void* aux_thread(void*) {
     struct timespec t = {0, 100000000};
-    long start = mono_ms(), last_try = 0; int disp = 0;
+    long start = mono_ms(), last_try = 0; int disp = 0, shown_once = 0, reclaim_armed = 0;
     while (!g_aux_stop && g_app) {
         nanosleep(&t, 0);
         if (g_aux_stop) break;
         int d = g_live_disp;
         if (d != disp) { disp = d; g_ptt_state = 0; if (g_aa_mic_hold) g_aa_mic_hold(d); }
-        int want = d && g_aa_speech_want ? g_aa_speech_want() : 0;
-        if (speech_conn(want) != g_speech_have || dsess_dirty()) aux_queue();
+        int want = speech_scope() && g_aa_speech_want ? g_aa_speech_want() : 0;
+        /* AA picture back (not the first one of the session) in AA audio mode: another
+           source (radio, CD...) may have taken the speakers meanwhile -> connection again. */
+        if (d && !shown_once) shown_once = 1;
+        else if (d && reclaim_armed && g_dra_mode) { g_dsess_reclaim = 1; reclaim_armed = 0; }
+        if (!d && shown_once) reclaim_armed = 1;
+        if (!g_aa_polling) shown_once = reclaim_armed = 0;
+        if (speech_conn(want) != g_speech_have || dsess_dirty() || g_dsess_reclaim) aux_queue();
         long now = mono_ms();
         if (now - last_try >= 3000 && recover_ready()) { last_try = now; g_aux_job_connect = 1; aux_queue(); }
         else if (now - start >= 10000 && now - last_try >= 2000 && autoconnect_ready()) {
