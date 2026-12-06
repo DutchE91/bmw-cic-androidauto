@@ -51,6 +51,31 @@ if [ -d "$DIR/logs" ]; then
  done
 fi
 
+# ---- optional step B test: AACARMINE.TXT on the stick runs AAP/aacarmine once ----
+# First line: "dump" or "pattern <1..60> [w=800|w=1280] [unbind] [matrix]". The log goes
+# to AALOGS/aacarmine.txt; the trigger is renamed AACARMINE.DONE so it runs only once.
+# Runs from /tmp, before anything is installed; the tool restores every register it wrote.
+for T in "$USB/AACARMINE.TXT" "$USB/aacarmine.txt"; do
+ [ -f "$T" ] && [ -f "$PAY/aacarmine" ] || continue
+ mv -f "$T" "$USB/AACARMINE.DONE"; flush
+ read A < "$USB/AACARMINE.DONE"
+ OK=1
+ for W in $A; do
+  case "$W" in dump|pattern|unbind|matrix|w=800|w=1280|[1-9]|[1-5][0-9]|60) ;; *) OK=0;; esac
+ done
+ case "$A" in dump*|pattern\ *) ;; *) OK=0;; esac
+ mkdir -p "$USB/AALOGS"
+ if [ "$OK" = 1 ] && cp "$PAY/aacarmine" /tmp/aacarmine && chmod 755 /tmp/aacarmine; then
+  prog "4 CARMINE TEST"
+  echo "AACARMINE_RUN $A"
+  LD_LIBRARY_PATH=/usr/lib:/lib:/lib/dll:/proc/boot:$LD_LIBRARY_PATH /tmp/aacarmine $A "$USB/AALOGS/aacarmine.txt" </dev/null >/dev/null 2>&1
+  echo "AACARMINE_EXIT $?"
+  rm -f /tmp/aacarmine
+ else echo "AACARMINE_BAD_LINE $A"; fi
+ flush
+ break
+done
+
 # ---- helper tool (byte compare, DSP patch, reboot) from the stick ----
 cp "$PAY/dspload" "$V" && chmod 755 "$V" || { echo NO_HELPER; flush; exit 81; }
 "$V" verify "$V" "$PAY/dspload" || { echo HELPER_BAD; flush; exit 81; }
