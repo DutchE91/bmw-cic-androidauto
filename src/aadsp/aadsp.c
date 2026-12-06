@@ -268,6 +268,7 @@ static void mix_system(short *out /* FRAMES_PER_PACK stereo, LE host order */)
 }
 /* Fill one 40 ms pack with ring PCM. Jitter: start consuming only with >= 120 ms queued,
  * stop (silence) when it runs dry; drop to 120 ms when more than 400 ms pile up. */
+static unsigned g_prime_ms, g_avail_n;    /* first priming of this writer, packs looked at */
 static unsigned pack_ring(unsigned char *p, unsigned ts, int first)
 {
     unsigned len = FRAMES_PER_PACK * 4u, got = 0, avail;
@@ -281,10 +282,20 @@ static unsigned pack_ring(unsigned char *p, unsigned ts, int first)
     be32(p + 20, RATE); be32(p + 24, ts);
     if (!g_ring) ring_attach();
     if (g_ring && g_ring->active[0] && g_ring->codec0 != 2) {
-        if (g_ring->gen[0] != g_gen) { g_gen = g_ring->gen[0]; g_rpos = g_ring->wpos[0]; g_primed = 0; lg("ring new stream gen=%u", g_gen); }
+        if (g_ring->gen[0] != g_gen) { g_gen = g_ring->gen[0]; g_rpos = g_ring->wpos[0]; g_primed = 0; g_prime_ms = 0; g_avail_n = 0; lg("ring new stream gen=%u", g_gen); }
         avail = g_ring->wpos[0] - g_rpos;
         if (avail > ARING_CH || avail > 10u * len) { g_rpos = g_ring->wpos[0] - 3u * len; avail = 3u * len; lg("ring skip ahead"); }
-        if (!g_primed && avail >= 3u * len) g_primed = 1;
+        /* Start burst (car 2026-12-11: music "faster, same pitch" for a while after AA
+           starts): the phone sends more than real time at first. In the first 3 s after
+           priming keep at most 240 ms: the oldest is dropped, the newest played. */
+        if (g_primed && g_prime_ms && now_ms() - g_prime_ms < 3000u && avail > 6u * len) {
+            g_rpos = g_ring->wpos[0] - 3u * len;
+            lg("ring start burst: %u ms queued, oldest dropped, 120 ms kept", avail / (len / 40u));
+            avail = 3u * len;
+        }
+        if (++g_avail_n <= 250u && g_avail_n % 25u == 0)    /* first 10 s: queue every 1 s */
+            lg("ring queue %u ms primed %d", avail / (len / 40u), g_primed);
+        if (!g_primed && avail >= 3u * len) { g_primed = 1; if (!g_prime_ms) g_prime_ms = now_ms(); }
         if (g_primed) {
             const uint8_t *d = aring_data(g_ring, 0);
             got = avail < len ? avail & ~3u : len;
