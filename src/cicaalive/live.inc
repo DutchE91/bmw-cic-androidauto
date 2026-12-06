@@ -13,6 +13,11 @@ static int g_fmt = FMT_AAC;
 static int g_vmode;                /* 0 PTS+vlead, 1 no PTS, 2 PTS -1 (experimental) */
 static int g_dspclk;               /* "dspclk": video PTS from the DSP clock block (docs/CLOCK_BLOCK.md step 2) */
 static unsigned long g_dspclk_used, g_dspclk_fallback;
+static int g_flowctl;              /* "flowctl": wait while libavc has > FC_LIMIT pictures pending */
+#define FC_LIMIT   4u
+#define FC_WAIT_US 400000u         /* longer: catch up (resync) instead of waiting more */
+static unsigned long g_fc_waits, g_fc_wait_max_us, g_fc_catchups, g_fc_sent;
+static uint32_t g_slew_last_pts; static uint64_t g_slew_last_host; static unsigned long g_slews;
 static uint64_t g_apts;            /* next audio PTS (us, DSP timeline) */
 static unsigned long g_aframes, g_amix_media, g_amix_voice, g_aunder;
 static aring_hdr *g_ar;
@@ -290,6 +295,17 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                 uint64_t dus;
                 if (ck_dsp_us(h.pts_us, &dus)) {
                     pts = (uint32_t)dus + vlead;
+                    /* slew: after a clock rebase the estimate can jump; move at most 5 ms
+                       per frame from (last PTS + host time since) instead of jumping */
+                    if (g_dspclk_used) {
+                        uint32_t want = g_slew_last_pts + (uint32_t)(h.pts_us - g_slew_last_host);
+                        int32_t dj = (int32_t)(pts - want);
+                        if (dj > 5000 || dj < -5000) {
+                            if (dj > 1000000 || dj < -1000000) lg("DSPCLK jump %+d ms taken at once", (int)(dj / 1000));
+                            else { pts = want + (dj > 0 ? 5000u : (uint32_t)-5000); if (!g_slews++ || g_slews % 100u == 0) lg("DSPCLK slew %+d ms (%lu)", (int)(dj / 1000), g_slews); }
+                        }
+                    }
+                    g_slew_last_pts = pts; g_slew_last_host = h.pts_us;
                     if (!g_dspclk_used++) lg("DSPCLK first video PTS from the DSP clock: %u ms (log-line way: %u ms)",
                                              (unsigned)(pts / 1000u), (unsigned)(g_clk && h.pts_us > g_clk_us ? (uint32_t)(h.pts_us - g_clk_us + vlead) / 1000u : 0));
                 } else if (!g_dspclk_fallback++ || g_dspclk_fallback % 300u == 0)
@@ -302,7 +318,24 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                 cm_sei_us = now;
                 if (video_data(cm.sei, cm.sei_n)) { rc = 1; break; }
             }
+            if (g_flowctl && frames) {     /* libavc route: keep the DSP queue short */
+                uint64_t w0 = now_us(); int inf, waited = 0;
+                while ((inf = cm_inflight(g_fc_sent)) > (int)FC_LIMIT && !stop_requested() && !d.fatal) {
+                    if (now_us() - w0 > FC_WAIT_US) break;
+                    usleep(2000); waited = 1;
+                }
+                if (waited) {
+                    uint64_t wu = now_us() - w0;
+                    g_fc_waits++; if (wu > g_fc_wait_max_us) g_fc_wait_max_us = (unsigned long)wu;
+                    if (inf > (int)FC_LIMIT && !g_drain_since) {
+                        g_fc_catchups++; g_resync = 1;
+                        lg("FLOWCTL %d pictures pending after %u ms -> catch up (resync %lu)", inf, (unsigned)(wu / 1000u), g_fc_catchups);
+                    }
+                    if (g_fc_waits % 500u == 1u) lg("FLOWCTL waits %lu max %lu ms catchups %lu", g_fc_waits, g_fc_wait_max_us / 1000u, g_fc_catchups);
+                }
+            }
             if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
+            g_fc_sent++;
             if (waiting_idr) lg("FIRST IDR sent len=%u", (unsigned)h.len);
             if (!g_clk && !prefilled) {
                 uint64_t tw;
@@ -367,8 +400,10 @@ static int live(int secs_unused)
               while (fscanf(fp, "%15s", w2) == 1) {          /* optional words, any order */
                   if (!strcmp(w2, "dbg100")) g_dbglvl = 100;
                   else if (!strcmp(w2, "dspclk")) g_dspclk = 1;
+                  else if (!strcmp(w2, "flowctl")) g_flowctl = 1;
               }
               if (!strcmp(w, "dspclk")) g_dspclk = 1;
+              if (!strcmp(w, "flowctl")) g_flowctl = 1;
           }
           fclose(fp);
       } }
@@ -377,8 +412,8 @@ static int live(int secs_unused)
      * seen, the prefill falls back to "assume started now" seconds late and every video
      * PTS is off -> black screen (car 2026-11-27). */
     if (g_dsp_c13 && g_dbglvl < 60) g_dbglvl = 60;
-    lg("video lead %u ms dsp_dbg=%u mode=%s%s", (unsigned)(vlead / 1000), g_dbglvl, g_vmode == 1 ? "nopts" : g_vmode == 2 ? "pts-1" : "pts",
-       g_dspclk ? " +dspclk" : "");
+    lg("video lead %u ms dsp_dbg=%u mode=%s%s%s", (unsigned)(vlead / 1000), g_dbglvl, g_vmode == 1 ? "nopts" : g_vmode == 2 ? "pts-1" : "pts",
+       g_dspclk ? " +dspclk" : "", g_flowctl ? " +flowctl" : "");
     r = ring_open(); if (!r) { lg("ring open failed errno=%d", errno); return 1; }
     r->reader_pid = (uint32_t)getpid();
     g_ring = r;

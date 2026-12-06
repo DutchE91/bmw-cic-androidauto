@@ -196,6 +196,29 @@ static void ck_poll(volatile uint32_t *stv)
     if (h - ck.w_host0 >= 10000000u) ck_window_log("10 s");
 }
 
+/* Flow control (switch "flowctl" in vlead_ms.txt): pictures sent to libavc and not yet
+ * decoded = AUs sent since a base - libavc calls (status word 31) since that base.
+ * Rebased when it goes negative (SEI/non-AU or a missed count) or the session changes.
+ * Returns -1 when the status block cannot be read (no libavc route). */
+static struct { uint32_t session, base_calls; unsigned long base_sent; int have; } fc;
+static int cm_inflight(unsigned long sent)
+{
+    volatile uint32_t *stv;
+    uint32_t calls;
+    long d;
+    if (!cm.ready || !cm.avc || !cm.si[3].vaddr) return -1;
+    stv = (volatile uint32_t *)cm.si[3].vaddr;
+    if (stv[0] != 0x53524141u || stv[4] != cm.session || (int32_t)stv[20] < 2) { fc.have = 0; return -1; }
+    calls = stv[31];
+    if (!fc.have || fc.session != cm.session) {
+        fc.have = 1; fc.session = cm.session; fc.base_calls = calls; fc.base_sent = sent;
+        return 0;
+    }
+    d = (long)(sent - fc.base_sent) - (long)(calls - fc.base_calls);
+    if (d < 0) { fc.base_calls = calls; fc.base_sent = sent; d = 0; }
+    return (int)d;
+}
+
 static void *cm_thread(void *u)
 {
     volatile uint32_t *stv = (volatile uint32_t *)cm.si[3].vaddr;

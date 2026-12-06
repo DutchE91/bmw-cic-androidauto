@@ -114,3 +114,11 @@ the real end-to-end delay can be compared before and after.
   host would see REF frozen; it then keeps the last offset and logs it.
 - In step B (pictures straight to VRAM) the BMW display path is not used, but the BMW clock
   still runs from the same demux; the tracker is still useful for audio/video alignment.
+
+## Flow control and PTS slew (2026-12-07, switches, off by default)
+- `flowctl` in vlead_ms.txt (any position, e.g. `80 dspclk flowctl`): with the libavc route,
+  before each AU the host waits (2 ms polls) while AUs sent - libavc calls (status word 31)
+  > 4. After 400 ms still over: catch up through the existing RESYNC (skip to a fresh IDR
+  once the backlog is shown). Logs "FLOWCTL ...".
+- With `dspclk`: the PTS moves at most 5 ms per frame away from (last PTS + host time
+  since); jumps over 1 s are taken at once. Logs "DSPCLK slew/jump".
