@@ -205,3 +205,26 @@ HmiMain still owns layer 26 / cid 28 for the reverse camera, DVD/TV and our own 
   which is why it wraps the decoder API (it sees the bitstream). Same plan for us, own UUID
   and payload; DSP -> host status can live in VRAM (written by the same PCI path), so no
   host RAM mailbox is needed.
+
+## Implemented chain (v1, 2026-12-10, not run in the car yet)
+
+- DSP `src/aargb` (tools/build.py -> `aargb.bin`, 3.5 KB at 0x819f7000): XDM process()
+  wrapper. Process slot = interface table entry 8 (IALG 0..7: activate, alloc, control stub,
+  deactivate, free, init, moved, numAlloc=200; 8 process, 9 control). The picture is taken
+  from outBufs ({numBufs, bufs, bufSizes}) when outArgs[4] (output ID) != 0. Format and
+  luma pitch from the plane sizes (overrides: `carmine.txt` = `on <pitch> <fmt>`, fmt 1 =
+  4:2:0, 2 = 4:2:2). Inert (plain forward) until a config SEI arrives.
+- dspload adds the block as boot-table section 70 and redirects the slot (C1A 0x136310,
+  C13 0x134ed0); simulated on the C1A image: 70 sections, slot -> 0x819f7c44, header
+  word 3 = 0x8197d760.
+- cicaalive (`carmine.inc`, `carmine.txt` = `on`): VRAM buffers, config SEI (every IDR and
+  every 2 s), flip thread, status line `CARMINE st ...` every 5 s in cicaalive.log.
+- Plugin: `/dev/shmem/aap.cam` while the camera view is up -> L1 given back.
+
+### What the first car run tells (cicaalive.log, logs on)
+- `CARMINE surface ... bus ...`: VRAM allocation and bus addresses.
+- `CARMINE st ... cfgs=` > 0: the DSP saw the SEI. `calls` grows: wrapper is in the path.
+- `outid`, `nbufs/ysz/csz/pitch/fmt`: what the decoder hands out (pitch 0 or fmt 0 =
+  picture skipped: set the override in carmine.txt).
+- `pcierr`/`pciis`: PCI master result. `seq` grows + `CARMINE first picture` + flips: done.
+- Without `carmine.txt` the car behaves as before (step A).
