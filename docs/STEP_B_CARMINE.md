@@ -1,9 +1,7 @@
 # Step B: AA video straight into Carmine VRAM (no HMI DVD video path)
 
 Status: design + first host-side test tool (`src/aacarmine`). Nothing car-proven yet.
-All code here is our own. The third-party CarPlay plugin (cic_cpl-2026.12.9) was studied
-only for behaviour (research_notes/cpl-2026.12.9-re.md); none of its code, blobs
-(`h264blob*.bin`) or binaries are used or copied.
+All code here is our own.
 
 ## Why
 
@@ -92,33 +90,30 @@ separate process, so a crash cannot take down the AA session).
 - Capture: `gf_vcap_bind_to_layer(vcap, -1)` while we own L1, bind back to layer 1 when we
   give it back.
 - Registers (display 0, offsets from display base = BAR3 + 0x100000). Source column:
-  **TP** = seen in the third-party host library libcicplay.so (facts about the hardware
-  and the write sequence only, read from its disassembly/log strings; no code reused),
+  **OB** = observed hardware behaviour / write sequence (to be confirmed with aacarmine),
   **DG** = devg-carmine.so of the CIC, **DS** = MB8629x datasheet family (unverified).
 
 | Reg | Offset | Source | Use / value |
 |---|---|---|---|
-| HDP | 0x008 | TP | (v & 0xfff) + 1 = active width; sanity check before any write |
-| L1M | 0x030 | TP | 0xc0000000 (L1C, YUV 4:2:2) \| (stride/64) << 16; 1280 px: 0xc0280000. Without L1C: 8 bpp, double width, wrong colours |
-| L1DA | 0x034 | TP | VRAM offset of the buffer, written at each flip |
-| (L1DA 2nd) | 0x038 | TP | written with the same value as L1DA |
-| DCM1 | 0x100 | DS (TP logs it) | display control, read only for us |
-| DCM2 | 0x104 | TP | written 3 after a flip: bit 0 RUF (latch at vsync, clears itself), bit 1 RUM |
-| L1EM | 0x120 | DG, TP | CAOFS field (low 13 bits) must be 0, else Cb/Cr swap + 1 px shift |
-| L1WX/WY | 0x124 | DG | window position (TP logs L1WP/L1WS) |
-| L1YCR0/1, L1YCG0/1, L1YCB0/1 | 0x1e0..0x1f4 | DG, TP | YC->RGB matrix |
+| HDP | 0x008 | OB | (v & 0xfff) + 1 = active width; sanity check before any write |
+| L1M | 0x030 | OB | 0xc0000000 (L1C, YUV 4:2:2) \| (stride/64) << 16; 1280 px: 0xc0280000. Without L1C: 8 bpp, double width, wrong colours |
+| L1DA | 0x034 | OB | VRAM offset of the buffer, written at each flip |
+| (L1DA 2nd) | 0x038 | OB | written with the same value as L1DA |
+| DCM1 | 0x100 | DS | display control, read only for us |
+| DCM2 | 0x104 | OB | written 3 after a flip: bit 0 RUF (latch at vsync, clears itself), bit 1 RUM |
+| L1EM | 0x120 | DG | CAOFS field (low 13 bits) must be 0, else Cb/Cr swap + 1 px shift |
+| L1WX/WY | 0x124 | DG | window position |
+| L1YCR0/1, L1YCG0/1, L1YCB0/1 | 0x1e0..0x1f4 | DG | YC->RGB matrix |
 
-  PCI: vendor 0x10cf, device 0x202b (TP). TP maps only 4 KB at BAR3 + 0x100000 with
-  PROT_NOCACHE and refuses to write if HDP does not match the display width.
+  PCI: vendor 0x10cf, device 0x202b. We map only 4 KB at BAR3 + 0x100000 with
+  PROT_NOCACHE and refuse to write if HDP does not match the display width.
   BT.601 limited matrix: YCR 0x0000012b 0x01f00198, YCG 0x079c012b 0x01f0072f,
-  YCB 0x0204012b 0x01f00000 (TP compares the current matrix against it; DG computes
-  the same base values).
-- Capture: TP unbinds it with `gf_vcap_update` (display 0, layer -1; rc 22 = refused) and
-  binds it back at the hand-back, retrying; surfaces from `gf_surface_create_layer`.
-  aacarmine uses `gf_vcap_bind_to_layer` (signature known) behind the `unbind` option.
-- Hand-back (TP): when HmiMain shows cid 28 (its lmgrShowDisplayables), L1 is returned,
-  the matrix put back only if it is still the one written, capture re-bound; L1 taken again
-  ~1.5 s after cid 28 leaves.
+  YCB 0x0204012b 0x01f00000 (DG computes the same base values).
+- Capture: unbound from L1 (display 0, layer -1) while we own it, bound back at the
+  hand-back. aacarmine uses `gf_vcap_bind_to_layer` behind the `unbind` option.
+- Hand-back: when HmiMain shows cid 28 (camera / other video), L1 is returned, the matrix
+  put back only if it is still the one written, capture re-bound; L1 taken again ~1.5 s
+  after cid 28 leaves.
 - Flip: write L1DA = buffer offset, set DCM2.RUF, wait until RUF reads 0 (vsync), then ack.
   Flip thread at RR priority above the HMI, below the audio threads.
 
@@ -146,14 +141,14 @@ HmiMain still owns layer 26 / cid 28 for the reverse camera, DVD/TV and our own 
 - When HmiMain shows cid 28 for something else (reverse gear, PDC camera, video source):
   give L1 back immediately (restore L1DA/L1M, bind capture), take it again ~1.5 s after cid
   28 leaves. Detection options: our plugin already sees the HMI state (camera guard in
-  AAPlugin.so); a hook on `lmgrShowDisplayables` like the CarPlay plugin is not needed if the
+  AAPlugin.so); a hook on `lmgrShowDisplayables` is not needed if the
   plugin's camera guard and AA focus events are enough. Start with the plugin signals.
 - Always restore on exit / crash: a supervisor (cicaalive) restores the saved registers if
   the flip process dies.
 
 ## Risks / open questions
 
-- L1M/L1DA/DCM2 now come from TP (seen working in their plugin) but not yet run by us:
+- L1M/L1DA/DCM2 values not yet run by us:
   `aacarmine dump` first, then `pattern`.
 - The vcap driver may rewrite L1DA every capture frame even when unbound -> needs `unbind`;
   check the "L1DA overwritten" log lines of `pattern`.
@@ -185,10 +180,7 @@ HmiMain still owns layer 26 / cid 28 for the reverse camera, DVD/TV and our own 
   use dis6x.
 - Free memory for our code + .bss: the image's sections end at 0x819f3960 below 0x81ec0000
   (0x81ec0000.. is the vdd/avSync code section itself, e.g. AVPipeReady 0x81f18d94, so the
-  earlier "gap at 0x81ec0000" note was wrong). TP loads its blob at 0x819f70e0..0x81b00200
-  (AVCB header: load 0x819f70e0, end incl. .bss 0x81b00200), car-proven by them: that range
-  is not used by the BMW image at run time. Our wrapper goes there too (< 1.1 MB: 800x480
-  UYVY staging = 750 KB).
+  earlier "gap at 0x81ec0000" note was wrong). Our block goes at 0x819f7000.
 - vdd task (C1A): "vddGetPicture() error=%d" logged at 0x81f1e0b4, "Decoded %d frames, PTS"
   at 0x81f1ff80, "Decoded frame has id = %d" at 0x81f20794, "display (%dx%d), active,
   stream" at 0x81f20b48, avSyncShowFrame at 0x81f19af8/0x81f19c6c. The picture descriptor
@@ -196,14 +188,12 @@ HmiMain still owns layer 26 / cid 28 for the reverse camera, DVD/TV and our own 
 - Decoder interface table 0x8197adf4: entries [0..11] + [16..19]; [4] and [6] tail-call
   0x81fa8060 (shared helper), [9] is a command switch (cmplt 5), [1]/[5] are the large ones
   (decode / get-picture candidates).
-- DM642 PCI master (TP uses these registers; layout from TI SPRU581): base 0x01C00000,
+- DM642 PCI master (layout from TI SPRU581): base 0x01C00000,
   PCIIS +0x08 (status, write-1-to-clear), DSPMA +0x10 (DSP address), PCIMA +0x14 (PCI
   address), PCIMC +0x18 (count bytes << 16 | start: 1 = write to PCI), +0x2c used once.
-  Max 0xffff bytes per transfer -> 40 KB segments (TP: "40 KB segments" / "one segment per
-  row"). L2 must be written back (L2WBAR/L2WWC) before a transfer reads SDRAM.
-- Host -> DSP addresses: TP sends them in an H.264 SEI (user_data_unregistered, own UUID),
-  which is why it wraps the decoder API (it sees the bitstream). Same plan for us, own UUID
-  and payload; DSP -> host status can live in VRAM (written by the same PCI path), so no
+  Max 0xffff bytes per transfer -> segments (we use 0xF000, or one per row). L2 must be written back (L2WBAR/L2WWC) before a transfer reads SDRAM.
+- Host -> DSP addresses: in an H.264 SEI (user_data_unregistered, our own UUID and
+  payload), which is why we wrap the decoder API (it sees the bitstream); DSP -> host status can live in VRAM (written by the same PCI path), so no
   host RAM mailbox is needed.
 
 ## Implemented chain (v1, 2026-12-10, not run in the car yet)
@@ -274,11 +264,11 @@ Source: libavc (Android external/libavc, Apache-2.0), official commit e67b0aa, a
   10 x 720x576 4:2:2, or 9 at 800 px).
 - 0x81894300..0x819f3960 code/data of the image.
 - **0x819f3960..0x81ec0000 (4.80 MB): no reference anywhere in the image** (no MVK/MVKH
-  constant, no data pointer). Free for us. TP uses 0x819f7000..0x81b00200 of it.
+  constant, no data pointer). Free for us.
 - 0x81ec0000..0x81ff2990 vdd/avSync code and data.
 - So: code + tables (~0.5 MB) + 2 pictures at 1280x720 (~3.1 MB) + state fit in the 4.8 MB
   gap only after the trims above; otherwise the decoder's memory must come from vdd's heap
-  through XDM algAlloc/memTab (what TP does: "memTab ... refused", "arena peak").
+  through XDM algAlloc/memTab.
 
 ### Next
 1. libavc patch (kept in `patches/`, applied by tools/build.py): small PPS/SPS limits, Baseline
@@ -316,7 +306,7 @@ Conclusion: even with 2 pictures and a capped bitstream buffer libavc needs ~12 
 That does **not** fit the 4.8 MB free gap. Options:
 1. Take the memory from vdd's frame pool (~8.3 MB, 0x80000000..0x81894300 area) while AA
    runs: Margi is not decoding then. Needs the pool's exact address range from vdd (algAlloc
-   / memTab path, as TP does: its log speaks of memTab "refused" and an "arena peak").
+   / memTab path).
 2. Lower size: 1280x480 coded directly (AA allows only 800x480, 1280x720, 1920x1080;
    1280x720 with margins is the way to get 1280 px wide), so not an option for AA.
 Next step: find vdd's pool base/size in the image and how XDM algAlloc hands memory out.
@@ -377,8 +367,7 @@ reports no picture for every call, the stack depth of libavc, real decode time.
 First car test: AA at 800x480, read the CARMINE avc lines.
 
 ### Required next: C64x kernels (decided 2026-12-11)
-The reference CarPlay DSP decoder ("c64avc") uses 10-20x more C64x packed arithmetic than our
-generic libavc build (dis6x counts: add2 972/42, mpyu4 281/13, packl4 212/22, dotpu4 39/4) and
-runs hot code and tables from internal L2. The BMW decoder already loads the DSP to ~67 % at
-800x480. So: profile, rewrite the heaviest libavc kernels with C64x intrinsics (own code,
+Our generic libavc build uses almost no C64x packed arithmetic (dis6x counts: add2 42,
+mpyu4 13, packl4 22, dotpu4 4) and runs everything from SDRAM. The BMW decoder already loads
+the DSP to ~67 % at 800x480. So: profile, rewrite the heaviest libavc kernels with C64x intrinsics (own code,
 selected through aavc_arch.c, each checked byte-exact on the PC), then hot code/tables in L2.

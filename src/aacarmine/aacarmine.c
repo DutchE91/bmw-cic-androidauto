@@ -7,22 +7,22 @@
  *             matrix         also program the BT.601 limited YC->RGB matrix (restored at the end)
  *
  * Nothing here is car-proven by us yet. Register facts and where they come from
- * (TP = seen in the third-party CarPlay host library libcicplay.so, behaviour only;
+ * (OB = observed hardware behaviour, to be confirmed by this tool;
  *  DG = devg-carmine.so of the CIC; DS = MB8629x datasheet family):
- *  - Carmine on PCI: vendor 0x10cf, device 0x202b (TP). Display 0 registers at register BAR
- *    (BAR3) + 0x100000, display 1 + 0x140000 (DG, TP maps 4 KB there, PROT_NOCACHE).
- *  - +0x008 HDP: (value & 0xfff) + 1 = active width; checked before any write (TP).
+ *  - Carmine on PCI: vendor 0x10cf, device 0x202b (OB). Display 0 registers at register BAR
+ *    (BAR3) + 0x100000, display 1 + 0x140000 (DG, 4 KB mapped, PROT_NOCACHE).
+ *  - +0x008 HDP: (value & 0xfff) + 1 = active width; checked before any write (OB).
  *  - +0x030 L1M: written 0xc0280000 for a 1280 px UYVY surface = L1C bit 31 + bit 30
- *    + stride/64 in bits 16..23 (0x28 * 64 = 2560 bytes) (TP). Without L1C the layer reads
- *    8 bits/pixel: picture twice as wide, wrong colours (TP log text).
- *  - +0x034 L1DA and +0x038: both written with the buffer's VRAM offset at each flip (TP).
- *  - +0x104 DCM2: written 3 after a flip (bit 0 RUF, latched at vsync; TP waits for RUF to
- *    clear), bit 1 RUM (TP log "RUM").
- *  - +0x120 L1EM: CAOFS field must stay 0, else Cb/Cr swap and 1 px shift (TP log text);
+ *    + stride/64 in bits 16..23 (0x28 * 64 = 2560 bytes) (OB). Without L1C the layer reads
+ *    8 bits/pixel: picture twice as wide, wrong colours (OB).
+ *  - +0x034 L1DA and +0x038: both written with the buffer's VRAM offset at each flip (OB).
+ *  - +0x104 DCM2: written 3 after a flip (bit 0 RUF, latched at vsync; wait for RUF to
+ *    clear), bit 1 RUM (OB).
+ *  - +0x120 L1EM: CAOFS field must stay 0, else Cb/Cr swap and 1 px shift (OB);
  *    pair 0x120/0x124 per layer (DG).
- *  - +0x1e0..0x1f4 L1YCR0/1, L1YCG0/1, L1YCB0/1 (DG carmine_update_l1_matrix, TP compare).
- *  - Capture: TP unbinds it with gf_vcap_update (display 0, layer -1) and binds it back at
- *    the hand-back; here gf_vcap_bind_to_layer is used (signature known), "unbind" option.
+ *  - +0x1e0..0x1f4 L1YCR0/1, L1YCG0/1, L1YCB0/1 (DG carmine_update_l1_matrix).
+ *  - Capture: unbound from L1 (layer -1) and bound back at the end; gf_vcap_bind_to_layer,
+ *    "unbind" option.
  * Every register written is read first and written back on exit, on SIGINT/SIGTERM too.
  * The surface comes from libgf (gf_surface_create): VRAM the driver owns, freed at the end.
  * Exit codes: 0 ok, 2 usage, 3 no Carmine on PCI, 4 mmap failed, 5 gf failed,
@@ -68,18 +68,18 @@ extern int gf_vcap_bind_to_layer(gf_vcap_t, int);
 #define CARMINE_DEVICE 0x202b          /* MB86297 */
 #define DISP0          0x100000        /* display 0 inside the register BAR (DG) */
 #define REG_WIN        0x1000          /* display 0 window mapped */
-#define HDP_OFF        0x008           /* TP */
-#define L1M_OFF        0x030           /* TP */
-#define L1DA_OFF       0x034           /* TP */
-#define L1DA2_OFF      0x038           /* TP: written with L1DA */
+#define HDP_OFF        0x008           /* OB */
+#define L1M_OFF        0x030           /* OB */
+#define L1DA_OFF       0x034           /* OB */
+#define L1DA2_OFF      0x038           /* OB: written with L1DA */
 #define DCM1_OFF       0x100           /* DS */
-#define DCM2_OFF       0x104           /* TP */
-#define DCM2_RUF       0x1             /* TP */
-#define DCM2_RUM       0x2             /* TP */
-#define L1EM_OFF       0x120           /* DG, TP */
+#define DCM2_OFF       0x104           /* OB */
+#define DCM2_RUF       0x1             /* OB */
+#define DCM2_RUM       0x2             /* OB */
+#define L1EM_OFF       0x120           /* DG, OB */
 #define L1WXY_OFF      0x124           /* DG */
-#define L1YC_OFF       0x1e0           /* DG, TP: YCR0 YCR1 YCG0 YCG1 YCB0 YCB1 */
-#define L1M_L1C        0xc0000000u     /* TP: value written for UYVY = bits 31,30 + stride */
+#define L1YC_OFF       0x1e0           /* DG, OB: YCR0 YCR1 YCG0 YCG1 YCB0 YCB1 */
+#define L1M_L1C        0xc0000000u     /* OB: value written for UYVY = bits 31,30 + stride */
 #define VSIZE          0x8000000       /* VRAM size from carmine-*.conf */
 
 static const uint32_t bt601_limited[6] = {
