@@ -143,37 +143,6 @@ static void fresh_start_check(void)
     g_fresh++; g_resync = 1;
     lg("FRESH START %d", g_fresh);
 }
-/* Video-only clock rate (car test). Without an audio track the DSP's reference
- * clock is not pulled along by the audio output and runs slow: the delay grew 1.06 s every
- * 30 s (~96.5 %), the backlog watchdog fired every 30 s and each resync froze the picture
- * for ~3.6 s. The DSP's own uptime timer matches the CIC's to 0.05 s over two minutes, so
- * only the reference clock is off (likely advanced per video field with a nominal step).
- * A frame is shown when the reference clock reaches its PTS, so every (elapsed, shown PTS)
- * pair is a point of that clock: its rate is measured over >= 5 s windows (not across a
- * resync), smoothed, and the video PTS are scaled by it (live.inc), so the frames are due
- * when the slow clock gets there and the delay stays where vlead puts it.
- * g_rate_ppm: reference clock speed, 1000000 = real time. Only used in video-only mode. */
-static volatile uint32_t g_rate_ppm = 1000000u;
-static int g_vonly, g_ra, g_ra_n;
-static uint32_t g_ra_el, g_ra_sh;
-static void rate_sample(uint32_t el, uint32_t sh)
-{
-    uint32_t de, ds, r;
-    if (g_drain_since || el < 3000000u) { g_ra = 0; return; }
-    if (!g_ra) { g_ra_el = el; g_ra_sh = sh; g_ra = 1; return; }
-    de = el - g_ra_el;
-    if (de < 5000000u) return;
-    if ((int32_t)(sh - g_ra_sh) <= 0) { g_ra = 0; return; }
-    ds = sh - g_ra_sh;
-    r = (uint32_t)((uint64_t)ds * 1000000u / de);
-    g_ra_el = el; g_ra_sh = sh;
-    if (r < 850000u || r > 1100000u) { lg("RATE sample %u ppm ignored", (unsigned)r); return; }
-    g_rate_ppm = g_ra_n++ ? (g_rate_ppm * 3u + r) / 4u : r;
-    if (g_rate_ppm < 900000u) g_rate_ppm = 900000u;
-    if (g_rate_ppm > 1050000u) g_rate_ppm = 1050000u;
-    lg("RATE ref clock %u ppm -> PTS scale %u ppm", (unsigned)r, (unsigned)g_rate_ppm);
-}
-
 static void backlog_watch(const unsigned char *b, unsigned n)
 {
     uint32_t now, elapsed, shown45, shown, since; int32_t delay;
@@ -183,10 +152,6 @@ static void backlog_watch(const unsigned char *b, unsigned n)
     if (!shown45 || shown45 == g_last_shown) return;          /* only when a new frame is shown */
     g_last_shown = shown45;
     shown = (uint32_t)((uint64_t)shown45 * 1000u / 45u);       /* 45 kHz -> us */
-    if (g_vonly) {                                              /* reference clock -> real time */
-        rate_sample(elapsed, shown);
-        shown = (uint32_t)((uint64_t)shown * 1000000u / g_rate_ppm);
-    }
     if (shown > elapsed + 1000000u) return;                     /* implausible */
     delay = (int32_t)(elapsed - shown);
     since = g_drain_since;

@@ -51,24 +51,17 @@
 #define DSPIPC_REBOOT 0x8004050c
 
 struct Word { long off; unsigned old_w, new_w; };
-/* tools/dsp/avpipe_ready.asm */
-#define AVPIPE(o, w0, w1, w2, w3, w4, w5, w6) \
-    { (o) + 0x00, w0, 0x01c6b428u }, { (o) + 0x04, w1, 0x01c0c868u }, { (o) + 0x08, w2, 0x020c0264u }, \
-    { (o) + 0x0c, w3, 0x000c0362u }, { (o) + 0x10, w4, 0x00004000u }, { (o) + 0x14, w5, 0x0093ea58u }, \
-    { (o) + 0x18, w6, 0x02042dd8u }
 static const struct Word kC1A[] = {
     { 0x094518L, 0x02016829u, 0x02019029u },   /* width 720 -> 800 */
     { 0x1ddcfcL, 0x02801728u, 0x028019a8u },   /* SPS width in MBs 46 -> 51 */
     { 0x09ba68L, 0x000c0275u, 0x00000001u },   /* no frame dropping after a late frame */
     { 0x0968e8L, 0x0228a358u, 0x0204a358u },   /* "Video Decode Error=" printed at level 1, not 10 */
-    AVPIPE(0x098ac8L, 0x0219de28u, 0x02ef2029u, 0x02e9122au, 0x01c66c29u, 0x073e14f5u, 0x02466e2bu, 0x0fbc1fd8u),
 };
 static const struct Word kC13[] = {
     { 0x0996f8L, 0x02016829u, 0x02019029u },
     { 0x1dc2c4L, 0x02801728u, 0x028019a8u },
     { 0x095db8L, 0x00140274u, 0x00000000u },   /* p-bit 0 here */
     { 0x09b67cL, 0x0228a358u, 0x0204a358u },
-    AVPIPE(0x092ee8L, 0x0216de28u, 0x02ec2029u, 0x02e2c22au, 0x01c36c29u, 0x073e14f5u, 0x02436e2bu, 0x0fbc1fd8u),
 };
 #define N(a) ((int)(sizeof a / sizeof a[0]))
 static const struct { const char *name; long size; const struct Word *w; int n; } kImage[] = {

@@ -1,18 +1,14 @@
 /* ---------------- audio + video live loop ----------------
- * Video only (default): the DSP image patched by dspload has an AVPipeReady that is
- * ready as soon as the first video PTS is known, so no audio track is sent at all (AA
- * audio plays on the music DSP). If the clock does not start within 3 s (stock image,
- * patch missing) the session falls back to the old way:
  * Audio: phone AAC-LC access units from ring channel 0 -> DSP M4AC stream.
  * Silent AAC frames are sent whenever the phone has no audio queued, because the
- * stock DSP only starts its clock on "Audio Pipe ES buffer is Full".
+ * DSP only starts its clock on "Audio Pipe ES buffer is Full".
  * (PCM PCMA/DVDA code paths are kept but unused: the DSP refused them in the car.) */
 #include "aa_aring.h"
 #define AFR_US 21333u
 #define PFR_SAMPLES 960u                 /* 20 ms @ 48 kHz */
 #define PFR_US 20000u
-enum { FMT_NONE = 0, FMT_PCMA = 1, FMT_DVDA = 2, FMT_AAC = 3, FMT_PCMB = 4 };  /* PCMB = PCMA byteswapped (manual only) */
-static const char *fmt_name(int f) { return f == FMT_NONE ? "none (video only)" : f == FMT_PCMA ? "PCMA" : f == FMT_DVDA ? "DVDA" : f == FMT_PCMB ? "PCMB" : "M4AC"; }
+enum { FMT_PCMA = 1, FMT_DVDA = 2, FMT_AAC = 3, FMT_PCMB = 4 };  /* PCMB = PCMA byteswapped (manual only) */
+static const char *fmt_name(int f) { return f == FMT_PCMA ? "PCMA" : f == FMT_DVDA ? "DVDA" : f == FMT_PCMB ? "PCMB" : "M4AC"; }
 static int g_fmt = FMT_AAC;
 static int g_vmode;                /* 0 PTS+vlead, 1 no PTS, 2 PTS -1 (experimental) */
 static uint64_t g_apts;            /* next audio PTS (us, DSP timeline) */
@@ -211,7 +207,6 @@ static int live_once(ring_hdr *r, uint32_t vlead)
     d.h = d.dbg = d.cmd = d.strm = 0; d.have_mem = 0;
     d.buf_back = d.started = d.stopped = d.errors = d.fatal = 0; d.mra = 0;
     g_clk = 0; g_afull = 0; g_resync = 0; g_apts = 0; g_aframes = 0; g_drain_since = 0;
-    g_vonly = g_fmt == FMT_NONE; g_rate_ppm = 1000000u; g_ra = 0; g_ra_n = 0;   /* video-only clock rate */
     memset(g_ac, 0, sizeof g_ac);
     if (g_ar) { int c; for (c = 0; c < 3; c++) { g_ac[c].rpos = g_ar->wpos[c]; g_ac[c].gen = g_ar->gen[c]; } }
     r->rpos = r->wpos; r->want_idr = 1;
@@ -252,7 +247,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             unsigned char lvl[4] = {10, 0, 0, 0};
             dbg_low = 1; send_cmd("SetDbgLvl(10)", 0x82, lvl, 4);
         }
-        if (g_clk && prefilled == 1) {     /* audio at real-time rate, lead alead */
+        if (g_clk && prefilled) {          /* audio at real-time rate, lead alead */
             int na = 0;
             while (g_apts < (now - g_clk_us) + alead && na < 40) {
                 /* v57b: no real AU yet -> wait while DSP still has >80 ms queued (no silence holes / drift) */
@@ -288,21 +283,12 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         if (h.kind != REC_FRAME || h.len > r->size / 2) { lg("ring corrupt kind=%u len=%u; resync", (unsigned)h.kind, (unsigned)h.len); r->rpos = r->wpos; waiting_idr = 1; continue; }
         if (!have_hdr || (waiting_idr && !h.idr)) skipped++;
         else {
-            /* video only: scaled to the DSP reference clock's rate (rate_sample, cicaalive.c) */
-            uint32_t pts = (g_clk && h.pts_us > g_clk_us)
-                ? (uint32_t)((uint64_t)(h.pts_us - g_clk_us) * g_rate_ppm / 1000000u) + vlead : 0;
+            uint32_t pts = (g_clk && h.pts_us > g_clk_us) ? (uint32_t)(h.pts_us - g_clk_us) + vlead : 0;
             if (frames == 0) { if (prop(121, 3, 0) || prop(9, 0, 0x8fa5) || prop(14, 0, 0)) { rc = 1; break; } }
             else if (g_vmode == 1 && g_clk) { if (prop(121, 3, 0)) { rc = 1; break; } }          /* free-run: no PTS */
             else if (prop(121, 3, 0) || prop(14, 0, g_vmode == 2 && g_clk ? 0xffffffffu : pts)) { rc = 1; break; }
             if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
             if (waiting_idr) lg("FIRST IDR sent len=%u", (unsigned)h.len);
-            if (!g_clk && !prefilled && g_fmt == FMT_NONE) {
-                uint64_t tw = now_us();
-                prefilled = 2;                    /* no audio stream: never fed below */
-                while (!g_clk && !d.fatal && now_us() - tw < 3000000u && !stop_requested()) usleep(20000);
-                lg("VIDEO ONLY clock=%d after %u ms fatal=%d errors=%d", g_clk, (unsigned)((now_us() - tw) / 1000), d.fatal, d.errors);
-                if (!g_clk) { lg("no clock without audio (DSP image without the AVPipeReady patch?) -> silent AAC"); rc = 2; break; }
-            }
             if (!g_clk && !prefilled) {
                 uint64_t tw;
                 prefilled = 1;
@@ -374,8 +360,8 @@ static int live(int secs_unused)
     g_ar = aring_open();
     lg("RING attached size=%u cfg_len=%u frames_in=%u drop=%u %ux%u audio_ring=%s", (unsigned)r->size, (unsigned)r->cfg_len,
        (unsigned)r->frames_in, (unsigned)r->frames_drop, (unsigned)r->width, (unsigned)r->height, g_ar ? "ok" : "FAILED");
-    (void)f; order[n++] = FMT_NONE;  /* video only (patched AVPipeReady) */
-    order[n++] = FMT_AAC;            /* fallback: phone AAC passthrough (silent AAC until the phone sends audio) */
+    (void)f; order[n++] = FMT_AAC;   /* phone AAC passthrough (silent AAC until the phone sends audio) */
+    if (!g_ar) { n = 0; order[n++] = FMT_AAC; }
     for (i = 0; i < n && !stop_requested(); i++) {
         g_fmt = order[i];
         rc = live_session(r, vlead);
