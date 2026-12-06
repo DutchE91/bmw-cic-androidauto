@@ -10,7 +10,9 @@
  * - Time: a DM642 timer that nobody runs (HLD = 0) is started free-running at CPU/8.
  * - Input: AVC format (4-byte big-endian NAL lengths), rewritten to Annex B start codes in
  *   place. SPS/PPS come from the host in our config SEI (the BMW path gets them as avcC).
- * - Output: 4:2:0 planar into an arena buffer, cropped and converted by aargb.
+ * - Output: no copy. libavc's own display picture (4:2:0 semi-planar, s_disp_frame_info) is
+ *   handed to aargb, which crops and converts it; libavc's format conversion is switched off
+ *   (patch no-fmt-conv), its output buffer is a small dummy it never writes.
  */
 #include <stdint.h>
 #include <string.h>
@@ -18,6 +20,11 @@
 #include "iv.h"
 #include "ivd.h"
 #include "ih264d.h"
+#include "ih264_defs.h"
+#include "ih264_macros.h"
+#include "ih264_platform_macros.h"
+#include "ih264d_defs.h"
+#include "ih264d_structs.h"
 #include "aavc_dsp.h"
 
 /* ---- link symbols (aargb.cmd) ---- */
@@ -92,7 +99,9 @@ static void ar_free(void *ctxt, void *p) { (void)ctxt; (void)p; }
 
 /* ---- decoder state ---- */
 static iv_obj_t *g_h;
-static uint8_t *g_yuv;             /* 4:2:0 output */
+static uint8_t *g_yuv;             /* != 0 once the header is known: the dummy output buffer */
+static uint8_t g_dummy[64];
+extern UWORD32 aavc_no_fmt_conv;   /* libavc patch no-fmt-conv */
 static uint32_t g_wd, g_ht;
 static uint8_t g_sps_pps[256];
 static uint32_t g_sps_pps_n, g_sps_pps_fed;
@@ -164,9 +173,9 @@ static int32_t decode(const uint8_t *s, uint32_t n)
     ip.s_ivd_video_decode_ip_t.u4_num_Bytes = n;
     if (g_yuv) {
         ip.s_ivd_video_decode_ip_t.s_out_buffer.u4_num_bufs = 3;
-        ip.s_ivd_video_decode_ip_t.s_out_buffer.pu1_bufs[0] = g_yuv;
-        ip.s_ivd_video_decode_ip_t.s_out_buffer.pu1_bufs[1] = g_yuv + g_wd * g_ht;
-        ip.s_ivd_video_decode_ip_t.s_out_buffer.pu1_bufs[2] = g_yuv + g_wd * g_ht * 5u / 4u;
+        ip.s_ivd_video_decode_ip_t.s_out_buffer.pu1_bufs[0] = g_yuv;     /* never written */
+        ip.s_ivd_video_decode_ip_t.s_out_buffer.pu1_bufs[1] = g_yuv;
+        ip.s_ivd_video_decode_ip_t.s_out_buffer.pu1_bufs[2] = g_yuv;
         ip.s_ivd_video_decode_ip_t.s_out_buffer.u4_min_out_buf_size[0] = g_wd * g_ht;
         ip.s_ivd_video_decode_ip_t.s_out_buffer.u4_min_out_buf_size[1] = g_wd * g_ht / 4u;
         ip.s_ivd_video_decode_ip_t.s_out_buffer.u4_min_out_buf_size[2] = g_wd * g_ht / 4u;
@@ -177,8 +186,9 @@ static int32_t decode(const uint8_t *s, uint32_t n)
         g_wd = op.s_ivd_video_decode_op_t.u4_pic_wd;
         g_ht = op.s_ivd_video_decode_op_t.u4_pic_ht;
         aavc_st.wd = g_wd; aavc_st.ht = g_ht;
-        g_yuv = (uint8_t *)ar_alloc(0, 128, (WORD32)(g_wd * g_ht * 3u / 2u));
-        if (!g_yuv || set_mode(IVD_DECODE_FRAME)) return -4;
+        g_yuv = g_dummy;
+        aavc_no_fmt_conv = 1;
+        if (set_mode(IVD_DECODE_FRAME)) return -4;
         return 0;
     }
     return op.s_ivd_video_decode_op_t.u4_output_present ? 1 : 0;
@@ -254,8 +264,13 @@ int32_t aavc_decode(uint8_t *s, uint32_t n, aavc_pic_t *pic)
     g_arg.s = s; g_arg.n = n;
     r = aavc_on_stack(run, 0, aa_stack_top);
     if (r > 0 && pic) {
-        pic->y = g_yuv; pic->u = g_yuv + g_wd * g_ht; pic->v = g_yuv + g_wd * g_ht * 5u / 4u;
-        pic->wd = g_wd; pic->ht = g_ht; pic->pitch = g_wd;
+        const iv_yuv_buf_t *f = &((dec_struct_t *)g_h->pv_codec_handle)->s_disp_frame_info;
+        pic->y = (const uint8_t *)f->pv_y_buf;
+        pic->u = (const uint8_t *)f->pv_u_buf;
+        pic->v = pic->u + 1;
+        pic->wd = f->u4_y_wd; pic->ht = f->u4_y_ht;
+        pic->pitch = f->u4_y_strd; pic->cpitch = f->u4_u_strd;
+        pic->fmt = 3;
     }
     return r;
 }

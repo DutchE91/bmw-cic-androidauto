@@ -12,7 +12,9 @@ typedef struct {
     uint32_t arena_peak;
 } aavc_stats_t;
 
-typedef struct { const uint8_t *y, *u, *v; uint32_t wd, ht, pitch; } aavc_pic_t;
+/* decoded picture, read in place: luma pitch, chroma pitch; fmt 3 = 4:2:0 semi-planar
+ * (u = interleaved Cb,Cr; v = u + 1), fmt 1 = 4:2:0 planar */
+typedef struct { const uint8_t *y, *u, *v; uint32_t wd, ht, pitch, cpitch, fmt; } aavc_pic_t;
 
 extern aavc_stats_t aavc_st;
 void aavc_boot(void);                                     /* once, before anything else */

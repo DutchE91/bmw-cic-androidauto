@@ -440,3 +440,15 @@ buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/
   L2MODE 0 (no L2 cache): SDRAM code runs from L1 only, so hot libavc kernels in L2 SRAM
   (overlay ranges, restored after) are the big win; L2MODE != 0: the top of L2 is cache and
   the win is smaller (mostly tables and the MC/deblocking working rows).
+
+### No copy of the decoded picture (2026-12-06)
+- libavc patch `no-fmt-conv`: `ih264d_format_convert` returns at once when `aavc_no_fmt_conv`
+  is set (aavc_dsp.c sets it; the PC harness of plain libavc keeps 0). libavc's output buffer
+  is a 64-byte dummy it never writes.
+- aavc_dsp hands aargb the display picture in place (`s_disp_frame_info`: Y, Cb/Cr
+  interleaved, own pitches); aargb converts 4:2:0 semi-planar (fmt 3, conv_row_sp) straight
+  to UYVY strips. Saves the whole-picture copy (5 % on the PC profile) and 0.55 MB of arena.
+- Check: aavc_dsp_host checksums unchanged (213fea48 800x480, 6c887219 720x270).
+- Strip hash: was rotate-xor (linear: two equal changes 256 B apart cancelled); now with a
+  multiply per step; conv_test checks that case. The car build of 6501f43 still has the
+  linear hash (worst case: a strip refreshed only by the 64-picture full send).

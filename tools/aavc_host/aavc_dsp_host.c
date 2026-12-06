@@ -43,10 +43,19 @@ int main(int argc, char **argv)
                 nal[0] = (uint8_t)(len >> 24); nal[1] = (uint8_t)(len >> 16); nal[2] = (uint8_t)(len >> 8); nal[3] = (uint8_t)len;
                 memcpy(nal + 4, bs + s, (size_t)len);
                 if (aavc_decode(nal, (uint32_t)len + 4, &pic) > 0) {
-                    uint32_t k, sz = pic.wd * pic.ht * 3 / 2;
+                    /* same checksum as before: planar Y, then Cb, then Cr, rows without pitch */
+                    uint32_t x, y, step = pic.fmt == 3 ? 2 : 1;
                     pics++;
-                    for (k = 0; k < sz; k++) sum = sum * 31u + pic.y[k];
-                    if (yf) fwrite(pic.y, 1, sz, yf);
+                    for (y = 0; y < pic.ht; y++) {
+                        for (x = 0; x < pic.wd; x++) sum = sum * 31u + pic.y[y * pic.pitch + x];
+                        if (yf) fwrite(pic.y + y * pic.pitch, 1, pic.wd, yf);
+                    }
+                    for (y = 0; y < pic.ht / 2; y++)
+                        for (x = 0; x < pic.wd / 2; x++) { sum = sum * 31u + pic.u[y * pic.cpitch + x * step];
+                            if (yf) fputc(pic.u[y * pic.cpitch + x * step], yf); }
+                    for (y = 0; y < pic.ht / 2; y++)
+                        for (x = 0; x < pic.wd / 2; x++) { sum = sum * 31u + pic.v[y * pic.cpitch + x * step];
+                            if (yf) fputc(pic.v[y * pic.cpitch + x * step], yf); }
                 }
             }
         }

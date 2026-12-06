@@ -252,9 +252,9 @@ static uint32_t strip_h[3][MAXSTRIPS], strip_key[3], strip_age[3];
 /* planes -> UYVY, ROWS rows at a time, PCI-written to the next VRAM buffer. The picture is
  * cropped to cfg.w x cfg.h, centred when the decoded picture is larger. */
 static void send_planes(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint32_t pitch,
-                        uint32_t fmt, uint32_t pw, uint32_t ph)
+                        uint32_t cpitch, uint32_t fmt, uint32_t pw, uint32_t ph)
 {
-    uint32_t w = cfg.w, hgt = cfg.h, k, y, r, cpitch = pitch >> 1, x0, y0, t0 = aavc_ticks();
+    uint32_t w = cfg.w, hgt = cfg.h, k, y, r, x0, y0, t0 = aavc_ticks();
     uint32_t dst;
     int rc = 0;
     if (w > pw) w = pw & ~1u;
@@ -275,11 +275,14 @@ static void send_planes(const uint8_t *Y, const uint8_t *U, const uint8_t *V, ui
     for (y = 0; y < hgt && !rc; y += r) {
         uint32_t *d32 = rowbuf, hsh, si = y / ROWS;
         r = hgt - y < ROWS ? hgt - y : ROWS;
-        hsh = strip_hash(Y, U, V, pitch, fmt, x0, y0 + y, r, w) | 1u;    /* 0 = unknown */
+        hsh = strip_hash(Y, U, V, pitch, cpitch, fmt, x0, y0 + y, r, w) | 1u;    /* 0 = unknown */
         if (si < MAXSTRIPS && strip_h[buf_index][si] == hsh) { st[S_STRIPS_SAME]++; continue; }
         for (k = 0; k < r; k++) {
-            uint32_t yy = y0 + y + k, cy = fmt == 1 ? yy >> 1 : yy;
-            conv_row(d32, Y + yy * pitch + x0, U + cy * cpitch + (x0 >> 1), V + cy * cpitch + (x0 >> 1), w);
+            uint32_t yy = y0 + y + k, cy = fmt != 2 ? yy >> 1 : yy;
+            if (fmt == 3)
+                conv_row_sp(d32, Y + yy * pitch + x0, U + cy * cpitch + x0, w);
+            else
+                conv_row(d32, Y + yy * pitch + x0, U + cy * cpitch + (x0 >> 1), V + cy * cpitch + (x0 >> 1), w);
             d32 += w >> 1;
         }
         l2_wbinv(rowbuf, r * w * 2u);
@@ -326,7 +329,7 @@ static void send_margi(const BufDesc *out)
     l2_wbinv(Y, ysz);
     l2_wbinv(U, csz);
     l2_wbinv(V, csz);
-    send_planes(Y, U, V, pitch, fmt, pitch, ysz / pitch);
+    send_planes(Y, U, V, pitch, pitch >> 1, fmt, pitch, ysz / pitch);
 }
 
 /* clock words of the status block (flags bit 0: clock known in this image) */
@@ -380,7 +383,7 @@ static int32_t avc_process(BufDesc *in, int32_t *inArgs, int32_t *outArgs)
     int32_t r;
     if ((uint32_t)in->bufSizes[0] < n) n = (uint32_t)in->bufSizes[0];
     r = aavc_decode(in->bufs[0], n, &pic);
-    if (r > 0 && have_cfg) send_planes(pic.y, pic.u, pic.v, pic.pitch, 1, pic.wd, pic.ht);
+    if (r > 0 && have_cfg) send_planes(pic.y, pic.u, pic.v, pic.pitch, pic.cpitch, pic.fmt, pic.wd, pic.ht);
     if (outArgs) { outArgs[1] = 0; outArgs[2] = (int32_t)n; outArgs[4] = 0; }
     return 0;
 }

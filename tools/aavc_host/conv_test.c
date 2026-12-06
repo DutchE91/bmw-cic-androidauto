@@ -25,18 +25,34 @@ int main(void)
         conv_row(d1, yl, ul, vl, w);
         if (memcmp(d0, d1, w * 2) && fails++ < 10) printf("FAIL conv w %u x0 %u\n", w, x0);
         n++;
+        for (x = 0; x < w; x += 2)          /* semi-planar: Cb,Cr interleaved row (U buffer) */
+            d0[x / 2] = (uint32_t)U[x0 + x] | (uint32_t)yl[x] << 8 | (uint32_t)U[x0 + x + 1] << 16 | (uint32_t)yl[x + 1] << 24;
+        conv_row_sp(d1, yl, U + x0, w);
+        if (memcmp(d0, d1, w * 2) && fails++ < 10) printf("FAIL conv_sp w %u x0 %u\n", w, x0);
+        n++;
         if (it < 3000) {   /* hash: equal input -> equal hash; one changed sample -> different */
-            uint32_t fmt = 1 + rand() % 2, rows = 1 + rand() % 8, y0 = 2 * (rand() % 10), h0, h1, h2;
+            uint32_t fmt = 1 + rand() % 3, rows = 1 + rand() % 8, y0 = 2 * (rand() % 10), h0, h1, h2;
             uint32_t pl = rand() % 3, row = rand() % rows, col = rand() % (pl ? w / 2 : w);
-            uint32_t cy = fmt == 1 ? (y0 + row) / 2 : y0 + row;
+            uint32_t cy = fmt != 2 ? (y0 + row) / 2 : y0 + row;
             uint8_t *p;
-            h0 = strip_hash(Y, U, V, 800, fmt, x0, y0, rows, w);
-            h1 = strip_hash(Y, U, V, 800, fmt, x0, y0, rows, w);
-            p = pl == 0 ? Y + (y0 + row) * 800 + x0 + col : (pl == 1 ? U : V) + cy * 400 + x0 / 2 + col;
+            h0 = strip_hash(Y, U, V, 800, 400, fmt, x0, y0, rows, w);
+            h1 = strip_hash(Y, U, V, 800, 400, fmt, x0, y0, rows, w);
+            if (fmt == 3) { pl = pl ? 1 : 0; col = rand() % w; }
+            p = pl == 0 ? Y + (y0 + row) * 800 + x0 + col
+              : fmt == 3 ? U + cy * 400 + x0 + col : (pl == 1 ? U : V) + cy * 400 + x0 / 2 + col;
             *p ^= 1 + rand() % 255;
-            h2 = strip_hash(Y, U, V, 800, fmt, x0, y0, rows, w);
+            h2 = strip_hash(Y, U, V, 800, 400, fmt, x0, y0, rows, w);
             if ((h0 != h1 || h0 == h2) && fails++ < 10) printf("FAIL hash fmt %u pl %u\n", fmt, pl);
             n++;
+            /* two equal changes 256 bytes apart in one luma row must not cancel */
+            if (w >= 300) {
+                uint8_t *q = Y + y0 * 800 + x0 + (rand() % (w - 256));
+                h0 = strip_hash(Y, U, V, 800, 400, fmt, x0, y0, rows, w);
+                q[0] ^= 0x5a; q[256] ^= 0x5a;
+                h1 = strip_hash(Y, U, V, 800, 400, fmt, x0, y0, rows, w);
+                if (h0 == h1 && fails++ < 10) printf("FAIL hash pair\n");
+                n++;
+            }
         }
     }
     printf("%d cases, %d failures\n", n, fails);
