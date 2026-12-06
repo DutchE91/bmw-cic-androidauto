@@ -410,7 +410,7 @@ static int send_header(const uint8_t *avcc, uint32_t n, unsigned w, unsigned h)
     if (d.mra == 0) g_vpos = 0;      /* first packet of this DSP session: empty ring */
     g_vpos += n;
     lg("HEADER avcC=%u %ux%u", (unsigned)n, w, h);
-    cm_session(w, h);
+    cm_session(w, h, avcc, n);
     return 0;
 }
 

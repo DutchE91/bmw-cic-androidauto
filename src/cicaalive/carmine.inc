@@ -10,6 +10,8 @@
  * L1 is given back (registers restored, capture bound again) while the reverse camera is
  * shown (the plugin keeps AAP_CAM_FLAG while HmiMain shows its camera / PDC view) and at the
  * end of the session; taken again 1.5 s after the camera view has gone.
+ * "on avc": the DSP decodes AA with our libavc build instead of the BMW decoder; a second
+ * SEI then carries the stream's SPS/PPS (from the avcC) as hex text.
  * Register facts: docs/STEP_B_CARMINE.md (and src/aacarmine, the test tool). */
 #include <sys/neutrino.h>
 #include <hw/pci.h>
@@ -63,7 +65,9 @@ static struct {
     uint32_t off[4];                 /* VRAM offsets: 0..2 pictures, 3 status */
     uint32_t session, w, h;
     uint32_t saved_l1m, saved_l1da, saved_l1da2;
-    unsigned char sei[160]; uint32_t sei_n;
+    unsigned char sei[512]; uint32_t sei_n;
+    int avc;
+    uint32_t pitch_over, fmt_over;
     pthread_t th;
     unsigned long flips, takes, gives;
 } cm;
@@ -117,6 +121,11 @@ static void *cm_thread(void *u)
                (unsigned)seq, (unsigned)buf, (unsigned)stv[5], (unsigned)stv[6], (unsigned)stv[7], (unsigned)stv[8],
                (unsigned)stv[9], (unsigned)stv[10], (unsigned)stv[11], (int)stv[12], (unsigned)stv[13],
                (unsigned)stv[14], (unsigned)stv[15], (unsigned)stv[18], (unsigned)stv[19], cm.flips, cm.taken);
+            if (stv[1] >= 2)
+                lg("CARMINE avc state=%d err=%08x size=%ux%u calls=%u pics=%u us last=%u max=%u avg=%u send=%u arena=%u bad=%u sps=%u",
+                   (int)stv[20], (unsigned)stv[21], (unsigned)(stv[22] >> 16), (unsigned)(stv[22] & 0xffff),
+                   (unsigned)stv[31], (unsigned)stv[23], (unsigned)stv[24], (unsigned)stv[25], (unsigned)stv[26],
+                   (unsigned)stv[30], (unsigned)stv[27], (unsigned)stv[28], (unsigned)stv[29]);
         }
         if (cam) { cam_gone_ms = 0; cm_give("camera"); continue; }
         if (!cam_gone_ms) cam_gone_ms = t ? t : 1;
@@ -173,7 +182,45 @@ static int cm_init(void)
 }
 
 /* called with the stream size from every header */
-static void cm_session(unsigned w, unsigned h)
+/* one SEI NAL (AVC 4-byte length): 06 | 05 size | UUID | text | 80; returns bytes or 0 */
+static uint32_t cm_sei_nal(unsigned char *o, const char *txt, uint32_t n)
+{
+    uint32_t p = 4, plen = 16 + n;
+    if (plen > 255) return 0;                    /* one size byte */
+    o[p++] = 0x06; o[p++] = 0x05; o[p++] = (unsigned char)plen;
+    memcpy(o + p, cm_uuid, 16); p += 16;
+    memcpy(o + p, txt, n); p += n;
+    o[p++] = 0x80;
+    o[0] = 0; o[1] = 0; o[2] = (unsigned char)((p - 4) >> 8); o[3] = (unsigned char)(p - 4);
+    return p;
+}
+
+/* "AAP1 nnnnnnnn" + hex of SPS and PPS with start codes, from the avcC record */
+static uint32_t cm_sps_pps_txt(char *txt, uint32_t max, const uint8_t *c, uint32_t n)
+{
+    uint8_t b[110];
+    uint32_t i = 6, o = 0, k, j, cnt;
+    if (n < 7 || c[0] != 1) return 0;
+    for (k = 0; k < 2; k++) {                    /* SPS list, then PPS list */
+        cnt = k ? c[i++] : (c[5] & 31u);
+        for (j = 0; j < cnt; j++) {
+            uint32_t len;
+            if (i + 2 > n) return 0;
+            len = (uint32_t)c[i] << 8 | c[i + 1]; i += 2;
+            if (i + len > n || o + 4 + len > sizeof b) return 0;
+            b[o] = 0; b[o + 1] = 0; b[o + 2] = 0; b[o + 3] = 1;
+            memcpy(b + o + 4, c + i, len);
+            o += 4 + len; i += len;
+        }
+        if (!k && i >= n) return 0;
+    }
+    if (13 + 2 * o + 1 > max) return 0;
+    sprintf(txt, "AAP1 %08x", (unsigned)o);
+    for (j = 0; j < o; j++) sprintf(txt + 13 + 2 * j, "%02x", b[j]);
+    return 13 + 2 * o;
+}
+
+static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avcc_n)
 {
     static int tried;
     char txt[16] = "";
@@ -181,10 +228,20 @@ static void cm_session(unsigned w, unsigned h)
     if (!tried) {
         FILE *fp = fopen(AAP_CARMINE_TXT, "r");
         tried = 1;
-        if (fp) { if (fscanf(fp, "%15s", txt) != 1) txt[0] = 0; fclose(fp); }
+        if (fp) {
+            char tok[16];
+            if (fscanf(fp, "%15s", txt) != 1) txt[0] = 0;
+            while (fscanf(fp, "%15s", tok) == 1)
+                if (!strcmp(tok, "avc")) cm.avc = 1;
+                else if (tok[0] >= '0' && tok[0] <= '9') {    /* pitch, then fmt overrides */
+                    if (!cm.pitch_over) cm.pitch_over = (uint32_t)strtoul(tok, 0, 0);
+                    else cm.fmt_over = (uint32_t)strtoul(tok, 0, 0);
+                }
+            fclose(fp);
+        }
         cm.on = !strcmp(txt, "on");
         if (!cm.on) return;
-        lg("CARMINE step B on");
+        lg("CARMINE step B on%s", cm.avc ? ", libavc on the DSP" : "");
         if (cm_init()) { lg("CARMINE init failed: step A picture only"); cm.on = 0; return; }
         for (i = 0; i < 3; i++)                      /* black, UYVY */
             for (y = 0; y < CM_H; y++) {
@@ -196,27 +253,22 @@ static void cm_session(unsigned w, unsigned h)
         if (pthread_create(&cm.th, 0, cm_thread, 0)) { lg("CARMINE thread failed"); cm.ready = 0; }
     }
     if (!cm.ready) return;
-    if (w > 800) w = 800;
+    if (w > CM_W) w = CM_W;
     cm.w = w & ~1u; cm.h = h > CM_H ? CM_H : h;
     cm.session = (uint32_t)now_us() | 1u;
-    {   /* SEI NAL, AVC 4-byte length: 06 | 05 size | UUID | "AAB1" 12 x " %08x" | 80 */
-        char txt2[4 + 12 * 9 + 1];
-        uint32_t v[12], p = 4, plen, k;
-        v[0] = cm.session; v[1] = cm.w; v[2] = cm.h; v[3] = 0; v[4] = 0; v[5] = 3;
+    {   /* config SEI ("AAB1" 12 x " %08x"), with avc also the SPS/PPS SEI */
+        char txt2[300], sps[300];
+        uint32_t v[12], k, n2 = cm.avc ? cm_sps_pps_txt(sps, sizeof sps, avcc, avcc_n) : 0;
+        if (cm.avc && !n2) lg("CARMINE SPS/PPS do not fit the SEI (avcC %u bytes): BMW decoder", (unsigned)avcc_n);
+        v[0] = cm.session; v[1] = cm.w; v[2] = cm.h; v[3] = cm.pitch_over; v[4] = cm.fmt_over; v[5] = 3;
         v[6] = (uint32_t)(cm.vram_bus + cm.off[3]);
         v[7] = (uint32_t)(cm.vram_bus + cm.off[0]); v[8] = (uint32_t)(cm.vram_bus + cm.off[1]);
-        v[9] = (uint32_t)(cm.vram_bus + cm.off[2]); v[10] = 0; v[11] = cm.si[0].stride;
-        { FILE *fp = fopen(AAP_CARMINE_TXT, "r");   /* "on [pitch] [fmt]": DSP overrides */
-          if (fp) { unsigned a = 0, b = 0; char on[8]; if (fscanf(fp, "%7s %u %u", on, &a, &b) >= 2) { v[3] = a; v[4] = b; } fclose(fp); } }
+        v[9] = (uint32_t)(cm.vram_bus + cm.off[2]); v[10] = n2 ? 1u : 0u;     /* libavc only with SPS/PPS */
+        v[11] = cm.si[0].stride;
         memcpy(txt2, "AAB1", 4);
         for (k = 0; k < 12; k++) { sprintf(txt2 + 4 + k * 9, " %08x", (unsigned)v[k]); }
-        plen = 16 + 4 + 12 * 9;                       /* < 255: one size byte */
-        cm.sei[p++] = 0x06; cm.sei[p++] = 0x05; cm.sei[p++] = (unsigned char)plen;
-        memcpy(cm.sei + p, cm_uuid, 16); p += 16;
-        memcpy(cm.sei + p, txt2, 4 + 12 * 9); p += 4 + 12 * 9;
-        cm.sei[p++] = 0x80;
-        cm.sei[0] = 0; cm.sei[1] = 0; cm.sei[2] = (unsigned char)((p - 4) >> 8); cm.sei[3] = (unsigned char)(p - 4);
-        cm.sei_n = p;
+        cm.sei_n = cm_sei_nal(cm.sei, txt2, 4 + 12 * 9);
+        if (n2) cm.sei_n += cm_sei_nal(cm.sei + cm.sei_n, sps, n2);
     }
     lg("CARMINE session %08x: %ux%u, buffers bus 0x%08x 0x%08x 0x%08x status 0x%08x",
        (unsigned)cm.session, (unsigned)cm.w, (unsigned)cm.h, (unsigned)(cm.vram_bus + cm.off[0]),

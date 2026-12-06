@@ -344,3 +344,34 @@ Next step: find vdd's pool base/size in the image and how XDM algAlloc hands mem
 - Fits without touching the pool: code + tables (~0.5 MB) and the 2 pictures (3.23 MB) as
   static buffers in the free 4.8 MB gap; the rest (~3.3 MB) through our IALG alloc memTabs in
   vdecHeap instead of Margi's.
+
+## Step C v1: libavc in place of Margi for AA ("on avc" in carmine.txt)
+Chain:
+- cicaalive (carmine.inc): `carmine.txt` = `on avc` -> config SEI flag 1 and a second SEI
+  "AAP1 <n> <hex>" with SPS/PPS (start codes) taken from the avcC (BMW path gets the avcC
+  out of band, libavc needs them in band). No SPS/PPS SEI possible -> flag 0 (BMW decoder).
+- DSP block (aargb.bin, ~490 KB: aargb + libavc + our glue, one boot-table section at
+  0x819f7000, dspload unchanged apart from the size limit 0x89000):
+  - first call: aavc_boot() zeroes .bss/.far, runs .cinit (no C start-up), starts a free
+    DM642 timer at CPU/8;
+  - avc mode: the access unit in the input buffer (4-byte lengths) is rewritten in place to
+    start codes and decoded by libavc on its own 64 KB stack (0x81eb0000..0x81ec0000); memory
+    from a bump arena 0x81a80000..0x81eb0000 (4.19 MB). outArgs: [1] = 0, [2] = bytes,
+    [4] = 0 ("used, no picture", assumed layout). BMW decoder not called;
+  - picture -> crop/centre to the host size -> UYVY 8 rows -> PCI to VRAM (also for Margi
+    pictures now: no full-frame staging buffer any more).
+- Status block v2 (cicaalive log "CARMINE avc ..."): state (1 created, 2 SPS taken, < 0
+  error), libavc error, coded size, calls, pictures, decode us (last/max/avg), conversion+PCI
+  us, arena peak, malformed inputs, SPS SEIs seen.
+
+Checked on the PC (tools/aavc_host/aavc_dsp_host: the same aavc_dsp.c fed NAL by NAL in AVC
+format, SPS/PPS through the SEI path): same pictures as plain libavc on the AA capture
+(1384, 213fea48), a second AA capture and the 1280x720 stream. Arena peak on the PC (64-bit
+pointers): 3.93 MB at 800x480 (fits 4.19 MB), 8.0 MB at 1280x720 (does not: needs vdecHeap).
+dspload patch run on the PC against the C1A image: 70 sections, block intact, slot
+0x8197d760 -> aa_process, original kept in the header, nothing else in the gap.
+
+Not known until the car: the format of process()'s input buffer (assumed: one access unit,
+4-byte lengths; else "bad" counts up and nothing is decoded), what vdd does when the decoder
+reports no picture for every call, the stack depth of libavc, real decode time.
+First car test: AA at 800x480, `on avc`, read the CARMINE avc lines.
