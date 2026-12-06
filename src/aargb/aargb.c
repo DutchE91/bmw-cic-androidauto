@@ -423,6 +423,9 @@ int32_t aa_process(void *h, void *in_raw, void *out_raw, int32_t *inArgs, int32_
         last_state = 0;
         HDR[4] = 1;
         DLOG("AARG v3 first call: libavc block, log %x", HDR[5]);
+        /* L2 plan (docs/STEP_B_CARMINE.md): how much of L2 is cache (CCFG.L2MODE) and L1/L2 setup */
+        DLOG("AARG CCFG %x L2WBAR %x MAR128 %x", *(volatile uint32_t *)0x01840000u,
+             *(volatile uint32_t *)0x01844000u, *(volatile uint32_t *)0x01848200u);
     }
     if (st[S_CALLS] < 3) {          /* raw descriptors, whatever their layout */
         const uint32_t *a = (const uint32_t *)in_raw, *b = (const uint32_t *)out_raw;

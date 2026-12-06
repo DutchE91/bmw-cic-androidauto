@@ -424,3 +424,19 @@ buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/
 - Status words 40/41 (strips sent / unchanged), also in the "AARG calls" DSP line and the
   host "CARMINE avc" line. Tests: tools/aavc_host/conv_test.c (conversion byte-exact, hash
   changes on any changed sample).
+
+### L2 for the decoder: what is known (2026-12-06)
+- Whole-image scan of MVK/MVKH address pairs into internal RAM:
+  - 0x01ce00..0x02ec80 (73 KB, no image section): referenced by Margi (0x8194..0x819c), by
+    vdd/demux (0x81ef..0x81f1) and by audio code (0x81f39934 -> 0x1f400). Shared by several
+    tasks: NOT free, not even with save/restore around our process() (a task switch in the
+    middle would see our data).
+  - Margi's code overlays inside it (0x23780 +0x5620, 0x33500, 0x34a00, 0x31f80, 0x30980,
+    0x35380, 0x1ce00): only the overlay loader (video task) and Margi use those ranges; they
+    are the candidates to borrow while libavc decodes (copy in, restore after).
+  - 0x037780..0x040000 (34 KB): 5 references only (0x393d8, 0x3e800, 0x3ff80, 0x3ffe8,
+    0x3fffc). Free SRAM or L2 cache depending on CCFG.L2MODE, set at run time.
+- Probe added: first call logs "AARG CCFG / L2WBAR / MAR128". Next car log decides:
+  L2MODE 0 (no L2 cache): SDRAM code runs from L1 only, so hot libavc kernels in L2 SRAM
+  (overlay ranges, restored after) are the big win; L2MODE != 0: the top of L2 is cache and
+  the win is smaller (mostly tables and the MC/deblocking working rows).
