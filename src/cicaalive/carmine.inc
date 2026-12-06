@@ -105,6 +105,75 @@ static void cm_give(const char *why)
     lg("CARMINE L1 given back (%s)", why);
 }
 
+/* DSP A/V clock from the status block (version 3, words 32..39; docs/CLOCK_BLOCK.md).
+ * Step 1: measure and log only, the PTS are not changed. Each snapshot pairs the host time
+ * of the poll with the DSP reference; per 10 s window the rate of the reference against the
+ * host clock (expected 45 ticks/ms) and the spread of (reference - host) are logged. */
+static struct {
+    uint32_t seq, n, torn, rebases, unstarted, last_state0, last_tick;
+    int started;
+    uint64_t w_host0, w_last_host, first_host;
+    uint32_t w_ref0, w_last_ref, w_tick0, w_last_tick, w_n;
+    int64_t w_min, w_max;                  /* (ref*1000/45 - host us) over the window */
+} ck;
+
+static void ck_window_log(const char *why)
+{
+    uint64_t dh = ck.w_last_host - ck.w_host0;
+    if (ck.w_n >= 2 && dh > 0) {
+        double rate = (double)(uint32_t)(ck.w_last_ref - ck.w_ref0) * 1000.0 / (double)dh;   /* ticks/ms */
+        double trate = (double)(uint32_t)(ck.w_last_tick - ck.w_tick0) / (double)dh;          /* DSP timer ticks/us */
+        lg("CLKBLK %s: %u snapshots in %u ms, ref rate %.4f/ms (%+.0f ppm vs 45), DSP timer %.4f MHz, "
+           "ref-host spread %d us; total %u, torn %u, rebases %u, not started %u",
+           why, ck.w_n, (unsigned)(dh / 1000u), rate, (rate / 45.0 - 1.0) * 1e6, trate,
+           (int)(ck.w_max - ck.w_min), ck.n, ck.torn, ck.rebases, ck.unstarted);
+    }
+    ck.w_n = 0;
+}
+
+static void ck_poll(volatile uint32_t *stv)
+{
+    uint32_t s1 = stv[39], ref, cnt, st0, tick, rb, s0;
+    uint64_t h;
+    int64_t d;
+    if (stv[1] < 3 || !(stv[37] & 1u) || s1 == ck.seq) return;
+    ref = stv[33]; cnt = stv[34]; st0 = stv[35]; tick = stv[36]; rb = stv[38];
+    s0 = stv[32];
+    h = now_us();
+    if (s0 != s1) { ck.torn++; return; }
+    ck.seq = s1;
+    ck.n++;
+    if (ck.n == 1) {
+        ck.first_host = h;
+        lg("CLKBLK first snapshot: seq %u ref %d counter %u state0 %d dsp tick %u rebases %u",
+           (unsigned)s1, (int)ref, (unsigned)cnt, (int)st0, (unsigned)tick, (unsigned)rb);
+    }
+    if (ref == 0xffffffffu) {
+        ck.unstarted++;
+        if (ck.started) { ck_window_log("clock stopped"); ck.started = 0; lg("CLKBLK DSP clock stopped (ref -1)"); }
+        return;
+    }
+    if (!ck.started) {
+        ck.started = 1;
+        lg("CLKBLK DSP clock running: ref %u (%u ms), state0 %d; host log-line start %s %d ms ago",
+           (unsigned)ref, (unsigned)(ref / 45u), (int)st0, g_clk ? "was" : "not yet seen",
+           g_clk ? (int)((h - g_clk_us) / 1000u) : 0);
+    }
+    if (ck.w_n && (st0 != ck.last_state0 || (int32_t)(ref - ck.w_last_ref) < 0)) {
+        ck.rebases++;
+        lg("CLKBLK rebase: state0 %d -> %d, ref %u -> %u", (int)ck.last_state0, (int)st0,
+           (unsigned)ck.w_last_ref, (unsigned)ref);
+        ck_window_log("before rebase");
+    }
+    ck.last_state0 = st0;
+    d = (int64_t)ref * 1000 / 45 - (int64_t)h;
+    if (!ck.w_n) { ck.w_host0 = h; ck.w_ref0 = ref; ck.w_tick0 = tick; ck.w_min = ck.w_max = d; }
+    if (d < ck.w_min) ck.w_min = d;
+    if (d > ck.w_max) ck.w_max = d;
+    ck.w_last_host = h; ck.w_last_ref = ref; ck.w_last_tick = tick; ck.w_n++;
+    if (h - ck.w_host0 >= 10000000u) ck_window_log("10 s");
+}
+
 static void *cm_thread(void *u)
 {
     volatile uint32_t *stv = (volatile uint32_t *)cm.si[3].vaddr;
@@ -116,6 +185,7 @@ static void *cm_thread(void *u)
         uint32_t magic = stv[0], session = stv[4], seq = stv[2], buf = stv[3];
         usleep(2000); t += 2;
         if (magic != 0x53524141u || session != cm.session) continue;
+        ck_poll(stv);
         if (t - last_log >= 5000u) {
             last_log = t;
             lg("CARMINE st seq=%u buf=%u nbufs=%u ysz=%u csz=%u pitch=%u fmt=%u pcierr=%u pciis=%08x rc=%d outid=%u calls=%u Y=%08x skip=%u cfgs=%u | flips=%lu taken=%d",
@@ -249,13 +319,15 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
                 uint32_t *l = (uint32_t *)(cm.si[i].vaddr + y * cm.si[i].stride), x;
                 for (x = 0; x < CM_W / 2; x++) l[x] = 0x10801080u;
             }
-        memset(cm.si[3].vaddr, 0, 64);
+        memset(cm.si[3].vaddr, 0, 256);   /* status block: 40 words */
         cm.ready = 1;
         if (pthread_create(&cm.th, 0, cm_thread, 0)) { lg("CARMINE thread failed"); cm.ready = 0; }
     }
     if (!cm.ready) return;
     if (w > CM_W) w = CM_W;
     cm.w = w & ~1u; cm.h = h > CM_H ? CM_H : h;
+    if (ck.n) ck_window_log("session end");
+    memset(&ck, 0, sizeof ck);             /* clock tracker: new session */
     cm.session = (uint32_t)now_us() | 1u;
     {   /* config SEI ("AAB1" 12 x " %08x"), with avc also the SPS/PPS SEI */
         char txt2[300], sps[300];

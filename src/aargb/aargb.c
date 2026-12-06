@@ -75,11 +75,24 @@ static int have_cfg;
 
 /* status block written to VRAM (host side: cicaalive) */
 #pragma DATA_ALIGN(st, 128)
-static uint32_t st[32];
+static uint32_t st[40];
 enum { S_MAGIC, S_VER, S_SEQ, S_BUF, S_SESSION, S_NBUFS, S_YSZ, S_CSZ, S_PITCH, S_FMT,
        S_PCIERR, S_PCIIS, S_RC, S_OUTID, S_CALLS, S_Y, S_CB, S_CR, S_SKIP, S_CFGS,
        S_AVC_STATE, S_AVC_ERR, S_AVC_SIZE, S_AVC_PICS, S_AVC_LAST_US, S_AVC_MAX_US, S_AVC_AVG_US,
-       S_AVC_ARENA, S_AVC_BAD, S_AVC_SPS, S_SEND_US, S_AVC_CALLS };
+       S_AVC_ARENA, S_AVC_BAD, S_AVC_SPS, S_SEND_US, S_AVC_CALLS,
+       /* version 3: the BMW A/V reference clock (docs/CLOCK_BLOCK.md); the host takes a
+          snapshot only when S_CLK_SEQ0 == S_CLK_SEQ1 (the PCI write goes in address order) */
+       S_CLK_SEQ0, S_CLK_REF, S_CLK_COUNTER, S_CLK_STATE0, S_CLK_DSP_TICK, S_CLK_FLAGS,
+       S_CLK_REBASES, S_CLK_SEQ1, S_WORDS };
+
+/* BMW A/V clock in the C1A image (dvd_dm642.bin, 2363004 B): reference getter (-1 while the
+   clock is not started, else base + 45 * (counter - snapshot)), its state and counter.
+   Used only when the getter's first three instruction words are the expected ones. */
+#define CLK_GET    0x81f18654u
+#define CLK_STATE  ((volatile uint32_t *)0x81908d50u)
+#define CLK_COUNT  ((volatile uint32_t *)0x819ccdd8u)
+static const uint32_t kClkSig[3] = { 0x01c6a829u, 0x02c6722bu, 0x027ca358u };
+static int clk_ok = -1;                     /* -1 not checked yet, 0 no, 1 yes */
 
 static const uint8_t kUuid[16] = {   /* our own UUID for the config SEI */
     0x6a, 0x8e, 0x41, 0x0c, 0x93, 0x5b, 0x4d, 0x27, 0xa1, 0x3e, 0x58, 0xc0, 0x2f, 0x77, 0x19, 0xd4 };
@@ -292,10 +305,34 @@ static void send_margi(const BufDesc *out)
     send_planes(Y, U, V, pitch, fmt, pitch, ysz / pitch);
 }
 
+/* clock words of the status block (flags bit 0: clock known in this image) */
+static void clk_sample(void)
+{
+    static uint32_t seq;
+    uint32_t state0;
+    if (clk_ok < 0) {
+        const volatile uint32_t *c = (const volatile uint32_t *)CLK_GET;
+        clk_ok = c[0] == kClkSig[0] && c[1] == kClkSig[1] && c[2] == kClkSig[2];
+        DLOG("AARG clock getter %s", clk_ok ? "found (C1A)" : "not found: clock words stay 0");
+    }
+    if (!clk_ok) return;
+    seq++;
+    st[S_CLK_SEQ0] = seq;
+    st[S_CLK_DSP_TICK] = aavc_ticks();
+    st[S_CLK_REF] = (uint32_t)((int32_t (*)(void))CLK_GET)();
+    st[S_CLK_COUNTER] = *CLK_COUNT;
+    state0 = CLK_STATE[0];
+    if (state0 != st[S_CLK_STATE0]) st[S_CLK_REBASES]++;
+    st[S_CLK_STATE0] = state0;
+    st[S_CLK_FLAGS] = 1u;
+    st[S_CLK_SEQ1] = seq;
+}
+
 static void send_status(void)
 {
     st[S_MAGIC] = 0x53524141u;   /* "AARS" */
-    st[S_VER] = 2;
+    st[S_VER] = 3;
+    clk_sample();
     st[S_AVC_STATE] = (uint32_t)aavc_st.state;
     st[S_AVC_ERR] = aavc_st.err;
     st[S_AVC_SIZE] = aavc_st.wd << 16 | aavc_st.ht;
@@ -333,12 +370,12 @@ int32_t aa_process(void *h, BufDesc *in, BufDesc *out, int32_t *inArgs, int32_t 
         volatile uint32_t *z;
         aavc_boot();                 /* zeroes .bss/.far of the whole block, runs .cinit */
         for (z = (volatile uint32_t *)&cfg; z < (volatile uint32_t *)(&cfg + 1); z++) *z = 0;
-        for (z = st; z < st + 32; z++) *z = 0;
+        for (z = st; z < st + S_WORDS; z++) *z = 0;
         have_cfg = 0;
         buf_index = 0;
         last_state = 0;
         HDR[4] = 1;
-        DLOG("AARG v2 first call: libavc block, log %x", HDR[5]);
+        DLOG("AARG v3 first call: libavc block, log %x", HDR[5]);
     }
     if (ok_in && st[S_CALLS] < 3) {
         const uint8_t *b = in->bufs[0];

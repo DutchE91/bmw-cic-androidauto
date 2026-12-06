@@ -1,6 +1,7 @@
 # DSP clock in the status block (design, 2026-12-07)
 
-Status: design only, nothing implemented. Applies to the C1A DSP image (dvd_dm642.bin).
+Status: step 1 implemented (publish + host log, PTS unchanged), not run in the car yet.
+Applies to the C1A DSP image (dvd_dm642.bin, 2363004 B).
 
 ## Problem
 
@@ -39,7 +40,7 @@ VRAM; cicaalive polls it every 2 ms (carmine.inc `cm_thread`). Extend it, versio
 | 34 | S_CLK_COUNTER | raw `*0x819ccdd8` |
 | 35 | S_CLK_STATE0 | raw `*0x81908d50` (base; changes on every restart = rebase) |
 | 36 | S_CLK_DSP_TICK | `aavc_ticks()` at the moment of the reading |
-| 37 | S_CLK_LAST_VPTS | PTS of the last access unit given to process() (when known) |
+| 37 | S_CLK_FLAGS | bit 0: getter found in this image (else words 32..39 stay 0) |
 | 38 | S_CLK_REBASES | count of changes of S_CLK_STATE0 seen by the DSP |
 | 39 | S_CLK_SEQ1 | same value as word 32, written last |
 
@@ -49,8 +50,10 @@ VRAM; cicaalive polls it every 2 ms (carmine.inc `cm_thread`). Extend it, versio
   new DSP task, no timer interrupt: nothing added to the BMW scheduler. When video stops the
   snapshots stop too; the host sees that by the age of the last one.
 - Cost: one PCI write of 160 B per call (today 128 B per picture), and three loads.
-- Guard: the getter address is only used if the image is C1A (dspload already checks the
-  image before patching; aargb gets a flag in its header, else words 32..39 stay 0).
+- Guard: aargb compares the getter's first three instruction words with the C1A ones
+  (0x01c6a829, 0x02c6722b, 0x027ca358) once, and logs "AARG clock getter found/not found".
+- The getter, when the clock does not advance, also stores the counter as the new snapshot
+  (`0x81908d54`); calling it is what BMW's own code does on every frame.
 
 ## Host side (cicaalive)
 
@@ -71,6 +74,17 @@ A clock tracker fed from `cm_thread` (already polling every 2 ms):
 Logs (always): first snapshot, measured rate (ppm), offset spread, rebases, how often the
 fallback is used; and once per 10 s "CLKTRK ref-now - shown-PTS" from the 0xe7 messages, so
 the real end-to-end delay can be compared before and after.
+
+## Step 1 as implemented
+
+- DSP: `src/aargb/aargb.c` `clk_sample()` in `send_status()` (every process() call once the
+  config SEI is known).
+- Host: `src/cicaalive/carmine.inc` `ck_poll()` in `cm_thread`. Log lines, all "CLKBLK":
+  first snapshot; "DSP clock running" with how long ago the host saw the log-line start;
+  every 10 s: snapshots, ref rate per ms and ppm against 45, DSP timer MHz (expected 75),
+  ref-minus-host spread in us, torn reads, rebases, "not started" count; rebases and stops.
+- What to read after the car run: ppm (offset drift), spread (how well one snapshot gives
+  "now"), the start difference against the log line, and rebases at start / phone changes.
 
 ## Steps
 
