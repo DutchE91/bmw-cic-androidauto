@@ -210,7 +210,7 @@ static ring_hdr *ring_open(void)
 /* one DSP session with format g_fmt. 0 normal end, 1 error, 2 audio format refused (try next) */
 static int live_once(ring_hdr *r, uint32_t vlead)
 {
-    uint32_t cfg_gen = 0; int have_hdr = 0, waiting_idr = 1, rc = 0, prefilled = 0, dbg_low = 0;
+    uint32_t cfg_gen = 0; int have_hdr = 0, waiting_idr = 1, rc = 0, prefilled = 0, dbg_low = 0, fc_skip = 0;
     uint64_t alead = 300000u, last_idr_req = 0, last_stat = 0; unsigned long frames = 0, bytes = 0, skipped = 0;
     unsigned char *rbuf = (unsigned char *)(r + 1);
     pid_t parent = getppid();
@@ -332,8 +332,16 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                     uint64_t wu = now_us() - w0;
                     g_fc_waits++; if (wu > g_fc_wait_max_us) g_fc_wait_max_us = (unsigned long)wu;
                     if (inf > (int)FC_LIMIT && !g_drain_since) {
-                        g_fc_catchups++; g_resync = 1;
-                        lg("FLOWCTL %d pictures pending after %u ms -> catch up (resync %lu)", inf, (unsigned)(wu / 1000u), g_fc_catchups);
+                        g_fc_catchups++;
+                        if (cm.ready && cm.avc) {
+                            /* libavc route: no BMW "shown" messages to drain on. Skip to a
+                               fresh IDR now and ask for it at once (this frame still goes). */
+                            fc_skip = 1; r->want_idr = 1; last_idr_req = now_us();
+                            lg("FLOWCTL %d pictures pending after %u ms -> skip to a new IDR (catch-up %lu)", inf, (unsigned)(wu / 1000u), g_fc_catchups);
+                        } else {
+                            g_resync = 1;
+                            lg("FLOWCTL %d pictures pending after %u ms -> catch up (resync %lu)", inf, (unsigned)(wu / 1000u), g_fc_catchups);
+                        }
                     }
                     if (g_fc_waits % 500u == 1u) lg("FLOWCTL waits %lu max %lu ms catchups %lu", g_fc_waits, g_fc_wait_max_us / 1000u, g_fc_catchups);
                 }
@@ -385,6 +393,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                 }
             }
             waiting_idr = 0; frames++; bytes += h.len;
+            if (fc_skip) { fc_skip = 0; waiting_idr = 1; }   /* flow control catch-up: P frames skipped until the IDR */
         }
         __asm__ __volatile__("" ::: "memory");
         r->rpos = (rp + (uint32_t)((sizeof h + h.len + 3) & ~3u)) % r->size;
