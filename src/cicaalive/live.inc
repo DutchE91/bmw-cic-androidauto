@@ -355,6 +355,12 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             }
             if (!g_clk && !prefilled && g_vonly && now_us() - g_vonly_idr_us < VONLY_WAIT_US) {
                 /* video only: no prefill yet */
+            } else if (!g_clk && !prefilled && g_vonly && cm.ready && cm.avc) {
+                /* libavc + L1 shows every picture as soon as it is decoded: the BMW clock is not
+                   needed (car run 3: it never starts on video alone). No silent track, no wait. */
+                prefilled = 1; g_clk_us = now_us(); g_clk = 1;
+                lg("VONLY no DSP clock after %u ms: libavc route, going on without it (no audio track)",
+                   (unsigned)((g_clk_us - g_vonly_idr_us) / 1000u));
             } else if (!g_clk && !prefilled) {
                 uint64_t tw;
                 if (g_vonly) lg("VONLY no DSP clock %u ms after the first IDR -> silent audio track (fallback)",
