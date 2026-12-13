@@ -771,7 +771,7 @@ static int menu_find_layer() {
 /* HmiMain show-list hook (the CarPlay port's cicplay_l1_hmi_shows): the import slot of
  * lmgrShowDisplayables in HmiMain's modules (found through _r_debug) points to hmi_show.
  * While AA video is up (g_menu_hidden) every list HmiMain shows on display 0 is replaced by
- * ours before it reaches the layer manager: no HMI re-compose of L1 on a menu animation, no
+ * ours ({l1_cid()} = 28) before it reaches the layer manager: no HMI re-compose of L1 on a menu animation, no
  * striped flash. Camera / PDC (g_cam_view): HmiMain's lists go through untouched.
  * Car 2026-12-13: the first version read the target of EVERY relocation of every module
  * (loader and libc too) and HmiMain died in that scan. Now, like the port: only import
@@ -789,17 +789,10 @@ static int str_has(const char* s, const char* t) {
     for (; s && *s; s++) { const char *a = s, *b = t; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
     return 0;
 }
-static int our_cid() {
-    int f = open("/dev/shmem/aap.owncid", 0);
-    if (f >= 0) { char b[8]; int n = read(f, b, sizeof b - 1); close(f);
-        int v = 0, i = 0; while (i < n && b[i] >= '0' && b[i] <= '9') v = v * 10 + (b[i++] - '0');
-        if (i && v > 0 && v < 0x1000) return v; }
-    return l1_cid();
-}
 static int hmi_show(int* cids, int n, int disp) {
     if (!g_hmi_real) return -1;
     if (!g_menu_hidden || g_cam_view || disp != 0 || !cids || n <= 0) return g_hmi_real(cids, n, disp);
-    int ours[1] = {our_cid()};
+    int ours[1] = {l1_cid()};
     if (g_hmi_subst++ < 10 || !(g_hmi_subst % 50)) { alog_val("HMI hook: HmiMain list replaced, its first cid", cids[0]); alog_val("HMI hook: replaced", (int)g_hmi_subst); }
     return g_hmi_real(ours, 1, disp);
 }

@@ -96,7 +96,6 @@ static void cm_latch(void)
 }
 
 #include "cpr.inc"
-#include "own.inc"
 
 static void cm_take(void)
 {
@@ -111,7 +110,6 @@ static void cm_take(void)
     cm.saved_l1m = cm_rd(CM_L1M); cm.saved_l1da = cm_rd(CM_L1DA); cm.saved_l1da2 = cm_rd(CM_L1DA2);
     cm_wr(CM_L1M, CM_L1M_L1C | (cm.si[0].stride / 64u) << 16);
     cm.taken = 1; cm.takes++;
-    own_show(1);
     lg("CARMINE L1 taken (L1M %08x L1DA %08x before, L1EM %08x)", (unsigned)cm.saved_l1m,
        (unsigned)cm.saved_l1da, (unsigned)cm_rd(CM_L1EM));
 }
@@ -336,7 +334,6 @@ static void *cm_thread(void *u)
             cm_wr(CM_L1M, CM_L1M_L1C | (cm.si[0].stride / 64u) << 16);
             cm_wr(CM_L1DA, cm.last_l1da); cm_wr(CM_L1DA2, cm.last_l1da);
             cm_latch();
-            own_show(0);   /* the HMI put its list back: ours again (max 1/s) */
         }
         if (seq == last_seq || buf >= cm.nbuf) {
             continue;
@@ -358,7 +355,6 @@ flip:
         cm.flips++;
     }
     cm_give("session end");
-    own_end();
     lg("CARMINE end: re-asserts %lu, unbind failures %lu, bind-back failures %lu", cm.reasserts, cm.unbind_fail, cm.bindback_fail);
     if (cm.vcap && !cm.unbound) { gf_vcap_detach(cm.vcap); cm.vcap = 0; }
     return 0;
@@ -371,7 +367,6 @@ static void cm_emergency(void)
     if (!cm.regs) return;
     if (cm.taken) { cm_wr(CM_L1M, cm.saved_l1m); cm_wr(CM_L1DA, cm.saved_l1da); cm_wr(CM_L1DA2, cm.saved_l1da2); cm_wr(CM_DCM2, cm_rd(CM_DCM2) | 3u); cm.taken = 0; }
     if (cm.vcap && cm.unbound) { gf_vcap_bind_to_layer(cm.vcap, cm.l1 ? cm.l1 : (gf_layer_t)(void *)&cm_l1stand); gf_vcap_update(cm.vcap, 0); cm.unbound = 0; }
-    if (own.ok) { int hmi = 256; own.show(&hmi, 1, 0); }
 }
 
 static int cm_init(void)
