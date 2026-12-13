@@ -388,6 +388,28 @@ static void send_sensor_events(aa_t *a)
     a->lg("AA tx sensor event (driving=parked)");
 }
 
+#define VACK_MAX 2
+#define VACK_HOLD_MS 400
+static unsigned g_vack_pend; static long g_vack_since; static unsigned long g_vack_held, g_vack_forced;
+static long mono_ms_core(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static int vack_busy(void) { int b = av_native_backlog(); return b >= VACK_MAX; }
+static int vack_send(aa_t *a)
+{
+    pb_t ack; memset(&ack, 0, sizeof ack);
+    pb_u(&ack, 1, (unsigned long)a->vsession); pb_u(&ack, 2, 1);
+    return send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n) ? -1 : 0;
+}
+/* from the main loop (every <= 20 ms): release held ACKs once the DSP caught up */
+static void vack_poll(aa_t *a)
+{
+    int forced;
+    if (!g_vack_pend) return;
+    forced = mono_ms_core() - g_vack_since >= VACK_HOLD_MS;
+    if (!forced && vack_busy()) return;
+    if (forced && g_vack_forced++ % 50 == 0) a->lg("VACK held %d ms, sent anyway (forced %lu, held %lu)", VACK_HOLD_MS, g_vack_forced, g_vack_held);
+    while (g_vack_pend) { g_vack_pend--; if (vack_send(a)) break; }
+}
+
 static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
 {
     size_t off = (id == AV_MEDIA_TS) ? 8 : 0;   /* u64 timestamp first */
@@ -416,9 +438,12 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
     ++a->vframes;
     if (a->vframes % 30 == 1)
         a->lg("AA video frames=%lu bytes=%lu", a->vframes, a->vbytes);
-    {   pb_t ack; memset(&ack, 0, sizeof ack);
-        pb_u(&ack, 1, (unsigned long)a->vsession); pb_u(&ack, 2, 1);
-        if (send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n)) return -1; }
+    /* Pacing (car 2026-12-13): the DSP decodes ~19-25 pictures/s, the phone sends 30. With
+       max_unacked 1 the phone sends the next picture only after our ACK, and its encoder
+       drops what it cannot send. So the ACK waits while the DSP has VACK_MAX or more
+       pictures queued (no queue, no lag), at most VACK_HOLD_MS (the phone must not time out). */
+    if (vack_busy()) { if (!g_vack_pend++) g_vack_since = mono_ms_core(); ++g_vack_held; }
+    else if (vack_send(a)) return -1;
     /* v47 LIVE1: reader (cicaalive) attached late -> force a fresh IDR by
        toggling video focus native(2) -> projected(1). */
     if (av_native_want_idr()) {
@@ -438,6 +463,7 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
 static void input_drain(aa_t *a)
 {
     mic_poll(a);                     /* car microphone -> channel 7 while the phone listens */
+    vack_poll(a);                    /* video ACKs held while the DSP is behind */
     for (;;) {
         int kind, code, val; pb_t ev, outer, item; unsigned long long ts;
         pthread_mutex_lock(&g_inmu);

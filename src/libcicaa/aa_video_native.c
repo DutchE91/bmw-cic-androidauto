@@ -102,6 +102,13 @@ int av_native_stop(void)
     if(n.r){n.r->cfg_len=0;n.r->cfg_gen++;}
     return 0;
 }
+/* AA video pacing (car 2026-12-13): pictures received but not yet decoded by the DSP.
+   -1 = no reader (ack at once). */
+int av_native_backlog(void)
+{
+    if(!n.r || !n.r->reader_pid) return -1;
+    return (int)(n.r->frames_in - n.r->frames_drop - n.r->frames_done);
+}
 /* aa_core asks: should we poke the phone for a new IDR (reader attached late)? */
 int av_native_want_idr(void)
 {

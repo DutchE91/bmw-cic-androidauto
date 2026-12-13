@@ -15,4 +15,5 @@ void av_fail(const char *reason);
 int av_native_start(aa_log_fn log,unsigned width,unsigned height);
 int av_native_stop(void);
 int av_native_want_idr(void);
+int av_native_backlog(void);
 #endif

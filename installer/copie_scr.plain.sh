@@ -190,7 +190,7 @@ if [ -f "$CPLD/dspload" ] && cp "$CPLD/dspload" "$CV" && chmod 755 "$CV"; then
   # their image keeps the BMW size limits (720 px, 46 MBs): AA is 800 wide -> our word patches
   [ "$RC" = 0 ] && { "$V" words /tmp/aap_dsp.bin || RC=7; }
   if [ "$RC" = 0 ]; then DSPP=cpr; : > "$DIR/cpr.on"; echo "CPR_DSP_PATCHED"
-  else echo "CPR_DSP_PATCH_FAILED rc=$RC: our aargb block instead"; rm -f "$DIR/h264blob.bin" "$DIR/cpr.on"; fi
+  else echo "CPR_DSP_PATCH_FAILED rc=$RC: our aargb block instead"; rm -f "$DIR/cpr.on"; fi   # blob kept: removing it made every install a change (reboot)
  else echo "CPR_BLOB_BAD: our aargb block instead"; rm -f "$DIR/cpr.on"; fi
 else rm -f "$DIR/cpr.on" "$DIR/h264blob.bin"; fi
 AARGB=; [ -f "$PAY/aargb.bin" ] && AARGB="$PAY/aargb.bin"

@@ -261,18 +261,36 @@ static int words_file(const char *path)
     n = lseek(fd, 0, SEEK_END); lseek(fd, 0, SEEK_SET);
     if (n <= 0x200000L || n > 0x400000L || !(img = malloc(n))) { printf("WORDS size %ld\n", n); close(fd); return 1; }
     if (read_full(fd, img, n) != n) { printf("WORDS read failed err=%d\n", errno); close(fd); free(img); return 1; }
+    /* Car 2026-12-13: rc 7 on the CarPlay port's image. It shows 1280-wide pictures, so it
+       raises the same limits itself (another mvk constant): words 0/1 count as done when
+       they are the same mvk with a constant >= ours; words 2/3 (cosmetic) are skipped when
+       someone else changed them. */
     for (k = 0; k < N(kImage); k++) {
         for (i = 0; i < kImage[k].n; i++) {
             const struct Word *p = &kImage[k].w[i];
             unsigned w;
             if (p->off + 4 > n) break;
             w = be32(img + p->off);
-            if (w != p->old_w && w != p->new_w) break;
+            if (w == p->old_w || w == p->new_w) continue;
+            if (i < 2 && (w & ~(0xffffu << 7)) == (p->old_w & ~(0xffffu << 7))
+                && ((w >> 7) & 0xffff) >= ((p->new_w >> 7) & 0xffff)) continue;
+            if (i >= 2) continue;
+            break;
         }
         if (i == kImage[k].n) break;
     }
-    if (k == N(kImage)) { printf("WORDS no known image in %s (%ld bytes)\n", path, n); close(fd); free(img); return 1; }
-    for (i = 0; i < kImage[k].n; i++) put_be32(img + kImage[k].w[i].off, kImage[k].w[i].new_w);
+    if (k == N(kImage)) {
+        printf("WORDS no known image in %s (%ld bytes)\n", path, n);
+        for (k = 0; k < N(kImage); k++) for (i = 0; i < kImage[k].n; i++) if (kImage[k].w[i].off + 4 <= n)
+            printf("WORDS %s word %d at 0x%lx: %08x (old %08x new %08x)\n", kImage[k].name, i, kImage[k].w[i].off,
+                   be32(img + kImage[k].w[i].off), kImage[k].w[i].old_w, kImage[k].w[i].new_w);
+        close(fd); free(img); return 1;
+    }
+    for (i = 0; i < kImage[k].n; i++) {
+        unsigned w = be32(img + kImage[k].w[i].off);
+        if (w == kImage[k].w[i].old_w) put_be32(img + kImage[k].w[i].off, kImage[k].w[i].new_w);
+        else if (w != kImage[k].w[i].new_w) printf("WORDS word %d at 0x%lx kept %08x (changed by the image's own patch)\n", i, kImage[k].w[i].off, w);
+    }
     lseek(fd, 0, SEEK_SET);
     if (write_full(fd, img, n) != n) { printf("WORDS write failed err=%d\n", errno); close(fd); free(img); return 1; }
     fsync(fd); close(fd); free(img);

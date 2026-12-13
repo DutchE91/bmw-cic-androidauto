@@ -19,6 +19,7 @@ static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet
 #define LAG_MAX_US 400000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
 #define LAG_GRACE_US 5000000u       /* not within 5 s of the last IDR (new decoder session settles) */
 static unsigned long g_lag_drops;
+static uint32_t g_rec_taken;        /* ring records consumed (frames_in counts the same) */
 static uint64_t g_lag_idr_us;
 static int g_flowctl = 1;             /* "flowctl": wait while libavc has > FC_LIMIT pictures pending */
 #define FC_LIMIT   4u
@@ -327,6 +328,14 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                g_ar ? (unsigned)g_ar->codec0 : 0, g_aac_real, g_aac_sil, g_aac_skip);
             perf_log();
         }
+        {   /* pacing for libcicaa's video ACKs: records taken off the ring minus pictures
+               still queued in the DSP (libavc route); without a DSP count, records taken */
+            int inf = cm_inflight(g_fc_sent);
+            /* ring empty: everything put is taken -> resync the count (session start skips
+               records with rpos = wpos, a corrupt record too; a drift would hold every ACK) */
+            if (rp == wp) g_rec_taken = r->frames_in - r->frames_drop;
+            r->frames_done = g_rec_taken - (uint32_t)(inf > 0 ? inf : 0);
+        }
         if (rp == wp) {
             if (waiting_idr && now - last_idr_req > 3000000u) { r->want_idr = 1; last_idr_req = now; }
             usleep(2000); continue;
@@ -455,6 +464,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         }
         __asm__ __volatile__("" ::: "memory");
         r->rpos = (rp + (uint32_t)((sizeof h + h.len + 3) & ~3u)) % r->size;
+        g_rec_taken++;
     }
     lg("LIVE end stop=%d fatal=%d frames=%lu bytes=%lu skipped=%lu rc=%d", stop_requested(), d.fatal, frames, bytes, skipped, rc);
     dsp_close();

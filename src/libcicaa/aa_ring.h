@@ -19,7 +19,8 @@ typedef struct {
     volatile uint32_t cfg_gen, cfg_len;
     volatile uint32_t frames_in, frames_drop, width, height;
     uint8_t cfg[RING_CFGMAX];         /* avcC */
-    uint32_t pad[8];
+    volatile uint32_t frames_done;    /* reader: pictures taken off the ring and decoded (or skipped) */
+    uint32_t pad[7];
 } ring_hdr;
 typedef struct { uint32_t kind, len, idr, pad; uint64_t pts_us; } ring_rec; /* + len bytes, 4-aligned */
 #define RING_BYTES (sizeof(ring_hdr)+RING_DATA)
