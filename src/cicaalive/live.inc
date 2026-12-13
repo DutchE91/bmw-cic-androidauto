@@ -16,7 +16,9 @@ static unsigned long g_dspclk_used, g_dspclk_fallback;
 static int g_vonly = 1;                /* "vonly": no audio track; the DSP clock starts on video alone */
 static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet) */
 #define VONLY_WAIT_US 3000000u     /* no clock by then: silent audio track as before (fallback) */
-static int g_flowctl = 1;              /* "flowctl": wait while libavc has > FC_LIMIT pictures pending */
+#define LAG_MAX_US 250000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
+static unsigned long g_lag_drops;
+static int g_flowctl = 1;             /* "flowctl": wait while libavc has > FC_LIMIT pictures pending */
 #define FC_LIMIT   4u
 #define FC_WAIT_US 400000u         /* longer: catch up (resync) instead of waiting more */
 static unsigned long g_fc_waits, g_fc_wait_max_us, g_fc_catchups, g_fc_sent;
@@ -331,6 +333,15 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         memcpy(&h, rbuf + rp, sizeof h);
         if (h.kind == REC_WRAP) { r->rpos = 0; continue; }
         if (h.kind != REC_FRAME || h.len > r->size / 2) { lg("ring corrupt kind=%u len=%u; resync", (unsigned)h.kind, (unsigned)h.len); r->rpos = r->wpos; waiting_idr = 1; continue; }
+        /* LAG cap: the libavc route decodes ~19-25 pictures/s, the phone sends 30 (car log
+           2026-12-13: 1523 sent vs ~2400 in over 77 s) -> the queue and the lag grow without end.
+           A picture older than LAG_MAX_US since it arrived: drop up to the next IDR, ask for one. */
+        if (have_hdr && !waiting_idr && frames && !h.idr && now > h.pts_us && now - h.pts_us > LAG_MAX_US) {
+            waiting_idr = 1; g_lag_drops++;
+            if (now - last_idr_req > 500000u) { r->want_idr = 1; last_idr_req = now; }
+            if (g_lag_drops <= 10 || !(g_lag_drops % 50u))
+                lg("LAG picture %u ms old -> skip to the next IDR (%lu)", (unsigned)((now - h.pts_us) / 1000u), g_lag_drops);
+        }
         if (!have_hdr || (waiting_idr && !h.idr)) skipped++;
         else {
             uint32_t pts = (g_clk && h.pts_us > g_clk_us) ? (uint32_t)(h.pts_us - g_clk_us) + vlead : 0;
