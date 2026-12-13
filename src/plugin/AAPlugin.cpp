@@ -769,20 +769,27 @@ static int menu_find_layer() {
     return -1;
 }
 /* HmiMain show-list hook (the CarPlay port's cicplay_l1_hmi_shows): the import slot of
- * lmgrShowDisplayables in HmiMain's modules (GOT, found through _r_debug) points to hmi_show.
- * While AA video is up (g_menu_hidden), every list HmiMain shows on display 0 is replaced by
+ * lmgrShowDisplayables in HmiMain's modules (found through _r_debug) points to hmi_show.
+ * While AA video is up (g_menu_hidden) every list HmiMain shows on display 0 is replaced by
  * ours before it reaches the layer manager: no HMI re-compose of L1 on a menu animation, no
- * striped flash, no 500 ms re-assert. While the camera guard sees HmiMain's own camera /
- * PDC video (g_cam_view) its lists go through untouched (cid 28 is ours otherwise). Our list: the cicaalive own layer when it is up
- * (/dev/shmem/aap.owncid), else l1_cid(). hmihook.off disables it. */
+ * striped flash. Camera / PDC (g_cam_view): HmiMain's lists go through untouched.
+ * Car 2026-12-13: the first version read the target of EVERY relocation of every module
+ * (loader and libc too) and HmiMain died in that scan. Now, like the port: only import
+ * relocations (R_SH_GLOB_DAT / R_SH_JMP_SLOT) whose symbol NAME is lmgrShowDisplayables,
+ * nothing else is read; the page is made writable first; one log line per module. */
 extern "C" {
-struct aap_lm { unsigned long l_addr; char* l_name; void* l_ld; struct aap_lm* l_next; struct aap_lm* l_prev; };
+struct aap_lm { unsigned long l_addr; char* l_name; long* l_ld; struct aap_lm* l_next; struct aap_lm* l_prev; };
 struct aap_rdebug { int r_version; struct aap_lm* r_map; };
 extern struct aap_rdebug _r_debug;
+int mprotect(const void*, unsigned int, int);
 }
 static LmgrShow g_hmi_real = 0;
-static int g_hmi_hooked = 0, g_hmi_hook_tried = 0;
-static unsigned long g_hmi_shows = 0, g_hmi_subst = 0;
+static int g_hmi_hook_tried = 0;
+static unsigned long g_hmi_subst = 0;
+static int str_has(const char* s, const char* t) {
+    for (; s && *s; s++) { const char *a = s, *b = t; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
+    return 0;
+}
 static int our_cid() {
     int f = open("/dev/shmem/aap.owncid", 0);
     if (f >= 0) { char b[8]; int n = read(f, b, sizeof b - 1); close(f);
@@ -791,51 +798,56 @@ static int our_cid() {
     return l1_cid();
 }
 static int hmi_show(int* cids, int n, int disp) {
-    g_hmi_shows++;
     if (!g_hmi_real) return -1;
     if (!g_menu_hidden || g_cam_view || disp != 0 || !cids || n <= 0) return g_hmi_real(cids, n, disp);
     int ours[1] = {our_cid()};
-    if (g_hmi_subst++ < 10 || !(g_hmi_subst % 50)) { alog_val("HMI hook: HmiMain list replaced, first cid", cids[0]); alog_val("HMI hook: our cid", ours[0]); alog_val("HMI hook: replaced", (int)g_hmi_subst); }
+    if (g_hmi_subst++ < 10 || !(g_hmi_subst % 50)) { alog_val("HMI hook: HmiMain list replaced, its first cid", cids[0]); alog_val("HMI hook: replaced", (int)g_hmi_subst); }
     return g_hmi_real(ours, 1, disp);
 }
-static int has_sub(const char* s, const char* t) {
-    for (; s && *s; s++) { const char *a = s, *b = t; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
-    return 0;
-}
-static unsigned long dyn_ptr(unsigned long base, unsigned long v) { return v < base ? v + base : v; }
 static void hmi_hook_install() {
     if (g_hmi_hook_tried) return;
     g_hmi_hook_tried = 1;
-    if (access(AAP_DIR "/hmihook.off", 0) == 0) { alog("HMI hook off (hmihook.off)"); return; }
     LmgrShow real = lmgr_show_fn();
     if (!real) { alog("HMI hook: lmgrShowDisplayables not found"); return; }
     g_hmi_real = real;
     int slots = 0, mods = 0;
-    for (struct aap_lm* m = _r_debug.r_map; m && mods < 256; m = m->l_next, mods++) {
-        if (!m->l_ld) continue;
-        if (m->l_name && (has_sub(m->l_name, "AAPlugin") || has_sub(m->l_name, "libcicaa") || has_sub(m->l_name, "srvlayermanager_client"))) continue;
-        unsigned long rela = 0, relasz = 0, rel = 0, relsz = 0, jmp = 0, jmpsz = 0, pltrel = 7;
-        for (long* d = (long*)m->l_ld; d[0] != 0; d += 2) {
+    for (struct aap_lm* m = _r_debug.r_map; m && mods < 128; m = m->l_next, mods++) {
+        const char* nm = m->l_name ? m->l_name : "";
+        if (!m->l_ld || str_has(nm, "ldqnx") || str_has(nm, "libc.so") || str_has(nm, "AAPlugin")
+            || str_has(nm, "libcicaa") || str_has(nm, "srvlayermanager_client")) continue;
+        alog(*nm ? nm : "HMI hook: module (main)");
+        unsigned long symtab = 0, strtab = 0, rela = 0, relasz = 0, jmp = 0, jmpsz = 0, pltrel = 7;
+        for (long* d = m->l_ld; d[0] != 0; d += 2) {
+            unsigned long v = (unsigned long)d[1];
+            if (v && v < m->l_addr) v += m->l_addr;   /* unrelocated d_ptr: base-relative */
             switch (d[0]) {
-            case 7: rela = dyn_ptr(m->l_addr, (unsigned long)d[1]); break;
+            case 6: symtab = v; break;
+            case 5: strtab = v; break;
+            case 7: rela = v; break;
             case 8: relasz = (unsigned long)d[1]; break;
-            case 17: rel = dyn_ptr(m->l_addr, (unsigned long)d[1]); break;
-            case 18: relsz = (unsigned long)d[1]; break;
-            case 23: jmp = dyn_ptr(m->l_addr, (unsigned long)d[1]); break;
+            case 23: jmp = v; break;
             case 2: jmpsz = (unsigned long)d[1]; break;
             case 20: pltrel = (unsigned long)d[1]; break;
             }
         }
-        struct { unsigned long t, sz, ent; } tab[3] = { {rela, relasz, 12}, {rel, relsz, 8}, {jmp, jmpsz, pltrel == 17 ? 8UL : 12UL} };
-        for (int k = 0; k < 3; k++) {
-            if (!tab[k].t || !tab[k].sz || tab[k].sz > 0x200000) continue;
-            for (unsigned long o = 0; o + tab[k].ent <= tab[k].sz; o += tab[k].ent) {
-                void** slot = (void**)(m->l_addr + *(unsigned long*)(tab[k].t + o));
-                if (*slot == (void*)real) { *slot = (void*)hmi_show; slots++; alog(m->l_name ? m->l_name : "(main)"); }
+        if (!symtab || !strtab || pltrel != 7) continue;   /* SH: RELA only */
+        unsigned long tabs[2][2] = { {rela, relasz}, {jmp, jmpsz} };
+        for (int k = 0; k < 2; k++) {
+            if (!tabs[k][0] || !tabs[k][1] || tabs[k][1] > 0x100000) continue;
+            for (unsigned long o = 0; o + 12 <= tabs[k][1]; o += 12) {
+                unsigned long* r = (unsigned long*)(tabs[k][0] + o);   /* r_offset, r_info, r_addend */
+                unsigned type = (unsigned)(r[1] & 0xff), sym = (unsigned)(r[1] >> 8);
+                if ((type != 0xa3 && type != 0xa4) || !sym) continue;   /* R_SH_GLOB_DAT, R_SH_JMP_SLOT */
+                const char* sn = (const char*)(strtab + *(unsigned long*)(symtab + 16UL * sym));
+                if (!str_eq(sn, "lmgrShowDisplayables")) continue;
+                void** slot = (void**)(m->l_addr + r[0]);
+                unsigned long pg = (unsigned long)slot & ~0xfffUL;
+                mprotect((void*)pg, 0x1000, 0x300);                    /* PROT_READ | PROT_WRITE */
+                *slot = (void*)hmi_show; slots++;
+                alog_val("HMI hook: slot redirected, reloc type", (int)type);
             }
         }
     }
-    g_hmi_hooked = slots > 0;
     alog_val("HMI hook: modules", mods); alog_val("HMI hook: import slots redirected", slots);
 }
 static void menu_hide_for_video() {
