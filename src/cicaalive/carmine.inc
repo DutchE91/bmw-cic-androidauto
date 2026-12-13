@@ -476,7 +476,7 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         cm.on = 1;
         cm.avc = 1;
         cpr.on = access(AAP_DIR "/cpr.on", F_OK) == 0;
-        lg(cpr.on ? "CARMINE step B on, CPR route (CarPlay port's DSP decoder)" : "CARMINE step B on, libavc on the DSP");
+        lg(cpr.on ? "CARMINE step B on, CPR route (CarPlay port's DSP decoder)" : "CARMINE step B on, libavc on the DSP  *** NOT the CarPlay decoder (no cpr.on) ***");
         g_libavc_route = 1;
         if (cm_init()) { lg("CARMINE init failed: step A picture only"); cm.on = 0; return; }
         for (i = 0; i < cm.nbuf; i++)                /* black, UYVY */
