@@ -70,6 +70,10 @@ static void own_init(void)
     own_collect();
     for (i = 0; i < 3; i++) { own.update(OWN_CID); own_collect(); }   /* every buffer of the flip chain zeroed */
     own.ok = 1;
+    {   /* the plugin's HmiMain list hook shows this cid instead of HmiMain's lists */
+        int f = open("/dev/shmem/aap.owncid", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (f >= 0) { char b[12]; int n = snprintf(b, sizeof b, "%d\n", OWN_CID); write(f, b, (size_t)n); close(f); }
+    }
     lg("OWN cid %d registered, %d surface(s)", OWN_CID, own.nsf);
 }
 
@@ -89,6 +93,7 @@ static void own_end(void)
 {
     int i;
     if (!own.ok) return;
+    unlink("/dev/shmem/aap.owncid");   /* before 256: the plugin's hook must not put 302 back */
     { int hmi = 256; own.show(&hmi, 1, 0); }   /* never leave the screen on our empty layer */
     for (i = 0; i < own.nsf; i++) gf_surface_free(own.sf[i]);
     lg("OWN cid %d unregistered rc %d, shows %lu", OWN_CID, own.unreg(OWN_CID), own.shows);

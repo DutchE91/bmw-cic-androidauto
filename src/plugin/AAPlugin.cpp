@@ -761,7 +761,78 @@ static int menu_find_layer() {
     }
     return -1;
 }
+/* HmiMain show-list hook (the CarPlay port's cicplay_l1_hmi_shows): the import slot of
+ * lmgrShowDisplayables in HmiMain's modules (GOT, found through _r_debug) points to hmi_show.
+ * While AA video is up (g_menu_hidden), every list HmiMain shows on display 0 is replaced by
+ * ours before it reaches the layer manager: no HMI re-compose of L1 on a menu animation, no
+ * striped flash, no 500 ms re-assert. While the camera guard sees HmiMain's own camera /
+ * PDC video (g_cam_view) its lists go through untouched (cid 28 is ours otherwise). Our list: the cicaalive own layer when it is up
+ * (/dev/shmem/aap.owncid), else l1_cid(). hmihook.off disables it. */
+extern "C" {
+struct aap_lm { unsigned long l_addr; char* l_name; void* l_ld; struct aap_lm* l_next; struct aap_lm* l_prev; };
+struct aap_rdebug { int r_version; struct aap_lm* r_map; };
+extern struct aap_rdebug _r_debug;
+}
+static LmgrShow g_hmi_real = 0;
+static int g_hmi_hooked = 0, g_hmi_hook_tried = 0;
+static unsigned long g_hmi_shows = 0, g_hmi_subst = 0;
+static int our_cid() {
+    int f = open("/dev/shmem/aap.owncid", 0);
+    if (f >= 0) { char b[8]; int n = read(f, b, sizeof b - 1); close(f);
+        int v = 0, i = 0; while (i < n && b[i] >= '0' && b[i] <= '9') v = v * 10 + (b[i++] - '0');
+        if (i && v > 0 && v < 0x1000) return v; }
+    return l1_cid();
+}
+static int hmi_show(int* cids, int n, int disp) {
+    g_hmi_shows++;
+    if (!g_hmi_real) return -1;
+    if (!g_menu_hidden || g_cam_view || disp != 0 || !cids || n <= 0) return g_hmi_real(cids, n, disp);
+    int ours[1] = {our_cid()};
+    if (g_hmi_subst++ < 10 || !(g_hmi_subst % 50)) { alog_val("HMI hook: HmiMain list replaced, first cid", cids[0]); alog_val("HMI hook: our cid", ours[0]); alog_val("HMI hook: replaced", (int)g_hmi_subst); }
+    return g_hmi_real(ours, 1, disp);
+}
+static int has_sub(const char* s, const char* t) {
+    for (; s && *s; s++) { const char *a = s, *b = t; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
+    return 0;
+}
+static unsigned long dyn_ptr(unsigned long base, unsigned long v) { return v < base ? v + base : v; }
+static void hmi_hook_install() {
+    if (g_hmi_hook_tried) return;
+    g_hmi_hook_tried = 1;
+    if (access(AAP_DIR "/hmihook.off", 0) == 0) { alog("HMI hook off (hmihook.off)"); return; }
+    LmgrShow real = lmgr_show_fn();
+    if (!real) { alog("HMI hook: lmgrShowDisplayables not found"); return; }
+    g_hmi_real = real;
+    int slots = 0, mods = 0;
+    for (struct aap_lm* m = _r_debug.r_map; m && mods < 256; m = m->l_next, mods++) {
+        if (!m->l_ld) continue;
+        if (m->l_name && (has_sub(m->l_name, "AAPlugin") || has_sub(m->l_name, "libcicaa") || has_sub(m->l_name, "srvlayermanager_client"))) continue;
+        unsigned long rela = 0, relasz = 0, rel = 0, relsz = 0, jmp = 0, jmpsz = 0, pltrel = 7;
+        for (long* d = (long*)m->l_ld; d[0] != 0; d += 2) {
+            switch (d[0]) {
+            case 7: rela = dyn_ptr(m->l_addr, (unsigned long)d[1]); break;
+            case 8: relasz = (unsigned long)d[1]; break;
+            case 17: rel = dyn_ptr(m->l_addr, (unsigned long)d[1]); break;
+            case 18: relsz = (unsigned long)d[1]; break;
+            case 23: jmp = dyn_ptr(m->l_addr, (unsigned long)d[1]); break;
+            case 2: jmpsz = (unsigned long)d[1]; break;
+            case 20: pltrel = (unsigned long)d[1]; break;
+            }
+        }
+        struct { unsigned long t, sz, ent; } tab[3] = { {rela, relasz, 12}, {rel, relsz, 8}, {jmp, jmpsz, pltrel == 17 ? 8UL : 12UL} };
+        for (int k = 0; k < 3; k++) {
+            if (!tab[k].t || !tab[k].sz || tab[k].sz > 0x200000) continue;
+            for (unsigned long o = 0; o + tab[k].ent <= tab[k].sz; o += tab[k].ent) {
+                void** slot = (void**)(m->l_addr + *(unsigned long*)(tab[k].t + o));
+                if (*slot == (void*)real) { *slot = (void*)hmi_show; slots++; alog(m->l_name ? m->l_name : "(main)"); }
+            }
+        }
+    }
+    g_hmi_hooked = slots > 0;
+    alog_val("HMI hook: modules", mods); alog_val("HMI hook: import slots redirected", slots);
+}
 static void menu_hide_for_video() {
+    hmi_hook_install();
     g_menu_hidden = 1; g_menu_idx = -1; g_menu_hold_on = 0;
     if (g_iba_mgr) {
         int i = menu_find_layer();

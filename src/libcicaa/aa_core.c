@@ -393,10 +393,27 @@ static void send_sensor_events(aa_t *a)
 static unsigned g_vack_pend; static long g_vack_since; static unsigned long g_vack_held, g_vack_forced;
 static long mono_ms_core(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 static int vack_busy(void) { int b = av_native_backlog(); return b >= VACK_MAX; }
+/* maxfps (the CarPlay port's CPLSET/maxfps.txt, 25): no video ACK sooner than 1000/maxfps ms
+   after the last one, so the phone's encoder runs at an even rate the DSP keeps up with.
+   AAP_DIR/maxfps.txt overrides (5..60, 0 = off). */
+#define VACK_MAXFPS_FILE "/mnt/hbdebug/aap/maxfps.txt"
+static long g_vack_last; static int g_vack_gap = -1;
+static int vack_gap(aa_t *a)
+{
+    if (g_vack_gap < 0) {
+        int fps = 25; FILE *f = fopen(VACK_MAXFPS_FILE, "r");
+        if (f) { int v; if (fscanf(f, "%d", &v) == 1 && (v == 0 || (v >= 5 && v <= 60))) fps = v; fclose(f); }
+        g_vack_gap = fps ? 1000 / fps : 0;
+        a->lg("VACK maxfps %d (gap %d ms), DSP backlog limit %d", fps, g_vack_gap, VACK_MAX);
+    }
+    return g_vack_gap;
+}
+static int vack_early(aa_t *a) { return g_vack_last && mono_ms_core() - g_vack_last < vack_gap(a); }
 static int vack_send(aa_t *a)
 {
     pb_t ack; memset(&ack, 0, sizeof ack);
     pb_u(&ack, 1, (unsigned long)a->vsession); pb_u(&ack, 2, 1);
+    g_vack_last = mono_ms_core();
     return send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n) ? -1 : 0;
 }
 /* from the main loop (every <= 20 ms): release held ACKs once the DSP caught up */
@@ -405,7 +422,7 @@ static void vack_poll(aa_t *a)
     int forced;
     if (!g_vack_pend) return;
     forced = mono_ms_core() - g_vack_since >= VACK_HOLD_MS;
-    if (!forced && vack_busy()) return;
+    if (!forced && (vack_busy() || vack_early(a))) return;
     if (forced && g_vack_forced++ % 50 == 0) a->lg("VACK held %d ms, sent anyway (forced %lu, held %lu)", VACK_HOLD_MS, g_vack_forced, g_vack_held);
     while (g_vack_pend) { g_vack_pend--; if (vack_send(a)) break; }
 }
@@ -442,7 +459,7 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
        max_unacked 1 the phone sends the next picture only after our ACK, and its encoder
        drops what it cannot send. So the ACK waits while the DSP has VACK_MAX or more
        pictures queued (no queue, no lag), at most VACK_HOLD_MS (the phone must not time out). */
-    if (vack_busy()) { if (!g_vack_pend++) g_vack_since = mono_ms_core(); ++g_vack_held; }
+    if (vack_busy() || vack_early(a)) { if (!g_vack_pend++) g_vack_since = mono_ms_core(); ++g_vack_held; }
     else if (vack_send(a)) return -1;
     /* v47 LIVE1: reader (cicaalive) attached late -> force a fresh IDR by
        toggling video focus native(2) -> projected(1). */

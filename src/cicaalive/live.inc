@@ -19,6 +19,25 @@ static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet
 #define LAG_MAX_US 400000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
 #define LAG_GRACE_US 5000000u       /* not within 5 s of the last IDR (new decoder session settles) */
 static unsigned long g_lag_drops;
+static unsigned long g_lag_jumps, g_lag_jump_pics;
+/* PACE-style catch-up (the CarPlay port's "jumps"): the newest IDR already queued in the ring
+   between rp and wp, so a late reader jumps to it at once instead of waiting a phone round
+   trip for a new one. Returns its offset, or (uint32_t)-1; *skip = records before it. */
+static uint32_t ring_newest_idr(const unsigned char *rbuf, uint32_t size, uint32_t rp, uint32_t wp, uint32_t *skip)
+{
+    uint32_t best = (uint32_t)-1, n = 0, guard = 0; ring_rec h;
+    *skip = 0;
+    while (rp != wp && guard++ < 4096) {
+        if (size - rp < sizeof h) { rp = 0; continue; }
+        memcpy(&h, rbuf + rp, sizeof h);
+        if (h.kind == REC_WRAP) { rp = 0; continue; }
+        if (h.kind != REC_FRAME || h.len > size / 2) break;
+        if (h.idr && n) { best = rp; *skip = n; }
+        n++;
+        rp = (rp + (uint32_t)((sizeof h + h.len + 3) & ~3u)) % size;
+    }
+    return best;
+}
 static uint32_t g_rec_taken;        /* ring records consumed (frames_in counts the same) */
 static uint64_t g_lag_idr_us;
 static int g_flowctl = 1;             /* "flowctl": wait while libavc has > FC_LIMIT pictures pending */
@@ -359,6 +378,14 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         if (h.idr) g_lag_idr_us = now;
         if (have_hdr && !waiting_idr && frames && !h.idr && now > h.pts_us && now - h.pts_us > LAG_MAX_US
             && now - g_lag_idr_us > LAG_GRACE_US) {
+            uint32_t skip, at = ring_newest_idr(rbuf, r->size, rp, wp, &skip);
+            if (at != (uint32_t)-1) {
+                r->rpos = at; g_rec_taken += skip; g_lag_jumps++; g_lag_jump_pics += skip;
+                if (g_lag_jumps <= 10 || !(g_lag_jumps % 50u))
+                    lg("LAG picture %u ms old -> jump %u pictures to the queued IDR (jumps %lu, pictures %lu)",
+                       (unsigned)((now - h.pts_us) / 1000u), (unsigned)skip, g_lag_jumps, g_lag_jump_pics);
+                continue;
+            }
             waiting_idr = 1; g_lag_drops++;
             if (now - last_idr_req > LAG_GRACE_US) { r->want_idr = 1; last_idr_req = now; }
             if (g_lag_drops <= 10 || !(g_lag_drops % 50u))
