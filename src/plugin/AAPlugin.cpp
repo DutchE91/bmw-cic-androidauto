@@ -776,12 +776,11 @@ static int menu_find_layer() {
  * Car 2026-12-13: the first version read the target of EVERY relocation of every module
  * (loader and libc too) and HmiMain died in that scan. Now, like the port: only import
  * relocations (R_SH_GLOB_DAT / R_SH_JMP_SLOT) whose symbol NAME is lmgrShowDisplayables,
- * nothing else is read; the page is made writable first; one log line per module. */
+ * patched only when the slot already holds the client's function; one log line per module. */
 extern "C" {
 struct aap_lm { unsigned long l_addr; char* l_name; long* l_ld; struct aap_lm* l_next; struct aap_lm* l_prev; };
 struct aap_rdebug { int r_version; struct aap_lm* r_map; };
 extern struct aap_rdebug _r_debug;
-int mprotect(const void*, unsigned int, int);
 }
 static LmgrShow g_hmi_real = 0;
 static int g_hmi_hook_tried = 0;
@@ -841,8 +840,9 @@ static void hmi_hook_install() {
                 const char* sn = (const char*)(strtab + *(unsigned long*)(symtab + 16UL * sym));
                 if (!str_eq(sn, "lmgrShowDisplayables")) continue;
                 void** slot = (void**)(m->l_addr + r[0]);
-                unsigned long pg = (unsigned long)slot & ~0xfffUL;
-                mprotect((void*)pg, 0x1000, 0x300);                    /* PROT_READ | PROT_WRITE */
+                /* as the port: patch only a slot that already holds the client's function
+                   (resolved); no mprotect (the GOT is writable data) */
+                if (*slot != (void*)real) { alog_val("HMI hook: slot not resolved to the client, not patched, type", (int)type); continue; }
                 *slot = (void*)hmi_show; slots++;
                 alog_val("HMI hook: slot redirected, reloc type", (int)type);
             }
