@@ -266,13 +266,24 @@ static void *cm_thread(void *u)
        is a layer handle. Car run 6: capture left bound -> it rewrote L1DA, black picture.
        Now unbound with the display-0/layer--1 stand-in + gf_vcap_update (cm_take);
        AAP_DIR/vcapoff.on keeps it bound. */
+    {   /* Stripe flashes (car 2026-12-13): HmiMain rewrites L1DA/L1M (its own buffer, other
+           format) while it animates menus; until the re-assert below the screen shows that
+           memory as video. HmiMain runs above default priority, so a default-priority poll
+           is late exactly then. Poll from a high priority (it sleeps almost always). */
+        struct sched_param sp; int pol, pr = 30;
+        FILE *pf = fopen(AAP_DIR "/flipprio.txt", "r");
+        if (pf) { if (fscanf(pf, "%d", &pr) != 1 || pr < 10 || pr > 60) pr = 30; fclose(pf); }
+        pthread_getschedparam(pthread_self(), &pol, &sp);
+        sp.sched_priority = pr;
+        lg("CARMINE flip thread priority %d: rc %d", pr, pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp));
+    }
     if (access(AAP_DIR "/vcapoff.on", F_OK) == 0) lg("CARMINE capture left bound (vcapoff.on)");
     else if (!cm.vcap && gf_vcap_attach(&cm.vcap, cm.dev, 0, 0) != 0) { cm.vcap = 0; lg("CARMINE gf_vcap_attach failed (capture stays bound)"); }
     else lg("CARMINE capture attached in the flip thread (%p), L1 layer %p", (void *)cm.vcap, (void *)cm.l1);
     while (!cm.quit) {
         int cam = access(AAP_CAM_FLAG, F_OK) == 0 || access(AAP_PARK_FLAG, F_OK) == 0;   /* camera view, or AA hidden (fast switch) */
         uint32_t magic = stv[0], session = stv[4], seq = stv[2], buf = stv[3];
-        usleep(2000); t += 2;
+        usleep(1000); t += 1;
         /* camera / PDC (or AA parked) first: L1 and the capture go back even while the DSP is
            between sessions, the status block not valid yet */
         if (cam) { cam_gone_ms = 0; cm_give("camera"); continue; }
