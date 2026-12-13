@@ -21,6 +21,7 @@ typedef struct _gf_dev *gf_dev_t;
 typedef struct _gf_display *gf_display_t;
 typedef struct _gf_surface *gf_surface_t;
 typedef struct _gf_vcap *gf_vcap_t;
+typedef struct _gf_layer *gf_layer_t;
 #pragma pack(1)
 typedef struct { unsigned ndisplays, flags; const char *description; unsigned vendor_id, device_id;
                  int index; long reserved[3]; } gf_dev_info_t;
@@ -38,7 +39,15 @@ extern void gf_surface_free(gf_surface_t);
 extern gf_surface_info_t *gf_surface_get_info(gf_surface_t, gf_surface_info_t *);
 extern int gf_vcap_attach(gf_vcap_t *, gf_dev_t, int, unsigned);
 extern void gf_vcap_detach(gf_vcap_t);
-extern int gf_vcap_bind_to_layer(gf_vcap_t, int);
+/* The second argument is a layer handle, not an index: passing -1 made libgf read 0xffffffff
+   (car run 5). The capture is unbound with a layer whose display index is 0 and whose layer
+   index is -1, then applied with gf_vcap_update (same as the CarPlay port's libcicplay). */
+extern int gf_vcap_bind_to_layer(gf_vcap_t, gf_layer_t);
+extern int gf_vcap_update(gf_vcap_t, unsigned);
+extern int gf_layer_attach(gf_layer_t *, gf_display_t, unsigned, unsigned);
+#define CM_GF_LAYER_PASSIVE 1u
+static struct { char pad[48]; int display; } cm_nodisp = { {0}, 0 };
+static struct { void *disp; int layer; } cm_nolayer = { &cm_nodisp, -1 }, cm_l1stand = { &cm_nodisp, 1 };
 
 #define CM_W        1280u             /* buffer width (px): the picture goes at its left */
 #define CM_H        480u
@@ -59,7 +68,8 @@ static struct {
     volatile uint32_t *regs;
     int pci; void *pdev;
     uint64_t vram_cpu, vram_bus;
-    gf_dev_t dev; gf_vcap_t vcap;
+    gf_dev_t dev; gf_vcap_t vcap; gf_display_t disp; gf_layer_t l1; int unbound;
+    unsigned long reasserts, unbind_fail, bindback_fail;
     uint32_t last_l1da; unsigned l1da_foreign;
     gf_surface_t surf[4];
     gf_surface_info_t si[4];
@@ -85,11 +95,17 @@ static void cm_latch(void)
     for (i = 0; i < 50 && (cm_rd(CM_DCM2) & 1u); i++) usleep(1000);
 }
 
+#include "cpr.inc"
+
 static void cm_take(void)
 {
     if (cm.taken) return;
-    lg("CARMINE take: capture unbind (vcap %p)", (void *)cm.vcap);
-    if (cm.vcap && gf_vcap_bind_to_layer(cm.vcap, -1) != 0) lg("CARMINE capture unbind refused");
+    if (cm.vcap && !cm.unbound) {
+        int rb = gf_vcap_bind_to_layer(cm.vcap, (gf_layer_t)(void *)&cm_nolayer);
+        int ru = gf_vcap_update(cm.vcap, 0);
+        lg("CARMINE take: capture unbind (display 0, layer -1): bind rc %d, update rc %d", rb, ru);
+        if (ru == 0) cm.unbound = 1; else cm.unbind_fail++;
+    }
     lg("CARMINE take: registers");
     cm.saved_l1m = cm_rd(CM_L1M); cm.saved_l1da = cm_rd(CM_L1DA); cm.saved_l1da2 = cm_rd(CM_L1DA2);
     cm_wr(CM_L1M, CM_L1M_L1C | (cm.si[0].stride / 64u) << 16);
@@ -98,12 +114,27 @@ static void cm_take(void)
        (unsigned)cm.saved_l1da, (unsigned)cm_rd(CM_L1EM));
 }
 
+/* Capture back on L1: the layer handle attached at init, else the layer-index-1 stand-in. */
+static void cm_bind_back(const char *why)
+{
+    int t, rb = -1, ru = -1;
+    if (!cm.vcap || !cm.unbound) return;
+    for (t = 0; t < 3; t++) {
+        rb = gf_vcap_bind_to_layer(cm.vcap, cm.l1 ? cm.l1 : (gf_layer_t)(void *)&cm_l1stand);
+        ru = gf_vcap_update(cm.vcap, 0);
+        if (ru == 0) break;
+        usleep(20000);
+    }
+    if (ru == 0) cm.unbound = 0; else cm.bindback_fail++;
+    lg("CARMINE capture bound back (%s): bind rc %d, update rc %d%s", why, rb, ru, ru ? " - NOT BOUND" : "");
+}
+
 static void cm_give(const char *why)
 {
     if (!cm.taken) return;
     cm_wr(CM_L1M, cm.saved_l1m); cm_wr(CM_L1DA, cm.saved_l1da); cm_wr(CM_L1DA2, cm.saved_l1da2);
     cm_latch();
-    if (cm.vcap && gf_vcap_bind_to_layer(cm.vcap, 1) != 0) lg("CARMINE capture bind back refused");
+    cm_bind_back(why);
     cm.taken = 0; cm.gives++;
     lg("CARMINE L1 given back (%s)", why);
 }
@@ -211,8 +242,11 @@ static int cm_inflight(unsigned long sent)
     long d;
     if (!cm.ready || !cm.avc || !cm.si[3].vaddr) return -1;
     stv = (volatile uint32_t *)cm.si[3].vaddr;
-    if (stv[0] != 0x53524141u || stv[4] != cm.session || (int32_t)stv[20] < 2) { fc.have = 0; return -1; }
-    calls = stv[31];
+    if (cpr.on) { if (cpr_decoded(&calls)) { fc.have = 0; return -1; } }
+    else {
+        if (stv[0] != 0x53524141u || stv[4] != cm.session || (int32_t)stv[20] < 2) { fc.have = 0; return -1; }
+        calls = stv[31];
+    }
     if (!fc.have || fc.session != cm.session) {
         fc.have = 1; fc.session = cm.session; fc.base_calls = calls; fc.base_sent = sent;
         return 0;
@@ -228,17 +262,43 @@ static void *cm_thread(void *u)
     uint32_t last_seq = 0, cam_gone_ms = 0, last_log = 0, t = 0;
     int have_pic = 0;
     (void)u;
-    /* car run 5 (2026-12-11): gf_vcap_bind_to_layer(vcap, -1) SIGSEGVs (fault 0xffffffff),
-       also from this thread. Capture stays bound unless AAP_DIR/vcap.on exists; L1DA is
-       written again at every flip and a foreign write is logged. */
-    if (access(AAP_DIR "/vcap.on", F_OK) == 0) {
-        if (!cm.vcap && gf_vcap_attach(&cm.vcap, cm.dev, 0, 0) != 0) { cm.vcap = 0; lg("CARMINE gf_vcap_attach failed (capture stays bound)"); }
-        else lg("CARMINE capture attached in the flip thread (%p)", (void *)cm.vcap);
-    } else lg("CARMINE capture left bound (no vcap.on)");
+    /* car run 5 (2026-12-11): gf_vcap_bind_to_layer(vcap, -1) SIGSEGVed: the second argument
+       is a layer handle. Car run 6: capture left bound -> it rewrote L1DA, black picture.
+       Now unbound with the display-0/layer--1 stand-in + gf_vcap_update (cm_take);
+       AAP_DIR/vcapoff.on keeps it bound. */
+    if (access(AAP_DIR "/vcapoff.on", F_OK) == 0) lg("CARMINE capture left bound (vcapoff.on)");
+    else if (!cm.vcap && gf_vcap_attach(&cm.vcap, cm.dev, 0, 0) != 0) { cm.vcap = 0; lg("CARMINE gf_vcap_attach failed (capture stays bound)"); }
+    else lg("CARMINE capture attached in the flip thread (%p), L1 layer %p", (void *)cm.vcap, (void *)cm.l1);
     while (!cm.quit) {
         int cam = access(AAP_CAM_FLAG, F_OK) == 0 || access(AAP_PARK_FLAG, F_OK) == 0;   /* camera view, or AA hidden (fast switch) */
         uint32_t magic = stv[0], session = stv[4], seq = stv[2], buf = stv[3];
         usleep(2000); t += 2;
+        /* camera / PDC (or AA parked) first: L1 and the capture go back even while the DSP is
+           between sessions, the status block not valid yet */
+        if (cam) { cam_gone_ms = 0; cm_give("camera"); continue; }
+        if (cpr.on) {
+            int b;
+            if (cm.taken && cm.flips && (cm_rd(CM_L1DA) != cm.last_l1da || !(cm_rd(CM_L1M) & CM_L1M_L1C))) {
+                if (cm.reasserts++ < 10 || !(cm.reasserts % 500))
+                    lg("CARMINE re-assert %lu: L1DA %08x L1M %08x (ours %08x)", cm.reasserts,
+                       (unsigned)cm_rd(CM_L1DA), (unsigned)cm_rd(CM_L1M), (unsigned)cm.last_l1da);
+                cm_wr(CM_L1M, CM_L1M_L1C | (cm.si[0].stride / 64u) << 16);
+                cm_wr(CM_L1DA, cm.last_l1da); cm_wr(CM_L1DA2, cm.last_l1da);
+                cm_latch();
+            }
+            if (!cam_gone_ms) cam_gone_ms = t ? t : 1;
+            if (t - last_log >= 5000u && cpr.mbx) {
+                volatile uint32_t *d = cpr.mbx + 16;
+                last_log = t;
+                lg("CPR st magic %08x session %08x/%08x cfg %u/%u done %u ack %u buf %u ver %u decoded %u | flips %lu jumps %lu taken %d",
+                   (unsigned)d[0], (unsigned)d[10], (unsigned)cpr.session, (unsigned)d[11], (unsigned)cpr.cfg_seq,
+                   (unsigned)d[1], (unsigned)cpr.ack, (unsigned)d[2], (unsigned)d[15], (unsigned)d[28], cm.flips, cpr.jumps, cm.taken);
+            }
+            if ((b = cpr_poll()) < 0) continue;
+            buf = (uint32_t)b;
+            if (!have_pic) { have_pic = 1; lg("CARMINE first picture from the DSP (CPR, buffer %u)", (unsigned)buf); }
+            goto flip;
+        }
         if (magic != 0x53524141u || session != cm.session) continue;
         ck_poll(stv);
         if (t - last_log >= 5000u) {
@@ -254,17 +314,29 @@ static void *cm_thread(void *u)
                    (unsigned)stv[30], (unsigned)stv[27], (unsigned)stv[28], (unsigned)stv[29],
                    (unsigned)(stv[1] >= 3 ? stv[40] : 0), (unsigned)(stv[1] >= 3 ? stv[41] : 0));
         }
-        if (cam) { cam_gone_ms = 0; cm_give("camera"); continue; }
         if (!cam_gone_ms) cam_gone_ms = t ? t : 1;
-        if (seq == last_seq || buf >= cm.nbuf) continue;
+        if (cm.taken && cm.flips && (cm_rd(CM_L1DA) != cm.last_l1da || !(cm_rd(CM_L1M) & CM_L1M_L1C))) {
+            /* someone else (capture, HmiMain's layer code) wrote L1DA or switched L1 off -> ours again */
+            if (cm.reasserts++ < 10 || !(cm.reasserts % 500))
+                lg("CARMINE re-assert %lu: L1DA %08x L1M %08x (ours %08x)", cm.reasserts,
+                   (unsigned)cm_rd(CM_L1DA), (unsigned)cm_rd(CM_L1M), (unsigned)cm.last_l1da);
+            cm_wr(CM_L1M, CM_L1M_L1C | (cm.si[0].stride / 64u) << 16);
+            cm_wr(CM_L1DA, cm.last_l1da); cm_wr(CM_L1DA2, cm.last_l1da);
+            cm_latch();
+        }
+        if (seq == last_seq || buf >= cm.nbuf) {
+            continue;
+        }
         if (!have_pic) { have_pic = 1; lg("CARMINE first picture from the DSP (seq %u)", (unsigned)seq); }
         last_seq = seq;
+flip:
         if (!cm.taken) {
             if (t - cam_gone_ms < 1500u && cm.gives) continue;   /* after the camera: wait 1.5 s */
             cm_take();
         }
         if (cm.flips && cm_rd(CM_L1DA) != cm.last_l1da && cm.l1da_foreign++ < 5)
             lg("CARMINE L1DA %08x written by someone else (ours %08x)", (unsigned)cm_rd(CM_L1DA), (unsigned)cm.last_l1da);
+        if (!(cm_rd(CM_L1M) & CM_L1M_L1C)) cm_wr(CM_L1M, CM_L1M_L1C | (cm.si[0].stride / 64u) << 16);
         cm_wr(CM_L1DA, cm.off[buf]); cm_wr(CM_L1DA2, cm.off[buf]);
         cm.last_l1da = cm.off[buf];
         cm_latch();
@@ -272,11 +344,20 @@ static void *cm_thread(void *u)
         cm.flips++;
     }
     cm_give("session end");
-    if (cm.vcap) { gf_vcap_detach(cm.vcap); cm.vcap = 0; }
+    lg("CARMINE end: re-asserts %lu, unbind failures %lu, bind-back failures %lu", cm.reasserts, cm.unbind_fail, cm.bindback_fail);
+    if (cm.vcap && !cm.unbound) { gf_vcap_detach(cm.vcap); cm.vcap = 0; }
     return 0;
 }
 
 /* once per process: PCI, registers, gf surfaces */
+/* fault handler / exit: registers and capture back so the CIC does not stay black */
+static void cm_emergency(void)
+{
+    if (!cm.regs) return;
+    if (cm.taken) { cm_wr(CM_L1M, cm.saved_l1m); cm_wr(CM_L1DA, cm.saved_l1da); cm_wr(CM_L1DA2, cm.saved_l1da2); cm_wr(CM_DCM2, cm_rd(CM_DCM2) | 3u); cm.taken = 0; }
+    if (cm.vcap && cm.unbound) { gf_vcap_bind_to_layer(cm.vcap, cm.l1 ? cm.l1 : (gf_layer_t)(void *)&cm_l1stand); gf_vcap_update(cm.vcap, 0); cm.unbound = 0; }
+}
+
 static int cm_init(void)
 {
     struct pci_dev_info inf;
@@ -295,6 +376,10 @@ static int cm_init(void)
     if (cm.regs == MAP_FAILED) { cm.regs = 0; lg("CARMINE register map failed"); return -1; }
     if (gf_dev_attach(&cm.dev, (const char *)0, &di) != 0) { lg("CARMINE gf_dev_attach failed"); return -1; }
     if (gf_display_attach(&disp, cm.dev, 0, &dpi) != 0) { lg("CARMINE gf_display_attach failed"); return -1; }
+    cm.disp = disp;
+    { int rc = gf_layer_attach(&cm.l1, disp, 1, CM_GF_LAYER_PASSIVE);
+      if (rc) { cm.l1 = 0; lg("CARMINE gf_layer_attach(L1, passive) rc %d: bind back uses the index stand-in", rc); }
+      else lg("CARMINE L1 layer attached (passive) %p", (void *)cm.l1); }
     if ((cm_rd(CM_HDP) & 0xfff) + 1 != dpi.xres) {
         lg("CARMINE HDP %u != display %u: not display 0's registers, off", (unsigned)(cm_rd(CM_HDP) & 0xfff) + 1, dpi.xres);
         return -1;
@@ -374,7 +459,9 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         tried = 1;
         cm.on = 1;
         cm.avc = 1;
-        lg("CARMINE step B on, libavc on the DSP");
+        cpr.on = access(AAP_DIR "/cpr.on", F_OK) == 0;
+        lg(cpr.on ? "CARMINE step B on, CPR route (CarPlay port's DSP decoder)" : "CARMINE step B on, libavc on the DSP");
+        g_libavc_route = 1;
         if (cm_init()) { lg("CARMINE init failed: step A picture only"); cm.on = 0; return; }
         for (i = 0; i < cm.nbuf; i++)                /* black, UYVY */
             for (y = 0; y < CM_H; y++) {
@@ -391,7 +478,10 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
     if (ck.n) ck_window_log("session end");
     memset(&ck, 0, sizeof ck);             /* clock tracker: new session */
     cm.session = (uint32_t)now_us() | 1u;
-    {   /* config SEI ("AAB1" 12 x " %08x"), with avc also the SPS/PPS SEI */
+    if (cpr.on) {
+        cm.sei_n = cpr_session(cm.sei, sizeof cm.sei, avcc, avcc_n);
+        if (!cm.sei_n) lg("CPR session failed: no picture");
+    } else {   /* config SEI ("AAB1" 12 x " %08x"), with avc also the SPS/PPS SEI */
         char txt2[300], sps[300];
         uint32_t v[12], k, n2 = cm.avc ? cm_sps_pps_txt(sps, sizeof sps, avcc, avcc_n) : 0;
         if (cm.avc && !n2) lg("CARMINE SPS/PPS do not fit the SEI (avcC %u bytes): BMW decoder", (unsigned)avcc_n);
@@ -418,8 +508,12 @@ static void cm_stop(void)
     pthread_join(cm.th, 0);
     lg("CARMINE end: flips %lu, taken %lu, given back %lu", cm.flips, cm.takes, cm.gives);
     for (i = 0; i < 4; i++) if (cm.surf[i]) gf_surface_free(cm.surf[i]);
+    cm_emergency();
+    if (cm.vcap) { gf_vcap_detach(cm.vcap); cm.vcap = 0; }
     if (cm.dev) gf_dev_detach(cm.dev);
+    cm.dev = 0;
     if (cm.regs) munmap_device_memory((void *)cm.regs, 0x1000);
+    cm.regs = 0;
     if (cm.pdev) pci_detach_device(cm.pdev);
     if (cm.pci != -1) pci_detach(cm.pci);
     cm.ready = 0;

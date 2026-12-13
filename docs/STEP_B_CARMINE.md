@@ -496,3 +496,14 @@ buffer), 4x4 diagonal intra modes, chroma DC, 8x8 transform/intra (High), CAVLC/
   DSP session and libavc keep running. Coming back: layer 26 on, park flag removed,
   cicaalive takes L1 at the next picture. AA exit / session end stops everything as before.
 - Plugin log: "hide only (fast switch)", "fast switch: AA hidden / shown again".
+
+### Car run 6 (2026-12-12): capture left bound -> black; fix from the CarPlay port's method
+- No crash, L1 taken, libavc 40 pictures, but `L1DA ... written by someone else` ~5/s: the
+  bound capture flips L1 back to its own buffers -> black. Then `buffer return TIMEOUT`, end.
+- gf_vcap_bind_to_layer's second argument is a layer handle (libgf read 0xffffffff from -1).
+  Unbind now: bind to a stand-in layer {display struct with index 0 at +48, layer -1}, then
+  gf_vcap_update(vcap, 0). Bind back: L1 from gf_layer_attach(disp, 1, passive) (stand-in
+  {display 0, layer 1} if that fails) + gf_vcap_update, 3 tries.
+- Between pictures L1M.L1C / L1DA are re-asserted if someone else wrote them (logged).
+- Fault/SIGTERM/exit: registers and capture put back (cm_emergency). vcapoff.on keeps the
+  capture bound (old behaviour).

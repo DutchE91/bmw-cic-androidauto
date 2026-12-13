@@ -172,8 +172,29 @@ dump() {   # dump SRC NAME PCT LABEL: copy to the stick once, keep an existing c
  flush
 }
 # Step B DSP block (inert until cicaalive sends its config SEI at each AA session).
+# CPR route (AAP/cpldsp/ on the stick): the CarPlay port's DSP decoder blob, linked by its own
+# dspload (blob path /mnt/hbdebug/aap/h264blob.bin); cicaalive then speaks its host-block
+# contract (cpr.inc). Otherwise our aargb block.
+CPLD="$PAY/cpldsp"; CV=/tmp/aap_cpldspload; DSPP=
+if [ -f "$CPLD/dspload" ] && cp "$CPLD/dspload" "$CV" && chmod 755 "$CV"; then
+ # The stock path may be linked (RAM) to the image in use (ours or an older one): their dspload
+ # only knows the stock image and its own blob record, so unlink first (car run 10: it saw our
+ # aargb image, "unknown DSP image size 2896756", and picked the C13 blob).
+ "$V" off
+ SB="$CPLD/h264blob.bin"
+ "$CV" image 2363004 && SB="$CPLD/h264blob_2363004.bin"
+ echo "CPR_BLOB_FILE $SB"
+ if [ -f "$SB" ] && "$CV" blob "$SB"; then
+  inst "$SB" "$DIR/h264blob.bin" 644 || rm -f "$DIR/h264blob.bin"
+  "$CV" patch /tmp/aap_dsp.bin; RC=$?
+  # their image keeps the BMW size limits (720 px, 46 MBs): AA is 800 wide -> our word patches
+  [ "$RC" = 0 ] && { "$V" words /tmp/aap_dsp.bin || RC=7; }
+  if [ "$RC" = 0 ]; then DSPP=cpr; : > "$DIR/cpr.on"; echo "CPR_DSP_PATCHED"
+  else echo "CPR_DSP_PATCH_FAILED rc=$RC: our aargb block instead"; rm -f "$DIR/h264blob.bin" "$DIR/cpr.on"; fi
+ else echo "CPR_BLOB_BAD: our aargb block instead"; rm -f "$DIR/cpr.on"; fi
+else rm -f "$DIR/cpr.on" "$DIR/h264blob.bin"; fi
 AARGB=; [ -f "$PAY/aargb.bin" ] && AARGB="$PAY/aargb.bin"
-if ! "$V" patch /tmp/aap_dsp.bin $AARGB; then
+if [ -z "$DSPP" ] && ! "$V" patch /tmp/aap_dsp.bin $AARGB; then
  echo DSP_PATCH_FAILED_UNKNOWN_DSP_IMAGE
  prog "46 COPYING DSP IMAGE TO USB"
  dump /mnt/EFS_RO/DSP/DM642/dvd_dm642.bin dvd_dm642.bin 46 "COPYING DSP IMAGE"

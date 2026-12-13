@@ -210,7 +210,7 @@ static ring_hdr *ring_open(void)
 /* one DSP session with format g_fmt. 0 normal end, 1 error, 2 audio format refused (try next) */
 static int live_once(ring_hdr *r, uint32_t vlead)
 {
-    uint32_t cfg_gen = 0; int have_hdr = 0, waiting_idr = 1, rc = 0, prefilled = 0, dbg_low = 0, fc_skip = 0;
+    uint32_t cfg_gen = 0; int have_hdr = 0, waiting_idr = 1, rc = 0, prefilled = 0, dbg_low = 0, fc_skip = 0, vid_only = 0;
     uint64_t alead = 300000u, last_idr_req = 0, last_stat = 0; unsigned long frames = 0, bytes = 0, skipped = 0;
     unsigned char *rbuf = (unsigned char *)(r + 1);
     pid_t parent = getppid();
@@ -258,7 +258,10 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             unsigned char lvl[4] = {10, 0, 0, 0};
             dbg_low = 1; send_cmd("SetDbgLvl(10)", 0x82, lvl, 4);
         }
-        if (g_clk && prefilled) {          /* audio at real-time rate, lead alead */
+        /* video-only libavc run (vid_only): no audio header was ever sent, so no audio frames
+           either. Car log 2026-12-12: silent AAC sent here anyway stalled each loop ~7 s
+           (frames 57 -> 60 in 20 s while the phone kept sending) and the picture froze. */
+        if (g_clk && prefilled && !vid_only) {          /* audio at real-time rate, lead alead */
             int na = 0;
             while (g_apts < (now - g_clk_us) + alead && na < 40) {
                 /* v57b: no real AU yet -> wait while DSP still has >80 ms queued (no silence holes / drift) */
@@ -318,7 +321,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (frames == 0) { if (prop(121, 3, 0) || prop(9, 0, 0x8fa5) || prop(14, 0, 0)) { rc = 1; break; } }
             else if (g_vmode == 1 && g_clk) { if (prop(121, 3, 0)) { rc = 1; break; } }          /* free-run: no PTS */
             else if (prop(121, 3, 0) || prop(14, 0, g_vmode == 2 && g_clk ? 0xffffffffu : pts)) { rc = 1; break; }
-            if (cm.ready && cm.sei_n && (h.idr || now - cm_sei_us > 2000000u)) {   /* step B config: every IDR, else every 2 s */
+            if (cm.ready && cm.sei_n && (h.idr || (!cpr.on && now - cm_sei_us > 2000000u))) {   /* CPR: before every IDR only */   /* step B config: every IDR, else every 2 s */
                 cm_sei_us = now;
                 if (video_data(cm.sei, cm.sei_n)) { rc = 1; break; }
             }
@@ -366,7 +369,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             } else if (!g_clk && !prefilled && g_vonly && cm.ready && cm.avc) {
                 /* libavc + L1 shows every picture as soon as it is decoded: the BMW clock is not
                    needed (car run 3: it never starts on video alone). No silent track, no wait. */
-                prefilled = 1; g_clk_us = now_us(); g_clk = 1;
+                prefilled = 1; vid_only = 1; g_clk_us = now_us(); g_clk = 1;
                 lg("VONLY no DSP clock after %u ms: libavc route, going on without it (no audio track)",
                    (unsigned)((g_clk_us - g_vonly_idr_us) / 1000u));
             } else if (!g_clk && !prefilled) {

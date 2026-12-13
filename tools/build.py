@@ -151,7 +151,7 @@ def build_cicaalive(t, b):
     gfs.mkdir(exist_ok=True)
     gf = stub_lib(t, gfs, 'libgf.so.1', {   # step B (carmine.inc)
         'gf_dev_attach', 'gf_dev_detach', 'gf_display_attach', 'gf_surface_create', 'gf_surface_free',
-        'gf_surface_get_info', 'gf_vcap_attach', 'gf_vcap_detach', 'gf_vcap_bind_to_layer'})
+        'gf_surface_get_info', 'gf_vcap_attach', 'gf_vcap_detach', 'gf_vcap_bind_to_layer', 'gf_vcap_update', 'gf_layer_attach'})
     o = b / 'cicaalive.o'
     t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-std=gnu99', '-D_QNX_SOURCE', '-Os', '-Wall',
                               '-I' + str(SRC / 'libcicaa'), '-I' + str(SRC / 'common'),
@@ -352,6 +352,13 @@ def main():
         print(f'  {name:14s} {path.stat().st_size:8d} bytes')
     for name in ('AAPlugin.xml', 'AAPlugin.manifest'):
         shutil.copyfile(SRC / 'plugin' / name, pay / name)
+    # CPR route: the CarPlay port's DSP decoder (third_party/cpl, with its author's permission)
+    cpl = ROOT / 'third_party' / 'cpl'
+    if (cpl / 'dspload').exists():
+        (pay / 'cpldsp').mkdir()
+        for name in ('dspload', 'h264blob.bin', 'h264blob_2363004.bin', 'README.md'):
+            shutil.copyfile(cpl / name, pay / 'cpldsp' / name)
+        print('  cpldsp/        CarPlay port DSP blob + dspload (CPR route)')
     script = (ROOT / 'installer/copie_scr.plain.sh').read_text().replace('@VERSION@', ver)
     script = script.replace('\r\n', '\n').encode()
     (usb / 'copie_scr.sh').write_bytes(transform(script))

@@ -249,6 +249,37 @@ static int patch(const char *out, const char *aargb)
     return 0;
 }
 
+/* "words FILE": our firmware word patches (width 720 -> 800, SPS 46 -> 51 MBs, no frame drop,
+ * error log level) on an image patched by someone else (the CPR route: the CarPlay port's
+ * dspload added its blob behind the boot table, so the size is not the stock one). The image
+ * is found by its words: every word of one table must hold the old or the new value. */
+static int words_file(const char *path)
+{
+    unsigned char *img; long n; int fd, i, k;
+    fd = open(path, O_RDWR);
+    if (fd < 0) { printf("WORDS open %s err=%d\n", path, errno); return 1; }
+    n = lseek(fd, 0, SEEK_END); lseek(fd, 0, SEEK_SET);
+    if (n <= 0x200000L || n > 0x400000L || !(img = malloc(n))) { printf("WORDS size %ld\n", n); close(fd); return 1; }
+    if (read_full(fd, img, n) != n) { printf("WORDS read failed err=%d\n", errno); close(fd); free(img); return 1; }
+    for (k = 0; k < N(kImage); k++) {
+        for (i = 0; i < kImage[k].n; i++) {
+            const struct Word *p = &kImage[k].w[i];
+            unsigned w;
+            if (p->off + 4 > n) break;
+            w = be32(img + p->off);
+            if (w != p->old_w && w != p->new_w) break;
+        }
+        if (i == kImage[k].n) break;
+    }
+    if (k == N(kImage)) { printf("WORDS no known image in %s (%ld bytes)\n", path, n); close(fd); free(img); return 1; }
+    for (i = 0; i < kImage[k].n; i++) put_be32(img + kImage[k].w[i].off, kImage[k].w[i].new_w);
+    lseek(fd, 0, SEEK_SET);
+    if (write_full(fd, img, n) != n) { printf("WORDS write failed err=%d\n", errno); close(fd); free(img); return 1; }
+    fsync(fd); close(fd); free(img);
+    printf("WORDS_OK %s image %s: width 800, SPS 51 MBs, no late-frame drop\n", path, kImage[k].name);
+    return 0;
+}
+
 static int linked(const char *img)
 {
     char b[256]; int n = readlink(ORIG, b, sizeof b - 1);
@@ -264,6 +295,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(mode, "verify") && argc > 3) return same(argv[2], argv[3]);
     if (!strcmp(mode, "patch") && argc > 2) return patch(argv[2], argc > 3 ? argv[3] : NULL);
+    if (!strcmp(mode, "words") && argc > 2) return words_file(argv[2]);
     if (!strcmp(mode, "linked") && argc > 2) return linked(argv[2]);
     if (!strcmp(mode, "on") && argc > 2) {
         struct stat a, b;
@@ -283,6 +315,6 @@ int main(int argc, char **argv)
         printf("SYSREBOOT in 3 s\n"); sync(); sleep(3); sync();
         return sysmgr_reboot();
     }
-    printf("usage: dspload patch|on|off|linked|verify|sysreboot ...\n");
+    printf("usage: dspload patch|words|on|off|linked|verify|sysreboot ...\n");
     return 1;
 }
