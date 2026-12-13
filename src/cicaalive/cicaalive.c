@@ -26,6 +26,12 @@
 #include "aa_ring.h"
 #include "aap_paths.h"
 #include "aac_sil.h"
+#include <devctl.h>
+#include <sys/procfs.h>
+
+/* PERF (perf.on, default on with logs): DSP load seen in its debug lines, host CPU */
+static volatile int g_dsp_load = -1, g_dsp_load_max = -1;
+static volatile unsigned long g_dsp_load_n;
 
 /* libdspipc.so (car /lib/libdspipc.so), prototypes from decompile */
 /* v48e: real call site libdspipc 0x3388..0x339a: cb(r4=channel, r5=size, r6=data, r7=user);
@@ -214,6 +220,13 @@ static void mq_drain(void)
         for (i = 0x10; i < n; i++)
             if (b[i] >= 32 && b[i] < 127) txt[k++] = (char)b[i]; else if (k && txt[k-1] != ' ') txt[k++] = ' ';
         txt[k] = 0;
+        {   /* PERF: DSP load from the debug line prefix "nnn:sss.mmm:(NNN%)" */
+            const char *q = strstr(txt, ":(");
+            if (q && q[2] >= '0' && q[2] <= '9') {
+                int v = atoi(q + 2);
+                if (v >= 0 && v <= 100) { g_dsp_load = v; if (v > g_dsp_load_max) g_dsp_load_max = v; g_dsp_load_n++; }
+            }
+        }
         if (!g_clk && (strstr(txt, "StartRefClk") || strstr(txt, "AVPipeReady"))) {
             g_clk_us = now_us(); g_clk = 1; lg("CLOCK STARTED (DSP pipe ready) -> live PTS");
         }
