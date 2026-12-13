@@ -167,8 +167,7 @@ static int alog(const char* s) {
     int f = open(AAP_LOGDIR "/plugin.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (f < 0) return 1;
     {   /* time stamp (monotonic, s.ms): leaving AA took ~10 s, which step? */
-        struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-        unsigned long ms = (unsigned long)t.tv_sec * 1000UL + (unsigned long)(t.tv_nsec / 1000000L);
+        unsigned long ms = (unsigned long)mono_ms();
         char p[24]; int k = 0; char d[12]; int m = 0; unsigned long s0 = ms / 1000UL;
         do { d[m++] = (char)('0' + s0 % 10); s0 /= 10; } while (s0);
         while (m) p[k++] = d[--m];
