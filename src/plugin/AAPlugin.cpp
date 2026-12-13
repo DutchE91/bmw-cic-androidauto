@@ -275,7 +275,7 @@ static volatile int g_live_user = 0;      /* user wants AA on screen */
 static volatile int g_focus_left = 0;     /* AA display was left by a focus loss (MENU, PDC...) */
 /* Camera guard (issues 47, 31): HmiMain's own video (reverse camera / PDC view) on the sink. */
 static int g_cam_view = 0, g_cam_resume = 0;
-static long g_cam_gone_ms = 0, g_focus_hold_ms = 0;
+static long g_cam_gone_ms = 0;
 static void auto_request(int command);
 static volatile int g_park_want = 0;
 static void park_tick(bmw::PluginApp* app);
@@ -360,7 +360,7 @@ static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
            undone by "focus back", so it is done here at once (this handler runs on the HMI
            thread, as park_tick does). Reverse camera: cam_tick() still takes over. */
         if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) {
-            g_focus_hold_ms = 0; g_live_user = 0; g_focus_left = 1; g_park_want = 1;
+            g_live_user = 0; g_focus_left = 1; g_park_want = 1;
             alog("focus lost -> AA hidden at once");
             park_tick(0);              /* park branch does not use app */
         }
@@ -905,7 +905,6 @@ static void cam_tick() {
         g_cam_view = 1; g_cam_gone_ms = 0;
         { int f = open(AAP_CAM_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }   /* step B: cicaalive gives L1 back */
         alog_val("camera guard: view on screen, sink source", cur);
-        if (g_focus_hold_ms) { g_focus_hold_ms = 0; alog("camera guard: held focus event dropped"); }
         menu_restore();
         if (g_iba_layer && g_iba_mgr) ((SetAlpha)(*(unsigned long**)g_iba_mgr)[14])(g_iba_mgr, 26, g_iba_alpha);
     } else if (g_cam_view && cur >= 0 && (cur == 0 || cur == 8)) {
@@ -920,10 +919,6 @@ static void cam_tick() {
             alog("camera guard: video source not given back -> display closed and started again");
             g_live_user = 0; g_cam_resume = 1;
         }
-    }
-    if (g_focus_hold_ms && !g_cam_view && (unsigned long)(now - g_focus_hold_ms) >= 1500UL) {
-        g_focus_hold_ms = 0;
-        if (g_live_disp) { g_live_user = 0; g_focus_left = 1; alog("focus lost -> leave AA display"); }
     }
     /* g_cam_resume: aa_poll_thread starts the display again once the close has finished */
 }
@@ -1445,11 +1440,9 @@ static void auto_tick(bmw::PluginApp* app) {
     park_tick(app);
     geometry_hold(app);
     pthread_mutex_lock(g_auto_mtx);
-    /* Also keep ticking while a focus loss is held or the camera view is on: cam_tick()
-       applies the one and watches the other. Car test: once the display was running the
-       ticks stopped, the held MENU focus loss was never applied and AA stayed black until
-       the session ended. */
-    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || g_focus_hold_ms || g_cam_view || g_park_want != g_parked || g_park_drop);
+    /* Also keep ticking while the camera view is on (cam_tick() watches it) and while a
+       park / unpark is pending. MENU parks in the focus handler itself (key_dispatch). */
+    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || g_cam_view || g_park_want != g_parked || g_park_drop);
     pthread_mutex_unlock(g_auto_mtx);
 }
 static void* auto_worker(void*) {
@@ -1571,12 +1564,6 @@ static void* aa_poll_thread(void*) {
         int proj = g_aa_proj ? g_aa_proj() : 1;
         if (g_cam_resume && !live_req && !g_live_disp && !g_iba_layer && !g_iba_source_changed && !g_iba.owns_resources()) {
             g_cam_resume = 0; g_live_user = 1; g_focus_left = 0; alog("camera guard: AA display started again");
-        }
-        /* Safety net for the held MENU focus loss: if no HMI tick applied it within 3 s
-           (cam_tick() normally does at 1.5 s), leave the AA display from here. */
-        if (g_focus_hold_ms && !g_cam_view && (unsigned long)(mono_ms() - g_focus_hold_ms) >= 3000UL) {
-            g_focus_hold_ms = 0;
-            if (g_live_disp) { g_live_user = 0; g_focus_left = 1; alog("focus lost -> leave AA display (poll thread)"); }
         }
         int want = g_live_user && proj;
         if (want && live_req && g_park_want) {                 /* fast switch: back */
