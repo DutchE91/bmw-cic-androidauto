@@ -104,6 +104,11 @@ static uint32_t cpr_pps_extend(const uint8_t *pps, uint32_t n, uint8_t *o, uint3
     if (w.bad) return 0;
     n = 1 + w.pos / 8;
     for (i = 2; i < n; i++) if (o[i] <= 3 && !o[i - 1] && !o[i - 2]) return 0;   /* would need emulation bytes */
+    /* Car 2026-12-13: still libavc 0x204 / XDM 0x400 (INSUFFICIENTDATA) on the 5-byte PPS while
+       the 17-byte SPS passes: the decoder reads ahead past a tiny NAL. Zero bytes after the
+       stop bit (no more rbsp data, H.264 7.4.1) make the NAL CPR_PPS_MIN long. */
+#define CPR_PPS_MIN 16u
+    while (n < CPR_PPS_MIN && n < room) o[n++] = 0;
     (void)z;
     return n;
 }
