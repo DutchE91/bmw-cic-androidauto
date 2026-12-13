@@ -19,6 +19,7 @@ static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet
 #define LAG_MAX_US 400000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
 #define LAG_GRACE_US 5000000u       /* not within 5 s of the last IDR (new decoder session settles) */
 static unsigned long g_lag_drops;
+static uint64_t g_vid_last_us; static int g_vid_nudged;   /* last picture sent, pipeline flush SEI sent */
 static unsigned long g_lag_jumps, g_lag_jump_pics;
 /* PACE-style catch-up (the CarPlay port's "jumps"): the newest IDR already queued in the ring
    between rp and wp, so a late reader jumps to it at once instead of waiting a phone round
@@ -362,6 +363,12 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         }
         if (rp == wp) {
             if (waiting_idr && now - last_idr_req > 3000000u) { r->want_idr = 1; last_idr_req = now; }
+            /* the DSP sends each picture while it decodes the next one (aargb pipeline): when
+               the phone pauses (still screen), a config SEI makes it send the last one now */
+            if (g_vid_last_us && !g_vid_nudged && now - g_vid_last_us > 40000u && cm.ready && cm.sei_n && !cpr.on) {
+                g_vid_nudged = 1;
+                if (video_data(cm.sei, cm.sei_n) || pkt_flush()) { rc = 1; break; }
+            }
             usleep(2000); continue;
         }
         if (r->size - rp < sizeof h) { r->rpos = 0; continue; }
@@ -507,6 +514,7 @@ sent:
                 }
             }
             waiting_idr = 0; frames++; bytes += h.len;
+            g_vid_last_us = now; g_vid_nudged = 0;
             if (fc_skip) { fc_skip = 0; waiting_idr = 1; }   /* flow control catch-up: P frames skipped until the IDR */
         }
         __asm__ __volatile__("" ::: "memory");

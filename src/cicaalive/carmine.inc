@@ -520,6 +520,9 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         v[9] = cm.nbuf > 2 ? (uint32_t)(cm.vram_bus + cm.off[2]) : 0; v[10] = (n2 ? 1u : 0u)     /* libavc only with SPS/PPS */
                 | 2u;   /* kernels in L2: always */
         v[11] = cm.si[0].stride;
+        if (lr.ok && (lr.w != cm.w || lr.h != cm.h)) {   /* displayable at the picture size: rows contiguous */
+            if (lr_register(cm.w, cm.h)) { lg("LR back to %ux%u", CM_W, CM_H); lr_register(CM_W, CM_H); }
+        }
         if (lr.ok) {   /* layer route: the displayable's buffers, back buffer first, ARGB */
             lr_session_order();
             v[5] = (uint32_t)lr.n;

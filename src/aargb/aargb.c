@@ -20,6 +20,7 @@
  * only code (divisions, memcpy/memset), no data (B14 belongs to the BMW image).
  */
 #include <stdint.h>
+#include <string.h>
 #include "aavc_dsp.h"
 #include "aargb_conv.h"
 extern uint8_t aa_l2_size[];   /* aargb.cmd: bytes of .aavc_l2 */
@@ -64,8 +65,6 @@ typedef int (*LogFn)(int, const char *, ...);
 #define MAXW     1280u                     /* widest picture sent */
 #define ROWS     8u                        /* rows converted per PCI batch */
 #define SEG      0xF000u                   /* bytes per PCI master transfer */
-#pragma DATA_ALIGN(rowbuf, 128)
-static uint32_t rowbuf[MAXW / 2u * ROWS];  /* UYVY of ROWS rows */
 
 /* config from the host (SEI) */
 /* all mutable state in one block (uninitialized RAM: zeroed on the first call) */
@@ -253,73 +252,208 @@ static int32_t last_state;
 #define FULL_EVERY 64u
 static uint32_t strip_h[3][MAXSTRIPS], strip_key[3], strip_age[3];
 
-/* planes -> UYVY, ROWS rows at a time, PCI-written to the next VRAM buffer. The picture is
- * cropped to cfg.w x cfg.h, centred when the decoded picture is larger. */
-static void send_planes(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint32_t pitch,
-                        uint32_t cpitch, uint32_t fmt, uint32_t pw, uint32_t ph)
+/* ---- picture -> VRAM, overlapped with the next decode (the CarPlay port's "pool yield") ----
+ * The decoded picture N is not sent at once: it becomes "pending". While libavc decodes N+1 it
+ * calls pp_yield() once per MB row (libavc patch yield-hook); each call converts the next rows
+ * of N (UYVY or ARGB) into one of two 64 KB ping-pong buffers and starts the PCI master on the
+ * other one without waiting for it. What is left of N is finished after that decode (pp_pump
+ * with wait), then N's sequence number goes into the status block and N+1 becomes pending.
+ * N's planes stay intact meanwhile: N is the reference of N+1 (AA: 1 ref frame, no B). A
+ * non-reference N, or an IDR in the next input (libavc may then reuse N's buffer), is sent
+ * whole before that decode. Strips equal to what a buffer already holds are skipped (hash).
+ * Any width up to MAXW, any pitch: rows are contiguous in VRAM when the pitch is the row size
+ * (the layer route registers its displayable at the picture width), else one PCI run per row. */
+#define PP_STRIPS_MAX 64u
+static struct {
+    int active;                                /* a picture is pending */
+    const uint8_t *Y, *U, *V;
+    uint32_t pitch, cpitch, fmt, w, hgt, x0, y0, dst, bi, bpl;
+    uint32_t next_y;                           /* first row not converted yet */
+    struct { int ready; uint32_t y, n, total, sent; uint32_t si0, ns; uint32_t hs[PP_STRIPS_MAX]; } b[2];
+    int cur;                                   /* batch on the PCI (-1: none) */
+    int err;
+    uint32_t t_start, t_conv, t_wait, t_yield;  /* ticks of this picture */
+} pp;
+static struct { uint32_t pics, conv, wait, total, yields, sync; } pps;   /* sums for the log */
+
+static int pci_busy(void) { return (PCIMC & 7u) != 0; }
+
+/* start the next PCI run of batch k (PCI idle) */
+static void pp_kick(int k)
 {
-    uint32_t w = cfg.w, hgt = cfg.h, k, y, r, x0, y0, t0 = aavc_ticks();
-    uint32_t dst;
-    int rc = 0;
-    if (w > pw) w = pw & ~1u;
-    if (hgt > ph) hgt = ph;
-    x0 = ((pw - w) >> 1) & ~1u;
-    y0 = ((ph - hgt) >> 1) & ~1u;
-    buf_index = buf_index + 1 >= cfg.nbuf ? 0 : buf_index + 1;
-    dst = cfg.buf_bus[buf_index];
-    {
-        uint32_t key = (w << 20) ^ (hgt << 8) ^ x0 ^ (y0 << 4) ^ (fmt << 30) ^ cfg.session ^ dst;
-        uint32_t *t = strip_h[buf_index];
-        if (strip_key[buf_index] != key || ++strip_age[buf_index] >= FULL_EVERY || hgt > MAXSTRIPS * ROWS) {
-            for (k = 0; k < MAXSTRIPS; k++) t[k] = 0;
-            strip_key[buf_index] = key;
-            strip_age[buf_index] = 0;
-        }
+    uint32_t off = pp.b[k].sent, n, src, dst;
+    const uint8_t *buf = aavc_pp_buf((uint32_t)k);
+    if (cfg.dst_pitch == pp.bpl) {             /* contiguous rows: big runs */
+        n = pp.b[k].total - off; if (n > SEG) n = SEG;
+        src = (uint32_t)(buf + off); dst = pp.dst + pp.b[k].y * cfg.dst_pitch + off;
+    } else {                                   /* one row at a time */
+        uint32_t r = off / pp.bpl, in = off % pp.bpl;
+        n = pp.bpl - in; if (n > SEG) n = SEG;
+        src = (uint32_t)(buf + off); dst = pp.dst + (pp.b[k].y + r) * cfg.dst_pitch + in;
     }
-    for (y = 0; y < hgt && !rc; y += r) {
-        uint32_t *d32 = rowbuf, hsh, si = y / ROWS;
-        r = hgt - y < ROWS ? hgt - y : ROWS;
-        hsh = strip_hash(Y, U, V, pitch, cpitch, fmt, x0, y0 + y, r, w) | 1u;    /* 0 = unknown */
-        if (si < MAXSTRIPS && strip_h[buf_index][si] == hsh) { st[S_STRIPS_SAME]++; continue; }
-        {   /* UYVY: the ROWS rows in one go; ARGB (twice the bytes): ROWS / 2 rows at a time */
-            uint32_t argb = (cfg.flags & F_ARGB) != 0, bpl = w * (argb ? 4u : 2u), sub = argb ? ROWS / 2u : ROWS, k0, n;
-            for (k0 = 0; k0 < r && !rc; k0 += n) {
-                n = r - k0 < sub ? r - k0 : sub;
-                d32 = rowbuf;
-                for (k = 0; k < n; k++) {
-                    uint32_t yy = y0 + y + k0 + k, cy = fmt != 2 ? yy >> 1 : yy;
-                    if (argb) {
-                        if (fmt == 3)
-                            conv_row_argb(d32, Y + yy * pitch + x0, U + cy * cpitch + x0, U + cy * cpitch + x0 + 1, 2u, w);
-                        else
-                            conv_row_argb(d32, Y + yy * pitch + x0, U + cy * cpitch + (x0 >> 1), V + cy * cpitch + (x0 >> 1), 1u, w);
-                    } else if (fmt == 3)
-                        conv_row_sp(d32, Y + yy * pitch + x0, U + cy * cpitch + x0, w);
-                    else
-                        conv_row(d32, Y + yy * pitch + x0, U + cy * cpitch + (x0 >> 1), V + cy * cpitch + (x0 >> 1), w);
-                    d32 += bpl >> 2;
-                }
-                l2_wbinv(rowbuf, n * bpl);
-                if (cfg.dst_pitch == bpl)
-                    rc = pci_write(rowbuf, dst + (y + k0) * bpl, n * bpl);
+    DSPMA = src; PCIMA = dst; PCIMC = (n << 16) | 1u;
+    pp.b[k].sent += n;
+}
+
+/* convert the next run of changed strips of the pending picture into buffer k */
+static void pp_prepare(int k)
+{
+    uint32_t t0 = aavc_ticks(), room = AAVC_PP_BUF / (pp.bpl * ROWS), used = 0, *d32;
+    uint8_t *buf = aavc_pp_buf((uint32_t)k);
+    if (room > PP_STRIPS_MAX) room = PP_STRIPS_MAX;
+    pp.b[k].n = 0; pp.b[k].ns = 0; pp.b[k].sent = 0;
+    while (pp.next_y < pp.hgt && used < room) {
+        uint32_t y = pp.next_y, r = pp.hgt - y < ROWS ? pp.hgt - y : ROWS, si = y / ROWS, h, kk;
+        h = strip_hash(pp.Y, pp.U, pp.V, pp.pitch, pp.cpitch, pp.fmt, pp.x0, pp.y0 + y, r, pp.w) | 1u;
+        if (si < MAXSTRIPS && strip_h[pp.bi][si] == h) {   /* unchanged: ends the run */
+            st[S_STRIPS_SAME]++; pp.next_y += r;
+            if (used) break; else continue;
+        }
+        if (!used) { pp.b[k].y = y; pp.b[k].si0 = si; }
+        d32 = (uint32_t *)(buf + used * pp.bpl * ROWS);
+        for (kk = 0; kk < r; kk++) {
+            uint32_t yy = pp.y0 + y + kk, cy = pp.fmt != 2 ? yy >> 1 : yy;
+            if (cfg.flags & F_ARGB) {
+                if (pp.fmt == 3)
+                    conv_row_argb(d32, pp.Y + yy * pp.pitch + pp.x0, pp.U + cy * pp.cpitch + pp.x0, pp.U + cy * pp.cpitch + pp.x0 + 1, 2u, pp.w);
                 else
-                    for (k = 0; k < n && !rc; k++)
-                        rc = pci_write((uint8_t *)rowbuf + k * bpl, dst + (y + k0 + k) * cfg.dst_pitch, bpl);
-            }
+                    conv_row_argb(d32, pp.Y + yy * pp.pitch + pp.x0, pp.U + cy * pp.cpitch + (pp.x0 >> 1), pp.V + cy * pp.cpitch + (pp.x0 >> 1), 1u, pp.w);
+            } else if (pp.fmt == 3)
+                conv_row_sp(d32, pp.Y + yy * pp.pitch + pp.x0, pp.U + cy * pp.cpitch + pp.x0, pp.w);
+            else
+                conv_row(d32, pp.Y + yy * pp.pitch + pp.x0, pp.U + cy * pp.cpitch + (pp.x0 >> 1), pp.V + cy * pp.cpitch + (pp.x0 >> 1), pp.w);
+            d32 += pp.bpl >> 2;
         }
-        if (si < MAXSTRIPS) strip_h[buf_index][si] = rc ? 0 : hsh;
+        pp.b[k].hs[pp.b[k].ns++] = h;
+        pp.b[k].n += r; used++;
+        pp.next_y += r;
         st[S_STRIPS_SENT]++;
+        if (r < ROWS) break;                    /* last (short) strip */
     }
-    st[S_SEND_US] = (aavc_ticks() - t0) * 8u / 600u;
-    if (rc) {
-        strip_key[buf_index] = 0;              /* buffer content unknown: send it whole next time */
-        if (!st[S_PCIERR]) DLOG("AARG PCI write failed rc %d PCIIS %x dst %x", rc, st[S_PCIIS], dst);
+    pp.b[k].total = pp.b[k].n * pp.bpl;
+    if (pp.b[k].total) { l2_wbinv(buf, pp.b[k].total); pp.b[k].ready = 1; }
+    pp.t_conv += aavc_ticks() - t0;
+}
+
+/* a batch fully on the PCI and the PCI idle: its strips are now what the buffer holds */
+static void pp_batch_done(int k)
+{
+    uint32_t i;
+    for (i = 0; i < pp.b[k].ns; i++) if (pp.b[k].si0 + i < MAXSTRIPS) strip_h[pp.bi][pp.b[k].si0 + i] = pp.b[k].hs[i];
+    pp.b[k].ready = 0;
+}
+
+static void pp_finish(void)
+{
+    uint32_t total = aavc_ticks() - pp.t_start;
+    pp.active = 0;
+    if (pp.err) {
+        strip_key[pp.bi] = 0;
+        if (!st[S_PCIERR]) DLOG("AARG PCI write failed PCIIS %x dst %x", st[S_PCIIS], pp.dst);
         st[S_PCIERR]++;
         return;
     }
-    if (!st[S_SEQ]) DLOG("AARG first picture to VRAM %x (%dx%d, %d us)", dst, w, hgt, st[S_SEND_US]);
-    st[S_BUF] = buf_index;
+    st[S_SEND_US] = (pp.t_conv + pp.t_wait) * 8u / 600u;
+    if (!st[S_SEQ]) DLOG("AARG first picture to VRAM %x (%dx%d %s, %d us)", pp.dst, pp.w, pp.hgt,
+                         (cfg.flags & F_ARGB) ? "ARGB" : "UYVY", st[S_SEND_US]);
+    st[S_BUF] = pp.bi;
     st[S_SEQ]++;
+    pps.pics++; pps.conv += pp.t_conv; pps.wait += pp.t_wait; pps.total += total; pps.yields += pp.t_yield;
+    if (pps.pics >= 150u) {
+        DLOG("AARG pipe %d pics: convert %d us, PCI wait %d us, yields %d, sync %d (per picture)",
+             pps.pics, pps.conv / pps.pics * 8u / 600u, pps.wait / pps.pics * 8u / 600u,
+             pps.yields / pps.pics, pps.sync);
+        pps.pics = pps.conv = pps.wait = pps.total = pps.yields = pps.sync = 0;
+    }
+}
+
+/* advance the pending picture; wait = 1: until it is all in VRAM */
+static void pp_pump(int wait)
+{
+    while (pp.active && !pp.err) {
+        int other;
+        if (pci_busy()) {
+            if (!wait) {                          /* prepare the other buffer meanwhile */
+                other = pp.cur < 0 ? 0 : 1 - pp.cur;
+                if (!pp.b[other].ready && pp.next_y < pp.hgt) { pp_prepare(other); continue; }
+                return;
+            }
+            { uint32_t t0 = aavc_ticks(), t = 0; while (pci_busy() && ++t < 4000000u) ; pp.t_wait += aavc_ticks() - t0;
+              if (t >= 4000000u) { pp.err = 1; break; } }
+            continue;
+        }
+        st[S_PCIIS] = PCIIS;
+        if (pp.cur >= 0 && pp.b[pp.cur].sent < pp.b[pp.cur].total) { pp_kick(pp.cur); continue; }
+        if (pp.cur >= 0) { pp_batch_done(pp.cur); other = 1 - pp.cur; pp.cur = pp.b[other].ready ? other : -1; }
+        if (pp.cur < 0) {
+            if (pp.b[0].ready) pp.cur = 0;
+            else if (pp.b[1].ready) pp.cur = 1;
+        }
+        if (pp.cur >= 0) { pp_kick(pp.cur); continue; }
+        if (pp.next_y < pp.hgt) { pp_prepare(0); continue; }
+        pp_finish();                              /* all rows sent, PCI idle */
+        return;
+    }
+    if (pp.err) pp_finish();
+}
+
+static void pp_yield(void) { if (pp.active) { pp.t_yield++; pp_pump(0); } }
+static uint32_t pp_ref;                         /* the pending picture is a reference picture */
+
+/* an IDR slice in the input (AVC 4-byte lengths, Annex B or one bare NAL) */
+static int has_idr(const uint8_t *b, uint32_t n)
+{
+    uint32_t i = 0, len;
+    while (i + 4 < n) {                         /* AVC: lengths that add up to n */
+        len = (uint32_t)b[i] << 24 | (uint32_t)b[i + 1] << 16 | (uint32_t)b[i + 2] << 8 | b[i + 3];
+        if (!len || len > n - i - 4) break;
+        if ((b[i + 4] & 31u) == 5u) return 1;
+        i += 4 + len;
+        if (i == n) return 0;
+    }
+    for (i = 0; i + 3 < n; i++)                 /* Annex B */
+        if (!b[i] && !b[i + 1] && b[i + 2] == 1) { if ((b[i + 3] & 31u) == 5u) return 1; i += 2; }
+    return n && (b[0] & 31u) == 5u;             /* one bare NAL */
+}
+
+/* picture -> pending (crop to cfg.w x cfg.h, centred when the decoded picture is larger) */
+static void pp_start(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint32_t pitch,
+                     uint32_t cpitch, uint32_t fmt, uint32_t pw, uint32_t ph)
+{
+    uint32_t w = cfg.w, hgt = cfg.h, k;
+    if (pp.active) pp_pump(1);
+    if (w > pw) w = pw & ~1u;
+    if (hgt > ph) hgt = ph;
+    memset(&pp, 0, sizeof pp);
+    pp.Y = Y; pp.U = U; pp.V = V; pp.pitch = pitch; pp.cpitch = cpitch; pp.fmt = fmt;
+    pp.w = w; pp.hgt = hgt;
+    pp.x0 = ((pw - w) >> 1) & ~1u;
+    pp.y0 = ((ph - hgt) >> 1) & ~1u;
+    pp.bpl = w * ((cfg.flags & F_ARGB) ? 4u : 2u);
+    buf_index = buf_index + 1 >= cfg.nbuf ? 0 : buf_index + 1;
+    pp.bi = buf_index;
+    pp.dst = cfg.buf_bus[buf_index];
+    pp.cur = -1;
+    pp.t_start = aavc_ticks();
+    {
+        uint32_t key = (w << 20) ^ (hgt << 8) ^ pp.x0 ^ (pp.y0 << 4) ^ (fmt << 30) ^ cfg.session ^ pp.dst ^ cfg.flags;
+        uint32_t *t = strip_h[pp.bi];
+        if (strip_key[pp.bi] != key || ++strip_age[pp.bi] >= FULL_EVERY || hgt > MAXSTRIPS * ROWS) {
+            for (k = 0; k < MAXSTRIPS; k++) t[k] = 0;
+            strip_key[pp.bi] = key;
+            strip_age[pp.bi] = 0;
+        }
+    }
+    if (pp.bpl * ROWS > AAVC_PP_BUF || w > MAXW) { st[S_SKIP]++; return; }
+    pp.active = 1;
+}
+
+/* the BMW decoder path: send at once */
+static void send_planes(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint32_t pitch,
+                        uint32_t cpitch, uint32_t fmt, uint32_t pw, uint32_t ph)
+{
+    pp_start(Y, U, V, pitch, cpitch, fmt, pw, ph);
+    pp_pump(1);
 }
 
 /* picture of the BMW decoder (outBufs: 4:2:0 or 4:2:2 planes, told apart by their sizes) */
@@ -398,8 +532,12 @@ static int32_t avc_process(BufDesc *in, int32_t *inArgs, int32_t *outArgs)
     uint32_t n = (uint32_t)inArgs[1];
     int32_t r;
     if ((uint32_t)in->bufSizes[0] < n) n = (uint32_t)in->bufSizes[0];
+    aavc_yield_fn = pp_yield;
+    /* the pending picture must be sent before this decode if libavc may reuse its buffer */
+    if (pp.active && (!pp_ref || has_idr(in->bufs[0], n))) { pps.sync++; pp_pump(1); }
     r = aavc_decode(in->bufs[0], n, &pic);
-    if (r > 0 && have_cfg) send_planes(pic.y, pic.u, pic.v, pic.pitch, pic.cpitch, pic.fmt, pic.wd, pic.ht);
+    if (r > 0 && have_cfg) { pp_start(pic.y, pic.u, pic.v, pic.pitch, pic.cpitch, pic.fmt, pic.wd, pic.ht); pp_ref = pic.ref; }
+    else if (pp.active) pp_pump(1);             /* no new picture (SEI, header): send the pending one now */
     if (outArgs) { outArgs[1] = 0; outArgs[2] = (int32_t)n; outArgs[4] = 0; }
     return 0;
 }

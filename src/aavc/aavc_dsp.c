@@ -88,6 +88,7 @@ static uint32_t g_arena_peak;
 /* top of the arena, never handed to libavc: one input NAL with a start code in front
  * (the DSP's own framework hands process() bare NAL units, car run 2026-12-11) */
 #define RAW_MAX (256u * 1024u)
+#define PP_BYTES (2u * AAVC_PP_BUF)   /* aargb's PCI ping-pong buffers, below the raw-NAL area */
 static uintptr_t g_arena_top;      /* aa_arena_end - RAW_MAX, set in aavc_boot() */
 #define ARENA_TOP g_arena_top
 
@@ -125,7 +126,7 @@ void aavc_boot(void)
         memcpy((void *)c[1], c + 2, n);
         c = (const uint32_t *)((const uint8_t *)(c + 2) + ((n + 7u) & ~7u));
     }
-    { volatile uintptr_t e = (uintptr_t)aa_arena_end; g_arena_top = e - RAW_MAX; }   /* after .bss zeroing */
+    { volatile uintptr_t e = (uintptr_t)aa_arena_end; g_arena_top = e - RAW_MAX - PP_BYTES; }   /* after .bss zeroing */
     timer_start();
 }
 
@@ -297,6 +298,7 @@ static int32_t run(void *u)
 /* ---- C64x kernels in internal L2 (aargb.cmd .aavc_l2, run address in Margi's overlay
  * area). Set before the decoder is created (function pointers, aavc_arch.c). ---- */
 uint32_t aavc_l2_on;
+uint8_t *aavc_pp_buf(uint32_t i) { return (uint8_t *)(g_arena_top + RAW_MAX + i * AAVC_PP_BUF);   /* raw NALs at g_arena_top, then these two */ }
 #ifdef __TI_COMPILER_VERSION__
 extern uint8_t aa_l2_load[], aa_l2_run[], aa_l2_size[];
 #define L2_MAX 0xb760u
@@ -350,6 +352,7 @@ int32_t aavc_decode(uint8_t *s, uint32_t n, aavc_pic_t *pic)
         pic->wd = f->u4_y_wd; pic->ht = f->u4_y_ht;
         pic->pitch = f->u4_y_strd; pic->cpitch = f->u4_u_strd;
         pic->fmt = 3;
+        pic->ref = ((dec_struct_t *)g_h->pv_codec_handle)->ps_cur_slice->u1_nal_ref_idc != 0;
     }
     return r;
 }

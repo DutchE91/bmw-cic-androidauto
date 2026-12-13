@@ -29,6 +29,9 @@ typedef int (*lr_att_f)(gf_surface_t *, gf_dev_t, unsigned);
 
 static struct {
     int ok, shown;
+    lr_reg_f reg;
+    uint64_t vram_cpu; uint32_t vram_size;
+    uint32_t w, h;                      /* size registered */
     lr_i_i unreg, update;
     lr_vfb_f vfb;
     lr_show_f show;
@@ -63,9 +66,43 @@ static gf_surface_t lr_fill(int sid, gf_surface_info_t *si, int colour)
     return s;
 }
 
+/* register LR_CID at w x h and collect its flip chain; lr.ok on success */
+static int lr_register(uint32_t w, uint32_t h)
+{
+    int rc, k;
+    if (lr.w) { lr.unreg(LR_CID); for (k = 0; k < lr.nsf; k++) gf_surface_free(lr.sf[k]); lr.nsf = 0; lr.w = lr.h = 0; }
+    lr.ok = 0; lr.n = 0; lr.shown = 0;
+    if ((rc = lr.reg(LR_CID, (int)w, (int)h, 0)) != 0) { lg("LR lmgrRegisterDisplayable(%d, %ux%u) %d", LR_CID, (unsigned)w, (unsigned)h, rc); return -1; }
+    lr.w = w; lr.h = h;
+    /* walk the flip chain: each UpdateVfb makes the next buffer the back one */
+    for (k = 0; k < 2 * LR_MAXB && lr.n < LR_MAXB; k++) {
+        int v[3] = {-1, -1, -1}; gf_surface_info_t si; uint32_t off;
+        if (lr.vfb(LR_CID, v) != 0 || v[0] < 0) break;
+        if (lr_index_of(v[0]) >= 0) { if (lr.n >= 2) break; lr.update(LR_CID); continue; }
+        if (!lr_fill(v[0], &si, 1)) { lg("LR attach colour sid %d failed", v[0]); break; }
+        if (v[2] >= 0) { gf_surface_info_t sa; if (lr_fill(v[2], &sa, 0)) lg("LR alpha sid %d: %dx%d fmt 0x%x -> 0xff", v[2], sa.w, sa.h, sa.format); }
+        off = (uint32_t)(si.paddr - lr.vram_cpu);
+        lg("LR colour sid %d: %dx%d fmt 0x%x stride %u paddr 0x%llx", v[0], si.w, si.h, si.format, si.stride, (unsigned long long)si.paddr);
+        if (si.paddr < lr.vram_cpu || off + si.stride * (uint32_t)si.h > lr.vram_size || si.w < (int)w || si.stride < w * 4u) {
+            lg("LR colour sid %d not usable for the DSP (not in VRAM or not %u ARGB)", v[0], (unsigned)w);
+            lr.n = 0; break;
+        }
+        if (lr.n && si.stride != lr.stride) { lg("LR colour sid %d stride %u differs", v[0], si.stride); lr.n = 0; break; }
+        lr.stride = si.stride;
+        lr.sid[lr.n] = v[0]; lr.bus[lr.n] = (uint32_t)(cm.vram_bus + off); lr.n++;
+        if (lr.update(LR_CID) != 0) break;
+    }
+    if (lr.n < 2) { lg("LR %d usable buffer(s) at %ux%u", lr.n, (unsigned)w, (unsigned)h); lr.n = 0; return -1; }
+    lr.ok = 1;
+    lg("LR cid %d registered %ux%u: %d buffers in VRAM (bus 0x%08x 0x%08x%s), stride %u ARGB8888%s",
+       LR_CID, (unsigned)w, (unsigned)h, lr.n, (unsigned)lr.bus[0], (unsigned)lr.bus[1], lr.n > 2 ? " +1" : "",
+       (unsigned)lr.stride, lr.stride == w * 4u ? " (rows contiguous)" : " (one PCI run per row)");
+    return 0;
+}
+
 static void lr_init(uint64_t vram_cpu, uint32_t vram_size)
 {
-    void *h, *g; lr_i_v conn; lr_reg_f reg; int rc, k;
+    void *h, *g; lr_i_v conn; lr_reg_f reg; int rc;
     h = dlopen("libproject_qnxapp_collect_srvlayermanager_client.so", RTLD_NOW);
     if (!h) h = dlopen("/usr/lib/libproject_qnxapp_collect_srvlayermanager_client.so", RTLD_NOW);
     g = dlopen("libgf.so.1", RTLD_NOW);
@@ -79,29 +116,8 @@ static void lr_init(uint64_t vram_cpu, uint32_t vram_size)
     lr.attach = (lr_att_f)dlsym(g, "gf_surface_attach_by_sid");
     if (!conn || !reg || !lr.unreg || !lr.update || !lr.vfb || !lr.show || !lr.attach) { lg("LR symbols missing: L1 route"); return; }
     if ((rc = conn()) != 0) { lg("LR lmgrComponentConnect %d: L1 route", rc); return; }
-    if ((rc = reg(LR_CID, (int)CM_W, (int)CM_H, 0)) != 0) { lg("LR lmgrRegisterDisplayable(%d) %d: L1 route", LR_CID, rc); return; }
-    /* walk the flip chain: each UpdateVfb makes the next buffer the back one */
-    for (k = 0; k < 2 * LR_MAXB && lr.n < LR_MAXB; k++) {
-        int v[3] = {-1, -1, -1}; gf_surface_info_t si; uint32_t off;
-        if (lr.vfb(LR_CID, v) != 0 || v[0] < 0) break;
-        if (lr_index_of(v[0]) >= 0) { if (lr.n >= 2) break; lr.update(LR_CID); continue; }
-        if (!lr_fill(v[0], &si, 1)) { lg("LR attach colour sid %d failed", v[0]); break; }
-        if (v[2] >= 0) { gf_surface_info_t sa; if (lr_fill(v[2], &sa, 0)) lg("LR alpha sid %d: %dx%d fmt 0x%x -> 0xff", v[2], sa.w, sa.h, sa.format); }
-        off = (uint32_t)(si.paddr - vram_cpu);
-        lg("LR colour sid %d: %dx%d fmt 0x%x stride %u paddr 0x%llx", v[0], si.w, si.h, si.format, si.stride, (unsigned long long)si.paddr);
-        if (si.paddr < vram_cpu || off + si.stride * (uint32_t)si.h > vram_size || si.w < (int)CM_W || si.stride < CM_W * 4u) {
-            lg("LR colour sid %d not usable for the DSP (not in VRAM or not 1280 ARGB): L1 route", v[0]);
-            lr.n = 0; break;
-        }
-        if (lr.n && si.stride != lr.stride) { lg("LR colour sid %d stride %u differs: L1 route", v[0], si.stride); lr.n = 0; break; }
-        lr.stride = si.stride;
-        lr.sid[lr.n] = v[0]; lr.bus[lr.n] = (uint32_t)(cm.vram_bus + off); lr.n++;
-        if (lr.update(LR_CID) != 0) break;
-    }
-    if (lr.n < 2) { lg("LR %d usable buffer(s): L1 route", lr.n); lr.unreg(LR_CID); lr.n = 0; return; }
-    lr.ok = 1;
-    lg("LR cid %d registered: %d buffers in VRAM (bus 0x%08x 0x%08x%s), stride %u ARGB8888",
-       LR_CID, lr.n, (unsigned)lr.bus[0], (unsigned)lr.bus[1], lr.n > 2 ? " +1" : "", (unsigned)lr.stride);
+    lr.reg = reg; lr.vram_cpu = vram_cpu; lr.vram_size = vram_size;
+    lr_register(CM_W, CM_H);
 }
 
 /* session start: DSP buffer 0 = the current back buffer, then the flip chain order */
@@ -138,8 +154,8 @@ static void lr_picture(uint32_t b)
 static void lr_end(void)
 {
     int i;
-    if (!lr.ok) return;
+    if (!lr.w) return;
     lg("LR end: flips %lu, misses %lu, shows %lu; unregister rc %d", lr.flips, lr.misses, lr.shows, lr.unreg(LR_CID));
     for (i = 0; i < lr.nsf; i++) gf_surface_free(lr.sf[i]);
-    lr.nsf = 0; lr.ok = 0; lr.n = 0;
+    lr.nsf = 0; lr.ok = 0; lr.n = 0; lr.w = lr.h = 0;
 }

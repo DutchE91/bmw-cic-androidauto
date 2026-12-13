@@ -15,12 +15,15 @@ typedef struct {
 
 /* decoded picture, read in place: luma pitch, chroma pitch; fmt 3 = 4:2:0 semi-planar
  * (u = interleaved Cb,Cr; v = u + 1), fmt 1 = 4:2:0 planar */
-typedef struct { const uint8_t *y, *u, *v; uint32_t wd, ht, pitch, cpitch, fmt; } aavc_pic_t;
+typedef struct { const uint8_t *y, *u, *v; uint32_t wd, ht, pitch, cpitch, fmt, ref; } aavc_pic_t;   /* ref: nal_ref_idc != 0 */
 
 extern aavc_stats_t aavc_st;
 void aavc_boot(void);                                     /* once, before anything else */
 void aavc_set_sps_pps(const uint8_t *annexb, uint32_t n); /* from the host's SEI */
 int32_t aavc_decode(uint8_t *avc, uint32_t n, aavc_pic_t *pic);  /* 1 = picture; avc rewritten */
 uint32_t aavc_ticks(void);
-extern uint32_t aavc_l2_on;   /* kernels in internal L2 (set before the first decode) */
+extern uint32_t aavc_l2_on;
+#define AAVC_PP_BUF (64u * 1024u)
+uint8_t *aavc_pp_buf(uint32_t i);   /* i = 0, 1: aargb's PCI ping-pong buffers (arena top) */
+extern void (*aavc_yield_fn)(void); /* libavc calls it once per MB row (patch yield-hook) */   /* kernels in internal L2 (set before the first decode) */
 #endif
