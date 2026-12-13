@@ -277,6 +277,8 @@ static volatile int g_focus_left = 0;     /* AA display was left by a focus loss
 static int g_cam_view = 0, g_cam_resume = 0;
 static long g_cam_gone_ms = 0, g_focus_hold_ms = 0;
 static void auto_request(int command);
+static volatile int g_park_want = 0;
+static void park_tick(bmw::PluginApp* app);
 static long g_live_disp_ms = 0;
 
 /* ---------------- iDrive -> Android keycodes ---------------- */
@@ -353,9 +355,14 @@ static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
     /* MENU / leaving our page while AA is shown -> back to the car UI (AA keeps running).
        Applied 1.5 s later by cam_tick(), unless the camera view shows up meanwhile. */
     if (g_live_disp) {
-        if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL && !g_focus_hold_ms) {
-            g_focus_hold_ms = mono_ms() | 1; alog("focus lost (held 1.5 s for the camera guard)");
-            auto_request(0);           /* cam_tick() must run to apply it: wake the HMI ticks */
+        /* Car 2026-12-13: held 1.5 s, then applied by an HMI tick queued behind HmiMain's own
+           menu transition: 6.8 s from MENU to the menu. Hiding (fast switch) is cheap and
+           undone by "focus back", so it is done here at once (this handler runs on the HMI
+           thread, as park_tick does). Reverse camera: cam_tick() still takes over. */
+        if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) {
+            g_focus_hold_ms = 0; g_live_user = 0; g_focus_left = 1; g_park_want = 1;
+            alog("focus lost -> AA hidden at once");
+            park_tick(0);              /* park branch does not use app */
         }
         return;
     }
@@ -939,7 +946,7 @@ static void geo_read(short r[2][4]) {
 /* Fast switch (fastswitch.on): leaving AA only hides layer 26 and gives Carmine L1 back
  * (AAP_PARK_FLAG, cicaalive); IBA, cicaalive, the DSP session and the decoder keep running,
  * so coming back is immediate (no IBA start, no new DSP session, no IDR wait). */
-static volatile int g_park_want = 0;
+/* g_park_want: defined above (key_dispatch hides AA at once) */
 static int g_parked = 0;
 static volatile int g_park_drop = 0;     /* display being stopped while hidden: forget, never re-show */
 static void park_tick(bmw::PluginApp* app) {
