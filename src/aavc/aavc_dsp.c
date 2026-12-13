@@ -163,7 +163,17 @@ static int create(void)
     g_h = (iv_obj_t *)op.s_ivd_create_op_t.pv_handle;
     g_h->pv_fxns = (void *)ih264d_api_function;
     g_h->u4_size = sizeof(iv_obj_t);
-    return set_mode(IVD_DECODE_HEADER) ? -3 : 0;
+    if (set_mode(IVD_DECODE_HEADER)) return -3;
+    {   /* no deblocking on any picture (libavc degrade bit 1): ~20-30 % of the decode time,
+           AA's 800x480 at its bitrate shows little blocking without it */
+        ih264d_ctl_degrade_ip_t dip; ih264d_ctl_degrade_op_t dop;
+        memset(&dip, 0, sizeof dip); memset(&dop, 0, sizeof dop);
+        dip.u4_size = sizeof dip; dop.u4_size = sizeof dop;
+        dip.e_cmd = IVD_CMD_VIDEO_CTL; dip.e_sub_cmd = (IVD_CONTROL_API_COMMAND_TYPE_T)IH264D_CMD_CTL_DEGRADE;
+        dip.i4_degrade_type = 2; dip.i4_degrade_pics = 4; dip.i4_nondegrade_interval = 0;
+        if (api(&dip, &dop) != IV_SUCCESS) aavc_st.err = dop.u4_error_code;
+    }
+    return 0;
 }
 
 /* one decode call; returns 1 with a picture in g_yuv, 0 without, < 0 error */
@@ -289,7 +299,7 @@ static int32_t run(void *u)
 uint32_t aavc_l2_on;
 #ifdef __TI_COMPILER_VERSION__
 extern uint8_t aa_l2_load[], aa_l2_run[], aa_l2_size[];
-#define L2_MAX 0x5620u
+#define L2_MAX 0xb760u
 #pragma DATA_ALIGN(l2_save, 128)
 static uint8_t l2_save[L2_MAX];
 #define CREG(a) (*(volatile uint32_t *)(a))

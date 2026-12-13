@@ -13,16 +13,22 @@ MEMORY
 {
     AAHDR: o = 0x819f7000, l = 0x00000020
     AACODE: o = 0x819f7020, l = 0x00088fe0     /* up to the arena */
-    /* one of Margi's code overlay areas in internal L2 (SRAM with any CCFG: below image
-       sections at 0x30980). Our C64x kernels run there while libavc decodes, Margi's bytes
-       are saved before and put back after (aavc_dsp.c); docs/STEP_B_CARMINE.md */
-    L2OVL: o = 0x00023780, l = 0x00005620
+    /* internal L2 window the CarPlay port's decoder uses in the same image (2363004): code
+       copied to 0x1ce00 (46944 B) around each decode, restored after (car-proven by them).
+       Margi's overlays at 0x1ce00 and 0x23780 lie inside; aavc_dsp.c saves and restores the
+       bytes. docs/STEP_B_CARMINE.md */
+    L2OVL: o = 0x0001ce00, l = 0x0000b760
 }
 SECTIONS
 {
     .aahdr  > AAHDR
-    .aavc_l2: { aavc_c64x_deblk.obj(.text) aavc_c64x_luma.obj(.text) aavc_c64x_intra.obj(.text)
-                aavc_c64x_itrans.obj(.text) aavc_c64x_inter.obj(.text) }
+    /* hot path while decoding a P/I picture of AA (CAVLC, deblocking off): our C64x kernels
+       but the deblocking one, libavc's CAVLC residual parsing, MB header parsing and inter
+       prediction. Only called inside aavc_decode() (the window holds them only then). */
+    .aavc_l2: { aavc_c64x_luma.obj(.text) aavc_c64x_intra.obj(.text)
+                aavc_c64x_itrans.obj(.text) aavc_c64x_inter.obj(.text)
+                ih264d_parse_cavlc.obj(.text) ih264d_parse_mb_header.obj(.text)
+                ih264d_inter_pred.obj(.text) }
               load = AACODE, run = L2OVL,
               LOAD_START(_aa_l2_load), RUN_START(_aa_l2_run), SIZE(_aa_l2_size)
     .text   > AACODE

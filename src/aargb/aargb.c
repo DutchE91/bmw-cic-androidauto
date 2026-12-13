@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include "aavc_dsp.h"
 #include "aargb_conv.h"
+extern uint8_t aa_l2_size[];   /* aargb.cmd: bytes of .aavc_l2 */
 
 /* ---- DM642 registers ---- */
 #define REG(a) (*(volatile uint32_t *)(a))
@@ -446,9 +447,9 @@ int32_t aa_process(void *h, void *in_raw, void *out_raw, int32_t *inArgs, int32_
              b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
     }
     if (ok_in) scan_sei(in->bufs[0], (uint32_t)in->bufSizes[0]);
-    if (have_cfg && aavc_st.state == 0 && aavc_l2_on != ((cfg.flags & F_L2) != 0)) {   /* before create only */
-        aavc_l2_on = (cfg.flags & F_L2) != 0;
-        DLOG("AARG kernels in L2 %s", aavc_l2_on ? "on (0x23780)" : "off");
+    if (aavc_st.state == 0 && !aavc_l2_on) {   /* always (no switch): before create only */
+        aavc_l2_on = 1;
+        DLOG("AARG hot code in L2 on (0x1ce00, %u B), deblocking off", (unsigned)aa_l2_size);
     }
     if (ok_in && have_cfg && (cfg.flags & F_AVC) && aavc_st.state >= 0)
         rc = avc_process(in, inArgs, outArgs);
