@@ -724,7 +724,7 @@ static long g_menu_last = 0;
 static int l1_cid() {
     static int c = -1;
     if (c < 0) {
-        c = 29;
+        c = 28;   /* car 2026-12-13: {29} = black (cid 29 is the port's own displayable, not ours) */
         int f = open(AAP_DIR "/l1cid.txt", 0 /* O_RDONLY */);
         if (f >= 0) { char b[8]; int n = read(f, b, sizeof b - 1); close(f);
             if (n > 0) { int v = 0, i = 0; while (i < n && b[i] >= '0' && b[i] <= '9') v = v * 10 + (b[i++] - '0'); if (i && v > 0 && v < 0x1000) c = v; } }
@@ -772,7 +772,9 @@ static void menu_hide_for_video() {
        list is asserted again every 500 ms (menu_hold). l1cid.txt overrides the cid (28 = old way). */
     LmgrShow f = lmgr_show_fn();
     if (f) { int cids[1] = {l1_cid()}; int rc = f(cids, 1, 0); alog_val("L1 show list cid", cids[0]); alog_val("L1 show list rc", rc); }
-    g_menu_hold_on = 1;
+    /* car 2026-12-13: asserting the list every 500 ms made the layer manager rewrite L1 each
+       time (34 re-asserts in 32 s): only the old fallback (alpha not reachable) repeats it */
+    if (g_menu_idx < 0) g_menu_hold_on = 1;
 }
 static void menu_hold(long now) {
     if (g_cam_view || !g_menu_hidden || !g_menu_hold_on || !g_lmgr_show || now - g_menu_last < 500) return;
