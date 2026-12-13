@@ -721,6 +721,16 @@ static LmgrShow g_lmgr_show = 0;
 static int g_menu_hidden = 0, g_menu_idx = -1, g_menu_hold_on = 0, g_menu_reasserts = 0;
 static unsigned char g_menu_saved = 255;
 static long g_menu_last = 0;
+static int l1_cid() {
+    static int c = -1;
+    if (c < 0) {
+        c = 29;
+        int f = open(AAP_DIR "/l1cid.txt", 0 /* O_RDONLY */);
+        if (f >= 0) { char b[8]; int n = read(f, b, sizeof b - 1); close(f);
+            if (n > 0) { int v = 0, i = 0; while (i < n && b[i] >= '0' && b[i] <= '9') v = v * 10 + (b[i++] - '0'); if (i && v > 0 && v < 0x1000) c = v; } }
+    }
+    return c;
+}
 static int text_ptr(unsigned long v) { return v >= 0x08000000UL && v < 0x09000000UL; }
 static LmgrShow lmgr_show_fn() {
     if (g_lmgr_show) return g_lmgr_show;
@@ -755,13 +765,18 @@ static void menu_hide_for_video() {
             ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)i, 0); g_menu_idx = i;
         }
     }
+    /* Step B (L1 route, always on): cicaalive drives Carmine L1 itself. The layer manager must
+       compose nothing of display 0 but L1, else every HMI re-compose (menu animation) rewrites
+       L1DA/L1M with its own buffer and format -> striped flashes (car 2026-12-13). The CarPlay
+       port shows list {29} for this; HmiMain's own lists come back on every menu change, so the
+       list is asserted again every 500 ms (menu_hold). l1cid.txt overrides the cid (28 = old way). */
     LmgrShow f = lmgr_show_fn();
-    if (f) { int cids[1] = {28}; f(cids, 1, 0); }
-    if (g_menu_idx < 0) g_menu_hold_on = 1;   /* fallback: re-assert every 500 ms */
+    if (f) { int cids[1] = {l1_cid()}; int rc = f(cids, 1, 0); alog_val("L1 show list cid", cids[0]); alog_val("L1 show list rc", rc); }
+    g_menu_hold_on = 1;
 }
 static void menu_hold(long now) {
     if (g_cam_view || !g_menu_hidden || !g_menu_hold_on || !g_lmgr_show || now - g_menu_last < 500) return;
-    g_menu_last = now; int cids[1] = {28}; g_lmgr_show(cids, 1, 0); g_menu_reasserts++;
+    g_menu_last = now; int cids[1] = {l1_cid()}; g_lmgr_show(cids, 1, 0); g_menu_reasserts++;
 }
 static void menu_restore() {
     if (!g_menu_hidden) return;
@@ -772,7 +787,7 @@ static void menu_restore() {
         ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)g_menu_idx, g_menu_saved); g_menu_idx = -1;
     }
     LmgrShow f = lmgr_show_fn();
-    if (f && g_menu_hold_on) { int cids[1] = {256}; f(cids, 1, 0); }
+    if (f) { int cids[1] = {256}; f(cids, 1, 0); alog("L1 show list back to HMI (256)"); }
     g_menu_reasserts = 0; g_menu_last = 0; g_menu_hold_on = 0;
 }
 /* Camera guard (HMI thread, every auto_tick ~250 ms). Issue 47: with AA on screen the reverse
