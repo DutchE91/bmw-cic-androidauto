@@ -140,6 +140,33 @@ static uint32_t cpr_avcc_nals(unsigned char *o, uint32_t room, const uint8_t *c,
     return p;
 }
 
+/* avcC with every PPS extended (car 2026-12-13: the avcC of the stream header still carried
+   AA's 4-byte PPS -> libavc 0x204 on it, then 0x6 on every slice, magic 0, black).
+   Returns the new length, or 0 to keep the original. */
+static uint32_t cpr_avcc_fix(const uint8_t *c, uint32_t n, uint8_t *o, uint32_t room)
+{
+    uint32_t i = 6, p = 6, k, j, cnt;
+    if (!c || n < 7 || c[0] != 1 || room < n + 16) return 0;
+    memcpy(o, c, 6);
+    for (k = 0; k < 2; k++) {
+        if (i >= n) return 0;
+        cnt = k ? c[i] : (c[5] & 31u);
+        if (k) o[p++] = c[i++];
+        for (j = 0; j < cnt; j++) {
+            uint32_t len, m = 0;
+            if (i + 2 > n) return 0;
+            len = (uint32_t)c[i] << 8 | c[i + 1]; i += 2;
+            if (i + len > n || p + 2 + len + 8 > room) return 0;
+            if (k) m = cpr_pps_extend(c + i, len, o + p + 2, room - p - 2);
+            if (!m) { memcpy(o + p + 2, c + i, len); m = len; }
+            o[p] = (uint8_t)(m >> 8); o[p + 1] = (uint8_t)m; p += 2 + m;
+            i += len;
+        }
+    }
+    while (i < n && p < room) o[p++] = c[i++];      /* High-profile tail of the avcC, if any */
+    return p;
+}
+
 static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *avcc, uint32_t avcc_n)
 {
     volatile uint32_t *h;
