@@ -9,6 +9,12 @@ void conv_row(uint32_t *d, const uint8_t *yl, const uint8_t *ul, const uint8_t *
 /* the same from semi-planar chroma (Cb,Cr interleaved, uvl at the row's first Cb) */
 void conv_row_sp(uint32_t *d, const uint8_t *yl, const uint8_t *uvl, uint32_t w);
 
+/* one row, w pixels (even) -> ARGB8888 words (0xAARRGGBB, alpha 0xff), BT.709 limited range
+ * (AA's colour space). Chroma sample i of the row at ul[i * cstep] / vl[i * cstep]: planar
+ * cstep 1, semi-planar (Cb,Cr interleaved) ul = uvl, vl = uvl + 1, cstep 2. */
+void conv_row_argb(uint32_t *d, const uint8_t *yl, const uint8_t *ul, const uint8_t *vl,
+                   uint32_t cstep, uint32_t w);
+
 /* hash of rows yy0..yy0+rows-1, columns x0..x0+w-1 (chroma at half the columns; 4:2:0 when
  * fmt == 1, 4:2:2 when 2, 4:2:0 semi-planar when 3: U = interleaved Cb,Cr, V unused) */
 uint32_t strip_hash(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint32_t pitch,

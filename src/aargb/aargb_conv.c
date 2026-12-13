@@ -38,6 +38,21 @@ void conv_row_sp(uint32_t *d, const uint8_t *yl, const uint8_t *uvl, uint32_t w)
         *d++ = (uint32_t)uvl[x] | (uint32_t)yl[x] << 8 | (uint32_t)uvl[x + 1] << 16 | (uint32_t)yl[x + 1] << 24;
 }
 
+static inline uint32_t clamp8(int32_t v) { return v < 0 ? 0u : v > 255 ? 255u : (uint32_t)v; }
+
+void conv_row_argb(uint32_t *d, const uint8_t *yl, const uint8_t *ul,
+                   const uint8_t *vl, uint32_t cstep, uint32_t w)
+{
+    uint32_t x;
+    for (x = 0; x + 2 <= w; x += 2) {
+        int32_t cb = (int32_t)ul[(x >> 1) * cstep] - 128, cr = (int32_t)vl[(x >> 1) * cstep] - 128;
+        int32_t rv = 459 * cr + 128, gc = -55 * cb - 136 * cr + 128, bu = 541 * cb + 128;
+        int32_t c0 = 298 * ((int32_t)yl[x] - 16), c1 = 298 * ((int32_t)yl[x + 1] - 16);
+        d[x]     = 0xff000000u | clamp8((c0 + rv) >> 8) << 16 | clamp8((c0 + gc) >> 8) << 8 | clamp8((c0 + bu) >> 8);
+        d[x + 1] = 0xff000000u | clamp8((c1 + rv) >> 8) << 16 | clamp8((c1 + gc) >> 8) << 8 | clamp8((c1 + bu) >> 8);
+    }
+}
+
 /* not linear (the multiply): with rotate-xor alone two equal changes 32 steps apart cancel,
  * which repeated UI patterns can produce */
 static inline uint32_t mix(uint32_t h, uint32_t v) { return (((h << 5) | (h >> 27)) ^ v) * 0x01000193u; }

@@ -739,7 +739,7 @@ static long g_menu_last = 0;
 static int l1_cid() {
     static int c = -1;
     if (c < 0) {
-        c = 28;   /* car 2026-12-13: {29} = black (cid 29 is the port's own displayable, not ours) */
+        c = 302;  /* cicaalive's displayable: the DSP writes the picture into it (layer route, lr.inc) */
         int f = open(AAP_DIR "/l1cid.txt", 0 /* O_RDONLY */);
         if (f >= 0) { char b[8]; int n = read(f, b, sizeof b - 1); close(f);
             if (n > 0) { int v = 0, i = 0; while (i < n && b[i] >= '0' && b[i] <= '9') v = v * 10 + (b[i++] - '0'); if (i && v > 0 && v < 0x1000) c = v; } }
@@ -768,105 +768,7 @@ static int menu_find_layer() {
     }
     return -1;
 }
-/* HmiMain show-list hook (the CarPlay port's cicplay_l1_hmi_shows): the import slot of
- * lmgrShowDisplayables in HmiMain's modules (found through _r_debug) points to hmi_show.
- * While AA video is up (g_menu_hidden) every list HmiMain shows on display 0 is replaced by
- * ours ({l1_cid()} = 28) before it reaches the layer manager: no HMI re-compose of L1 on a menu animation, no
- * striped flash. Camera / PDC (g_cam_view): HmiMain's lists go through untouched.
- * Car 2026-12-13: the first version read the target of EVERY relocation of every module
- * (loader and libc too) and HmiMain died in that scan. Now, like the port: only import
- * relocations (R_SH_GLOB_DAT / R_SH_JMP_SLOT) whose symbol NAME is lmgrShowDisplayables,
- * patched only when the slot already holds the client's function; one log line per module. */
-extern "C" {
-struct aap_lm { unsigned long l_addr; char* l_name; long* l_ld; struct aap_lm* l_next; struct aap_lm* l_prev; };
-struct aap_rdebug { int r_version; struct aap_lm* r_map; };
-extern struct aap_rdebug _r_debug;
-}
-static LmgrShow g_hmi_real = 0;
-static int g_hmi_hook_tried = 0;
-static unsigned long g_hmi_subst = 0;
-static int str_has(const char* s, const char* t) {
-    for (; s && *s; s++) { const char *a = s, *b = t; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
-    return 0;
-}
-static int hmi_show(int* cids, int n, int disp) {
-    if (!g_hmi_real) return -1;
-    if (!g_menu_hidden || g_cam_view || disp != 0 || !cids || n <= 0) return g_hmi_real(cids, n, disp);
-    int ours[1] = {l1_cid()};
-    if (g_hmi_subst++ < 10 || !(g_hmi_subst % 50)) { alog_val("HMI hook: HmiMain list replaced, its first cid", cids[0]); alog_val("HMI hook: replaced", (int)g_hmi_subst); }
-    return g_hmi_real(ours, 1, disp);
-}
-/* Memory access for the hook through /proc/self/as: a bad address gives an error, never a
-   fault in HmiMain (car 2026-12-13: two HmiMain crashes while scanning its main module). */
-extern "C" long lseek(int, long, int);
-static int g_as_fd = -1;
-static int as_rw(unsigned long addr, void* buf, unsigned n, int wr) {
-    if (g_as_fd < 0) g_as_fd = open("/proc/self/as", 2 /* O_RDWR */);
-    if (g_as_fd < 0 || addr < 0x1000UL || addr >= 0x80000000UL) return -1;
-    if (lseek(g_as_fd, (long)addr, 0) != (long)addr) return -1;
-    int r = wr ? write(g_as_fd, buf, n) : read(g_as_fd, buf, n);
-    return r == (int)n ? 0 : -1;
-}
-static int as_u32(unsigned long addr, unsigned long* v) { return as_rw(addr, v, 4, 0); }
-static void hmi_hook_install() {
-    if (g_hmi_hook_tried) return;
-    g_hmi_hook_tried = 1;
-    LmgrShow real = lmgr_show_fn();
-    if (!real) { alog("HMI hook: lmgrShowDisplayables not found"); return; }
-    g_hmi_real = real;
-    alog_val("HMI hook: client function", (int)(unsigned long)real);
-    int slots = 0, mods = 0;
-    for (struct aap_lm* m = _r_debug.r_map; m && mods < 128; m = m->l_next, mods++) {
-        const char* nm = m->l_name ? m->l_name : "";
-        if (!m->l_ld || str_has(nm, "ldqnx") || str_has(nm, "libc.so") || str_has(nm, "AAPlugin")
-            || str_has(nm, "libcicaa") || str_has(nm, "srvlayermanager_client")) continue;
-        /* the main program (first link map, ET_EXEC) has absolute addresses: no base */
-        unsigned long base = (m == _r_debug.r_map) ? 0UL : m->l_addr;
-        alog(*nm ? nm : "HMI hook: module (main)");
-        alog_val("HMI hook:   l_addr", (int)m->l_addr);
-        unsigned long symtab = 0, strtab = 0, rela = 0, relasz = 0, jmp = 0, jmpsz = 0, pltrel = 7;
-        for (unsigned long dp = (unsigned long)m->l_ld, i = 0; i < 256; i++, dp += 8) {
-            unsigned long tag, val;
-            if (as_u32(dp, &tag) || as_u32(dp + 4, &val)) { tag = 0; alog("HMI hook:   dynamic not readable"); }
-            if (!tag) break;
-            unsigned long v = (val && val < base) ? val + base : val;   /* base-relative d_ptr */
-            switch (tag) {
-            case 6: symtab = v; break;
-            case 5: strtab = v; break;
-            case 7: rela = v; break;
-            case 8: relasz = val; break;
-            case 23: jmp = v; break;
-            case 2: jmpsz = val; break;
-            case 20: pltrel = val; break;
-            }
-        }
-        if (!symtab || !strtab || pltrel != 7) continue;   /* SH: RELA only */
-        unsigned long tabs[2][2] = { {rela, relasz}, {jmp, jmpsz} };
-        for (int k = 0; k < 2; k++) {
-            if (!tabs[k][0] || !tabs[k][1] || tabs[k][1] > 0x100000) continue;
-            for (unsigned long o = 0; o + 12 <= tabs[k][1]; o += 12) {
-                unsigned long r[2];   /* r_offset, r_info */
-                if (as_rw(tabs[k][0] + o, r, 8, 0)) { alog("HMI hook:   relocations not readable"); break; }
-                unsigned type = (unsigned)(r[1] & 0xff), sym = (unsigned)(r[1] >> 8);
-                if ((type != 0xa3 && type != 0xa4) || !sym) continue;   /* R_SH_GLOB_DAT, R_SH_JMP_SLOT */
-                unsigned long st_name; char sn[24];
-                if (as_u32(symtab + 16UL * sym, &st_name) || as_rw(strtab + st_name, sn, sizeof sn, 0)) continue;
-                sn[sizeof sn - 1] = 0;
-                if (!str_eq(sn, "lmgrShowDisplayables")) continue;
-                unsigned long slot = (r[0] < base) ? r[0] + base : r[0], cur = 0;
-                alog_val("HMI hook:   import slot", (int)slot);
-                /* as the port: patch only a slot that already holds the client's function */
-                if (as_u32(slot, &cur) || cur != (unsigned long)real) { alog_val("HMI hook:   slot holds", (int)cur); alog("HMI hook:   not the client's function: not patched"); continue; }
-                unsigned long hv = (unsigned long)hmi_show;
-                if (as_rw(slot, &hv, 4, 1)) { alog("HMI hook:   slot write failed"); continue; }
-                slots++; alog_val("HMI hook:   slot redirected, reloc type", (int)type);
-            }
-        }
-    }
-    alog_val("HMI hook: modules", mods); alog_val("HMI hook: import slots redirected", slots);
-}
 static void menu_hide_for_video() {
-    hmi_hook_install();
     g_menu_hidden = 1; g_menu_idx = -1; g_menu_hold_on = 0;
     if (g_iba_mgr) {
         int i = menu_find_layer();

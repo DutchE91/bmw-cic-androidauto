@@ -76,8 +76,10 @@ static struct {
     uint32_t dst_pitch;
 } cfg;
 #define F_AVC 1u
-#define F_L2  2u                           /* bit 1: C64x kernels in internal L2 (dspl2.on) */
+#define F_L2  2u                           /* bit 1: C64x kernels in internal L2 (always now) */
+#define F_ARGB 4u                          /* bit 2: ARGB8888 into the host's displayable (the CarPlay port's RGB route) */
 static int have_cfg;
+static uint32_t buf_index;                  /* buffer of the last picture written */
 
 /* status block written to VRAM (host side: cicaalive) */
 #pragma DATA_ALIGN(st, 128)
@@ -175,7 +177,7 @@ static int parse_cfg(const uint8_t *p, const uint8_t *end)
     cfg.buf_bus[0] = v[7]; cfg.buf_bus[1] = v[8]; cfg.buf_bus[2] = v[9];
     cfg.flags = v[10];
     cfg.dst_pitch = v[11];
-    if (cfg.dst_pitch < cfg.w * 2) return 0;
+    if (cfg.dst_pitch < cfg.w * ((cfg.flags & F_ARGB) ? 4u : 2u)) return 0;
     return 1;
 }
 
@@ -215,6 +217,7 @@ static void scan_sei(const uint8_t *p, uint32_t n)
         if (parse_cfg(p + 16, end)) {
             if (!have_cfg || st[S_SESSION] != cfg.session) {
                 st[S_SEQ] = 0;
+                buf_index = cfg.nbuf ? cfg.nbuf - 1 : 0;   /* the first picture goes to buffer 0 */
                 DLOG("AARG cfg session %x %dx%d flags %d status %x buf %x %x %x pitch %d",
                      cfg.session, cfg.w, cfg.h, cfg.flags, cfg.status_bus, cfg.buf_bus[0], cfg.buf_bus[1],
                      cfg.buf_bus[2], cfg.dst_pitch);
@@ -241,7 +244,6 @@ static uint32_t luma_pitch(uint32_t ysz)
     return 0;
 }
 
-static uint32_t buf_index;
 static int32_t last_state;
 
 /* strips already in each VRAM buffer: hash of their source samples; a strip with the same
@@ -279,20 +281,32 @@ static void send_planes(const uint8_t *Y, const uint8_t *U, const uint8_t *V, ui
         r = hgt - y < ROWS ? hgt - y : ROWS;
         hsh = strip_hash(Y, U, V, pitch, cpitch, fmt, x0, y0 + y, r, w) | 1u;    /* 0 = unknown */
         if (si < MAXSTRIPS && strip_h[buf_index][si] == hsh) { st[S_STRIPS_SAME]++; continue; }
-        for (k = 0; k < r; k++) {
-            uint32_t yy = y0 + y + k, cy = fmt != 2 ? yy >> 1 : yy;
-            if (fmt == 3)
-                conv_row_sp(d32, Y + yy * pitch + x0, U + cy * cpitch + x0, w);
-            else
-                conv_row(d32, Y + yy * pitch + x0, U + cy * cpitch + (x0 >> 1), V + cy * cpitch + (x0 >> 1), w);
-            d32 += w >> 1;
+        {   /* UYVY: the ROWS rows in one go; ARGB (twice the bytes): ROWS / 2 rows at a time */
+            uint32_t argb = (cfg.flags & F_ARGB) != 0, bpl = w * (argb ? 4u : 2u), sub = argb ? ROWS / 2u : ROWS, k0, n;
+            for (k0 = 0; k0 < r && !rc; k0 += n) {
+                n = r - k0 < sub ? r - k0 : sub;
+                d32 = rowbuf;
+                for (k = 0; k < n; k++) {
+                    uint32_t yy = y0 + y + k0 + k, cy = fmt != 2 ? yy >> 1 : yy;
+                    if (argb) {
+                        if (fmt == 3)
+                            conv_row_argb(d32, Y + yy * pitch + x0, U + cy * cpitch + x0, U + cy * cpitch + x0 + 1, 2u, w);
+                        else
+                            conv_row_argb(d32, Y + yy * pitch + x0, U + cy * cpitch + (x0 >> 1), V + cy * cpitch + (x0 >> 1), 1u, w);
+                    } else if (fmt == 3)
+                        conv_row_sp(d32, Y + yy * pitch + x0, U + cy * cpitch + x0, w);
+                    else
+                        conv_row(d32, Y + yy * pitch + x0, U + cy * cpitch + (x0 >> 1), V + cy * cpitch + (x0 >> 1), w);
+                    d32 += bpl >> 2;
+                }
+                l2_wbinv(rowbuf, n * bpl);
+                if (cfg.dst_pitch == bpl)
+                    rc = pci_write(rowbuf, dst + (y + k0) * bpl, n * bpl);
+                else
+                    for (k = 0; k < n && !rc; k++)
+                        rc = pci_write((uint8_t *)rowbuf + k * bpl, dst + (y + k0 + k) * cfg.dst_pitch, bpl);
+            }
         }
-        l2_wbinv(rowbuf, r * w * 2u);
-        if (cfg.dst_pitch == w * 2u)
-            rc = pci_write(rowbuf, dst + y * w * 2u, r * w * 2u);
-        else
-            for (k = 0; k < r && !rc; k++)
-                rc = pci_write((uint8_t *)rowbuf + k * w * 2u, dst + (y + k) * cfg.dst_pitch, w * 2u);
         if (si < MAXSTRIPS) strip_h[buf_index][si] = rc ? 0 : hsh;
         st[S_STRIPS_SENT]++;
     }

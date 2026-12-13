@@ -96,6 +96,7 @@ static void cm_latch(void)
 }
 
 #include "cpr.inc"
+#include "lr.inc"
 
 static void cm_take(void)
 {
@@ -286,7 +287,19 @@ static void *cm_thread(void *u)
         usleep(1000); t += 1;
         /* camera / PDC (or AA parked) first: L1 and the capture go back even while the DSP is
            between sessions, the status block not valid yet */
-        if (cam) { cam_gone_ms = 0; cm_give("camera"); continue; }
+        if (cam) { cam_gone_ms = 0; lr.shown = 0; cm_give("camera"); continue; }
+        if (lr.ok) {   /* layer route: present the DSP's picture, keep our list shown */
+            if (magic != 0x53524141u || session != cm.session) continue;
+            ck_poll(stv);
+            if (lr.shown) lr_show_ours(now_us(), 0);
+            if (seq == last_seq) continue;
+            last_seq = seq;
+            if (!have_pic) { have_pic = 1; lg("CARMINE first picture from the DSP (seq %u, layer route)", (unsigned)seq); }
+            lr_picture(buf);
+            if (!lr.shown) lr_show_ours(now_us(), 1);
+            cm.flips++;
+            continue;
+        }
         if (cpr.on) {
             int b;
             if (cm.taken && cm.flips && (cm_rd(CM_L1DA) != cm.last_l1da || !(cm_rd(CM_L1M) & CM_L1M_L1C))) {
@@ -355,6 +368,7 @@ flip:
         cm.flips++;
     }
     cm_give("session end");
+    lr_end();
     lg("CARMINE end: re-asserts %lu, unbind failures %lu, bind-back failures %lu", cm.reasserts, cm.unbind_fail, cm.bindback_fail);
     if (cm.vcap && !cm.unbound) { gf_vcap_detach(cm.vcap); cm.vcap = 0; }
     return 0;
@@ -364,6 +378,7 @@ flip:
 /* fault handler / exit: registers and capture back so the CIC does not stay black */
 static void cm_emergency(void)
 {
+    if (lr.ok) { int hmi = 256; lr.show(&hmi, 1, 0); }   /* never leave the screen on our layer */
     if (!cm.regs) return;
     if (cm.taken) { cm_wr(CM_L1M, cm.saved_l1m); cm_wr(CM_L1DA, cm.saved_l1da); cm_wr(CM_L1DA2, cm.saved_l1da2); cm_wr(CM_DCM2, cm_rd(CM_DCM2) | 3u); cm.taken = 0; }
     if (cm.vcap && cm.unbound) { gf_vcap_bind_to_layer(cm.vcap, cm.l1 ? cm.l1 : (gf_layer_t)(void *)&cm_l1stand); gf_vcap_update(cm.vcap, 0); cm.unbound = 0; }
@@ -396,6 +411,7 @@ static int cm_init(void)
         return -1;
     }
     bpp = (dpi.format >> 8 & 0xff) == 2 ? 2 : 4;
+    if (!cpr.on) lr_init(cm.vram_cpu, (uint32_t)inf.BaseAddressSize[2]);   /* the port's layer route */
     /* status surface first (small), then up to 3 picture buffers while libgf still places
      * them in VRAM (car: only one 1280x480 fitted, the next ones came from system RAM) */
     for (i = 3; ; i = i == 3 ? 0 : i + 1) {
@@ -413,9 +429,11 @@ static int cm_init(void)
         }
         lg("CARMINE surface %u stride %u VRAM 0x%08x bus 0x%08x", i, cm.si[i].stride, (unsigned)cm.off[i],
            (unsigned)(cm.vram_bus + cm.off[i]));
+        if (i == 3 && lr.ok) break;              /* layer route: the displayable's buffers */
         if (i < 3) cm.nbuf = i + 1;
         if (i == 2) break;
     }
+    if (lr.ok) cm.nbuf = (unsigned)lr.n;
     if (!cm.surf[3] || !cm.nbuf) { lg("CARMINE no VRAM for the status block and a picture buffer"); return -1; }
     lg("CARMINE %u picture buffer(s) in VRAM", cm.nbuf);
     /* gf_vcap is attached by cm_thread itself, the thread that binds/unbinds it (car run 4,
@@ -474,7 +492,7 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         lg(cpr.on ? "CARMINE step B on, CPR route (CarPlay port's DSP decoder)" : "CARMINE step B on, libavc on the DSP  *** NOT the CarPlay decoder (no cpr.on) ***");
         g_libavc_route = 1;
         if (cm_init()) { lg("CARMINE init failed: step A picture only"); cm.on = 0; return; }
-        for (i = 0; i < cm.nbuf; i++)                /* black, UYVY */
+        for (i = 0; i < cm.nbuf && !lr.ok; i++)      /* black, UYVY (L1 route) */
             for (y = 0; y < CM_H; y++) {
                 uint32_t *l = (uint32_t *)(cm.si[i].vaddr + y * cm.si[i].stride), x;
                 for (x = 0; x < CM_W / 2; x++) l[x] = 0x10801080u;
@@ -502,6 +520,13 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         v[9] = cm.nbuf > 2 ? (uint32_t)(cm.vram_bus + cm.off[2]) : 0; v[10] = (n2 ? 1u : 0u)     /* libavc only with SPS/PPS */
                 | 2u;   /* kernels in L2: always */
         v[11] = cm.si[0].stride;
+        if (lr.ok) {   /* layer route: the displayable's buffers, back buffer first, ARGB */
+            lr_session_order();
+            v[5] = (uint32_t)lr.n;
+            v[7] = lr.bus[lr.ord[0]]; v[8] = lr.bus[lr.ord[1]]; v[9] = lr.n > 2 ? lr.bus[lr.ord[2]] : 0;
+            v[10] |= 4u;
+            v[11] = lr.stride;
+        }
         memcpy(txt2, "AAB1", 4);
         for (k = 0; k < 12; k++) { sprintf(txt2 + 4 + k * 9, " %08x", (unsigned)v[k]); }
         cm.sei_n = cm_sei_nal(cm.sei, txt2, 4 + 12 * 9);
