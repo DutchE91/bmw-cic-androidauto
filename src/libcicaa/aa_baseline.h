@@ -56,7 +56,7 @@ static int aa_baseline(const uint8_t *s, unsigned sn, const uint8_t *p, unsigned
     v->h = (aa_ue(&r) + 1) * 16;
     if (!aa_bits_get(&r, 1)) return 0;
     aa_bits_get(&r, 1);
-    if (aa_bits_get(&r, 1) || r.bad || v->refs > 1) return 0;
+    if (aa_bits_get(&r, 1) || r.bad || v->refs > 4 /* c64avc: four references plus current */) return 0;
     aa_rbsp(&r, p, pn);
     return aa_ue(&r) < 4 && aa_ue(&r) == id && !aa_bits_get(&r, 1) &&
            !aa_bits_get(&r, 1) && aa_ue(&r) == 0 && !r.bad;

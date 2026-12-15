@@ -339,7 +339,7 @@ static int send_sd_response(aa_t *a)
        centred by the phone (no ui_config) and geom.txt must match. */
     vfile = video_cfg(&mw, &mh, &dpi);
 #ifdef AA_HD
-    a->hd = access(AAP_SD_ONLY, F_OK) != 0;
+    a->hd = access(AAP_HD_ON, F_OK) == 0 && access(AAP_SD_ONLY, F_OK) != 0;
     if (a->hd) {
         mw = 0; mh = 240; dpi = 180; vfile = g_video_topleft = 1;
         a->lg("AA HD 1280x720/30 UI 1280x480 top 180dpi");
@@ -381,7 +381,7 @@ static int send_sd_response(aa_t *a)
         a->lg("AA SERVICE_DISCOVERY_RESPONSE send failed");return -1;
     }
     a->lg("AA tx SERVICE_DISCOVERY_RESPONSE %u bytes (input/sensor/video + %s%sspeech/system + mic descriptor; capture unavailable)", (unsigned)sd.n, g_usb_media ? (g_aac ? "AAC-LC media(v56)/" : "PCM media/") : "", "PCM ");
-    a->lg("AA video margins %u x %u (UI %u x %u), dpi %u, driver %s, %s", mw, mh, 800 - mw, 480 - mh, dpi, rhd ? "right" : "left", vfile ? (g_video_topleft ? "video.txt (top-left)" : "video.txt (centred)") : "built-in (top-left)");
+    a->lg("AA video margins %u x %u (UI %u x %u), dpi %u, driver %s, %s", mw, mh, (a->hd ? 1280u : 800u) - mw, (a->hd ? 720u : 480u) - mh, dpi, rhd ? "right" : "left", a->hd ? "HD (top-left)" : vfile ? (g_video_topleft ? "video.txt (top-left)" : "video.txt (centred)") : "built-in (top-left)");
     a->lg("V17 BT1 media %s", g_usb_media ? "over USB ch4 -> DSP (default v54)" : "NOT announced (BT Audio mode): phone uses Bluetooth A2DP");
     return 0;
 }

@@ -168,7 +168,9 @@ static void *cm_thread(void *u)
 {
     volatile uint32_t *stv = (volatile uint32_t *)cm.si[3].vaddr;
     uint32_t last_seq = 0, have_pic = 0, samples = 0, hist[51] = {0};
-    uint64_t report = 0;
+    uint64_t report = 0, first_hd = 0;
+    uint32_t watch = 0;
+    int waiting = 0;
     (void)u;
     while (!cm.quit) {
         static uint32_t cv[40];
@@ -177,6 +179,24 @@ static void *cm_thread(void *u)
         if (!report) report = now_us();
         if (!cpr_clock(cv)) ck_poll(cv);  /* the DSP clock (clkpub) */
         b = cpr_poll();                   /* c64avc's mailbox -> the status block the plugin's flip thread follows */
+        /* Start the timeout with actual video, never during phone negotiation.
+         * A repeated avcC in the same session must not reset it. */
+        if (watch != cm.session) {
+            watch = cm.session;
+            first_hd = 0;
+            waiting = cm.w == 1280u;
+        }
+        if (b >= 0) waiting = 0;
+        if (waiting && cpr.sent) {
+            uint64_t now = now_us();
+            if (!first_hd) first_hd = now;
+            if (now - first_hd >= 5000000u) {
+                int f = open(AAP_SD_ONLY, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (f >= 0) close(f);
+                lg("CARMINE HD no picture in 5s, SD on reconnect flag=%d", f >= 0);
+                waiting = 0;
+            }
+        }
         if (b >= 0) {
             uint32_t dn = 0;
             /* latency: the decoded picture's AU (decoded count -> send order) to its flip */
@@ -300,11 +320,6 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
     if (ck.n) ck_window_log("session end");
     memset(&ck, 0, sizeof ck);             /* clock tracker: new session */
     cm.session = (uint32_t)now_us() | 1u;
-    if (cm.h > 576u && access(AAP_SD_ONLY, F_OK) != 0) {   /* HD: c64avc decodes up to 576 lines */
-        int f = open(AAP_SD_ONLY, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (f >= 0) close(f);
-        lg("CARMINE %ux%u: c64avc decodes up to 576 lines: SD next connection", (unsigned)cm.w, (unsigned)cm.h);
-    }
     cm.sei_n = cpr_session(cm.sei, sizeof cm.sei, avcc, avcc_n, 0);
     if (!cm.sei_n) lg("CPR session failed: no picture");
     cm_st_publish();

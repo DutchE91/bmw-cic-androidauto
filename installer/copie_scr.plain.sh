@@ -175,6 +175,10 @@ if [ -z "$DSPP" ]; then
 fi
 inst /tmp/aap_dsp.bin "$DIR/dvd_dm642_aa.bin" 644 || { flush; exit 83; }
 rm -f /tmp/aap_dsp.bin
+rm -f "$DIR/hd.on"
+if [ "$SB" = "$CPLD/h264blob_2363004.bin" ] && [ -f "$CPLD/hd.on" ]; then
+ : > "$DIR/hd.on"
+fi
 
 # ---- 2a'. flash copy for HmiMain support: always (once per stick, an existing copy is kept).
 # HmiMain is not a file on the CIC (it lives in the second boot image), so the raw flash

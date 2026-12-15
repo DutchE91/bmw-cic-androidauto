@@ -279,6 +279,8 @@ def c64avc_blob(b, image):
     shim.mkdir(parents=True, exist_ok=True)
     (shim / 'python3').write_text('#!/bin/sh\nexec "%s" "$@"\n' % Path(sys.executable).as_posix())
     env = dict(os.environ, BUILD=out.as_posix(), IMAGE=image, TI_CGT=root.as_posix())
+    if HD and image == '2363004':
+        env['EXTRA_CFLAGS'] = env.get('EXTRA_CFLAGS', '') + ' -DC64AVC_TEST_720P'
     env['PATH'] = str(shim) + os.pathsep + env.get('PATH', '')
     r = subprocess.run([git_bash(), '-c', 'PATH="$(cygpath -u "$0" 2>/dev/null || echo "$0"):$PATH"; chmod +x "$0/python3"; exec bash "$1"',
                         shim.as_posix(), (dsp / 'scripts' / 'dsp_build.sh').as_posix()],
@@ -303,11 +305,9 @@ def main():
     global HD
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', default=str(ROOT / 'out'))
-    ap.add_argument('--hd', action='store_true', help='C1A only: reserve a second decoder bank and request 720p')
+    ap.add_argument('--hd', action='store_true', help='C1A only: decode 720p and display the top 1280x480')
     args = ap.parse_args()
     HD = args.hd
-    if HD:
-        raise SystemExit('--hd: c64avc decodes up to 576 lines (720p not supported yet)')
     out = Path(args.out)
     b = out / 'build'
     b.mkdir(parents=True, exist_ok=True)
@@ -339,6 +339,8 @@ def main():
     # The DSP decoder: src/c64avc (the CarPlay port's c64avc + our CAVLC), linked into the DVD DSP image by the
     # port's dspload (third_party/cpl/dspload) at install time.
     (pay / 'cpldsp').mkdir()
+    if HD:
+        (pay / 'cpldsp' / 'hd.on').write_bytes(b'2363004\n')
     shutil.copyfile(ROOT / 'third_party' / 'cpl' / 'dspload', pay / 'cpldsp' / 'dspload')
     for img, name in (('2356132', 'h264blob.bin'), ('2363004', 'h264blob_2363004.bin')):
         data, info = c64avc_blob(b, img)
