@@ -83,11 +83,22 @@ static int lr_register(uint32_t w, uint32_t h)
         if (v[2] >= 0) { gf_surface_info_t sa; if (lr_fill(v[2], &sa, 0)) lg("LR alpha sid %d: %dx%d fmt 0x%x -> 0xff", v[2], sa.w, sa.h, sa.format); }
         off = (uint32_t)(si.paddr - lr.vram_cpu);
         lg("LR colour sid %d: %dx%d fmt 0x%x stride %u paddr 0x%llx", v[0], si.w, si.h, si.format, si.stride, (unsigned long long)si.paddr);
-        if (si.paddr < lr.vram_cpu || off + si.stride * (uint32_t)si.h > lr.vram_size || si.w < (int)w || si.stride < w * 4u) {
+        if (si.paddr < lr.vram_cpu || si.paddr - lr.vram_cpu >= lr.vram_size ||
+            si.w < (int)w || si.h < (int)h || si.stride < w * 4u || ((off | si.stride) & 3u) ||
+            si.stride > (lr.vram_size - off) / h) {
             lg("LR colour sid %d not usable for the DSP (not in VRAM or not %u ARGB)", v[0], (unsigned)w);
             lr.n = 0; break;
         }
         if (lr.n && si.stride != lr.stride) { lg("LR colour sid %d stride %u differs", v[0], si.stride); lr.n = 0; break; }
+        {
+            int j;
+            uint64_t addr = cm.vram_bus + off, span = (uint64_t)h * si.stride;
+            if (!addr || addr + span > 0x100000000ULL) return -1;
+            for (j = 0; j < lr.n; ++j)
+                if (addr < lr.bus[j] + span && lr.bus[j] < addr + span) {
+                    lg("LR overlapping surfaces"); return -1;
+                }
+        }
         lr.stride = si.stride;
         lr.sid[lr.n] = v[0]; lr.bus[lr.n] = (uint32_t)(cm.vram_bus + off); lr.n++;
         if (lr.update(LR_CID) != 0) break;
@@ -145,7 +156,7 @@ static void lr_picture(uint32_t b)
     if (b >= (uint32_t)lr.n) return;
     sid = lr.sid[lr.ord[b]];
     if (sid == back) {
-        lr.update(LR_CID);
+        if (lr.update(LR_CID) != 0) { lr.misses++; return; }
         if (!lr.flips++) lg("LR first picture presented (sid %d)", sid);
     } else if (lr.misses++ < 10 || !(lr.misses % 500))
         lg("LR picture in sid %d but the back buffer is %d: not presented (%lu)", sid, back, lr.misses);

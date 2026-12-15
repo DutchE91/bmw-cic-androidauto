@@ -16,8 +16,8 @@ static unsigned long g_dspclk_used, g_dspclk_fallback;
 static int g_vonly = 1;                /* "vonly": no audio track; the DSP clock starts on video alone */
 static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet) */
 #define VONLY_WAIT_US 3000000u     /* no clock by then: silent audio track as before (fallback) */
-#define LAG_MAX_US 400000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
-#define LAG_GRACE_US 5000000u       /* not within 5 s of the last IDR (new decoder session settles) */
+#define LAG_MAX_US 100000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
+#define IDR_RETRY_US 2000000u       /* limit requests, not jumps to an IDR already available */
 static unsigned long g_lag_drops;
 static uint64_t g_vid_last_us; static int g_vid_nudged;   /* last picture sent, pipeline flush SEI sent */
 static unsigned long g_lag_jumps, g_lag_jump_pics;
@@ -32,7 +32,7 @@ static uint32_t ring_newest_idr(const unsigned char *rbuf, uint32_t size, uint32
         if (size - rp < sizeof h) { rp = 0; continue; }
         memcpy(&h, rbuf + rp, sizeof h);
         if (h.kind == REC_WRAP) { rp = 0; continue; }
-        if (h.kind != REC_FRAME || h.len > size / 2) break;
+        if (h.kind != REC_FRAME || h.len > size / 2 || h.len > size - rp - sizeof h) break;
         if (h.idr && n) { best = rp; *skip = n; }
         n++;
         rp = (rp + (uint32_t)((sizeof h + h.len + 3) & ~3u)) % size;
@@ -40,10 +40,10 @@ static uint32_t ring_newest_idr(const unsigned char *rbuf, uint32_t size, uint32
     return best;
 }
 static uint32_t g_rec_taken;        /* ring records consumed (frames_in counts the same) */
-static uint64_t g_lag_idr_us;
-static int g_flowctl = 1;             /* "flowctl": wait while libavc has > FC_LIMIT pictures pending */
-#define FC_LIMIT   4u
-#define FC_WAIT_US 400000u         /* longer: catch up (resync) instead of waiting more */
+static uint64_t g_vid_gap_us;
+static int g_flowctl = 1;             /* "flowctl": wait while libavc has >= FC_LIMIT pictures pending */
+#define FC_LIMIT   2u
+#define FC_WAIT_US 100000u         /* longer: catch up (resync) instead of waiting more */
 static unsigned long g_fc_waits, g_fc_wait_max_us, g_fc_catchups, g_fc_sent;
 static uint32_t g_slew_last_pts; static uint64_t g_slew_last_host; static unsigned long g_slews;
 static uint64_t g_apts;            /* next audio PTS (us, DSP timeline) */
@@ -277,6 +277,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
     d.h = d.dbg = d.cmd = d.strm = 0; d.have_mem = 0;
     d.buf_back = d.started = d.stopped = d.errors = d.fatal = 0; d.mra = 0;
     g_vonly_idr_us = 0;
+    g_vid_gap_us = 33333u; g_vid_last_us = 0; fc.have = 0;
     g_clk = 0; g_afull = 0; g_resync = 0; g_apts = 0; g_aframes = 0; g_drain_since = 0;
     memset(g_ac, 0, sizeof g_ac);
     if (g_ar) { int c; for (c = 0; c < 3; c++) { g_ac[c].rpos = g_ar->wpos[c]; g_ac[c].gen = g_ar->gen[c]; } }
@@ -340,6 +341,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                     else lg("CPR avcC %u bytes kept (not extendable)", (unsigned)n);
                 }
                 if (send_header(cfg, n, r->width ? r->width : 800, r->height ? r->height : 480) || pkt_flush()) { rc = 1; break; }
+                fc_first = (uint32_t)g_fc_sent; fc.have = 0;
                 have_hdr = 1; waiting_idr = 1;
             }
         }
@@ -365,7 +367,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (waiting_idr && now - last_idr_req > 3000000u) { r->want_idr = 1; last_idr_req = now; }
             /* the DSP sends each picture while it decodes the next one (aargb pipeline): when
                the phone pauses (still screen), a config SEI makes it send the last one now */
-            if (g_vid_last_us && !g_vid_nudged && now - g_vid_last_us > 40000u && cm.ready && cm.sei_n && !cpr.on) {
+            if (g_vid_last_us && !g_vid_nudged && now > g_vid_last_us && now - g_vid_last_us > g_vid_gap_us + 2000u && cm.ready && cm.sei_n && !cpr.on) {
                 g_vid_nudged = 1;
                 if (video_data(cm.sei, cm.sei_n) || pkt_flush()) { rc = 1; break; }
             }
@@ -374,17 +376,9 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         if (r->size - rp < sizeof h) { r->rpos = 0; continue; }
         memcpy(&h, rbuf + rp, sizeof h);
         if (h.kind == REC_WRAP) { r->rpos = 0; continue; }
-        if (h.kind != REC_FRAME || h.len > r->size / 2) { lg("ring corrupt kind=%u len=%u; resync", (unsigned)h.kind, (unsigned)h.len); r->rpos = r->wpos; waiting_idr = 1; continue; }
-        /* LAG cap: the libavc route decodes ~19-25 pictures/s, the phone sends 30 (car log
-           2026-12-13: 1523 sent vs ~2400 in over 77 s) -> the queue and the lag grow without end.
-           A picture older than LAG_MAX_US since it arrived: drop up to the next IDR, ask for one. */
-        /* car 2026-12-13: every IDR from the phone comes with SPS/PPS -> new decoder session
-           (~1.5 s to settle) -> pictures late again -> another skip: endless restarts, black.
-           So no LAG skip within LAG_GRACE_US of the last IDR sent, and no new IDR request
-           sooner than that. */
-        if (h.idr) g_lag_idr_us = now;
-        if (have_hdr && !waiting_idr && frames && !h.idr && now > h.pts_us && now - h.pts_us > LAG_MAX_US
-            && now - g_lag_idr_us > LAG_GRACE_US) {
+        if (h.kind != REC_FRAME || h.len > r->size / 2 || h.len > r->size - rp - sizeof h) { lg("ring corrupt kind=%u len=%u; resync", (unsigned)h.kind, (unsigned)h.len); r->rpos = r->wpos; waiting_idr = 1; continue; }
+        /* Discard stale references only when we can reach a fresh random access point. */
+        if (have_hdr && !waiting_idr && frames && now > h.pts_us && now - h.pts_us > LAG_MAX_US) {
             uint32_t skip, at = ring_newest_idr(rbuf, r->size, rp, wp, &skip);
             if (at != (uint32_t)-1) {
                 r->rpos = at; g_rec_taken += skip; g_lag_jumps++; g_lag_jump_pics += skip;
@@ -393,10 +387,12 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                        (unsigned)((now - h.pts_us) / 1000u), (unsigned)skip, g_lag_jumps, g_lag_jump_pics);
                 continue;
             }
-            waiting_idr = 1; g_lag_drops++;
-            if (now - last_idr_req > LAG_GRACE_US) { r->want_idr = 1; last_idr_req = now; }
-            if (g_lag_drops <= 10 || !(g_lag_drops % 50u))
-                lg("LAG picture %u ms old -> skip to the next IDR (%lu)", (unsigned)((now - h.pts_us) / 1000u), g_lag_drops);
+            if (!h.idr && (!last_idr_req || now - last_idr_req >= IDR_RETRY_US)) {
+                waiting_idr = 1; g_lag_drops++;
+                r->want_idr = 1; last_idr_req = now;
+                if (g_lag_drops <= 10 || !(g_lag_drops % 50u))
+                    lg("LAG picture %u ms old -> skip to the next IDR (%lu)", (unsigned)((now - h.pts_us) / 1000u), g_lag_drops);
+            }
         }
         if (!have_hdr || (waiting_idr && !h.idr)) skipped++;
         else {
@@ -434,19 +430,24 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             }
             if (g_flowctl && frames) {     /* libavc route: keep the DSP queue short */
                 uint64_t w0 = now_us(); int inf, waited = 0;
-                while ((inf = cm_inflight(g_fc_sent)) > (int)FC_LIMIT && !stop_requested() && !d.fatal) {
+                while ((inf = cm_inflight(g_fc_sent)) >= (int)FC_LIMIT && !stop_requested() && !d.fatal) {
                     if (now_us() - w0 > FC_WAIT_US) break;
                     usleep(2000); waited = 1;
                 }
                 if (waited) {
                     uint64_t wu = now_us() - w0;
                     g_fc_waits++; if (wu > g_fc_wait_max_us) g_fc_wait_max_us = (unsigned long)wu;
-                    if (inf > (int)FC_LIMIT && !g_drain_since) {
+                    if (inf >= (int)FC_LIMIT && !g_drain_since) {
                         g_fc_catchups++;
                         if (cm.ready && cm.avc) {
                             /* libavc route: no BMW "shown" messages to drain on. Skip to a
                                fresh IDR now and ask for it at once (this frame still goes). */
-                            fc_skip = 1; r->want_idr = 1; last_idr_req = now_us();
+                            fc.base_sent = g_fc_sent; /* recover from a failed AU without repeated timeouts */
+                            if (!cpr.on && cm.si[3].vaddr)
+                                fc.base_pics = ((volatile uint32_t *)cm.si[3].vaddr)[23];
+                            if (!h.idr && (!last_idr_req || now_us() - last_idr_req >= IDR_RETRY_US)) {
+                                fc_skip = 1; r->want_idr = 1; last_idr_req = now_us();
+                            }
                             lg("FLOWCTL %d pictures pending after %u ms -> skip to a new IDR (catch-up %lu)", inf, (unsigned)(wu / 1000u), g_fc_catchups);
                         } else {
                             g_resync = 1;
@@ -454,6 +455,26 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                         }
                     }
                     if (g_fc_waits % 500u == 1u) lg("FLOWCTL waits %lu max %lu ms catchups %lu", g_fc_waits, g_fc_wait_max_us / 1000u, g_fc_catchups);
+                }
+            }
+            if (cm.ready && cm.avc && !cpr.on) {
+                /* Preserve picture boundaries across the CIC's bare-NAL callbacks.
+                   Include the monotonic arrival stamp only when logging. */
+                const unsigned char *p = rbuf + rp + sizeof h;
+                uint32_t off = 0, slices = 0;
+                while (h.len - off >= 5u) {
+                    uint32_t l = ((uint32_t)p[off] << 24) | ((uint32_t)p[off+1] << 16) |
+                                 ((uint32_t)p[off+2] << 8) | p[off+3];
+                    unsigned type = p[off+4] & 31u;
+                    if (!l || l > h.len - off - 4u) break;
+                    if (type == 1 || type == 5) ++slices;
+                    off += l + 4u;
+                }
+                if (off != h.len || !slices || slices > 3600u) { rc = 1; break; }
+                if (slices > 1 || g_log) {
+                    char text[24]; unsigned char marker[48];
+                    sprintf(text, "AAU1%08x%08x", (unsigned)slices, g_log ? (unsigned)h.pts_us : 0u);
+                    if (video_data(marker, cm_sei_nal(marker, text, 20))) { rc = 1; break; }
                 }
             }
             if (cpr_prefix) {
@@ -514,7 +535,12 @@ sent:
                 }
             }
             waiting_idr = 0; frames++; bytes += h.len;
-            g_vid_last_us = now; g_vid_nudged = 0;
+            {
+                uint64_t stamp = now_us(), gap = stamp - g_vid_last_us;
+                if (g_vid_last_us && gap >= 16000u && gap <= 50000u)
+                    g_vid_gap_us = (3u * g_vid_gap_us + gap) / 4u;
+                g_vid_last_us = stamp; g_vid_nudged = 0;
+            }
             if (fc_skip) { fc_skip = 0; waiting_idr = 1; }   /* flow control catch-up: P frames skipped until the IDR */
         }
         __asm__ __volatile__("" ::: "memory");

@@ -5,7 +5,7 @@
 #include "aavc_c64x_intrin.h"
 
 /* Plain copy of a wd x ht block (wd 4, 8 or 16). */
-void aavc_c64x_inter_pred_luma_copy(UWORD8 *pu1_src, UWORD8 *pu1_dst, WORD32 src_strd,
+void aavc_c64x_inter_pred_luma_copy(UWORD8 *pu1_src, UWORD8 * AAVC_RESTRICT pu1_dst, WORD32 src_strd,
                                     WORD32 dst_strd, WORD32 ht, WORD32 wd, UWORD8 *pu1_tmp,
                                     WORD32 dydx)
 {
@@ -35,7 +35,7 @@ void aavc_c64x_inter_pred_luma_copy(UWORD8 *pu1_src, UWORD8 *pu1_dst, WORD32 src
  *   out = ((8-dx)(8-dy)A + dx(8-dy)B + (8-dx)dy C + dx dy D + 32) >> 6
  * Four output bytes per step: four byte-wise products (mpyu4) summed in 16-bit lanes. The
  * largest sum is 64*255+32 = 16352, so 16-bit lanes never overflow and the result is <= 255. */
-void aavc_c64x_inter_pred_chroma(UWORD8 *pu1_src, UWORD8 *pu1_dst, WORD32 src_strd,
+void aavc_c64x_inter_pred_chroma(UWORD8 *pu1_src, UWORD8 * AAVC_RESTRICT pu1_dst, WORD32 src_strd,
                                  WORD32 dst_strd, WORD32 dx, WORD32 dy, WORD32 ht, WORD32 wd)
 {
     const uint32_t wa = (uint32_t)((8 - dx) * (8 - dy)) * 0x01010101u;
@@ -45,6 +45,30 @@ void aavc_c64x_inter_pred_chroma(UWORD8 *pu1_src, UWORD8 *pu1_dst, WORD32 src_st
     const WORD32 n = 2 * wd;
     WORD32 row, col;
 
+    /* Progressive P prediction reads a different (reference) picture. Integer
+       chroma motion, including zero-motion P_SKIP, is an interleaved byte copy. */
+    if (!(dx | dy)) {
+        aavc_c64x_inter_pred_luma_copy(pu1_src, pu1_dst, src_strd, dst_strd, ht, n, 0, 0);
+        return;
+    }
+    if (!(n & 3) && (!dx || !dy)) {
+        /* One fractional axis: two taps, no read of the unused neighbour. */
+        const WORD32 delta = dx ? 2 : src_strd;
+        const uint32_t w1 = (uint32_t)(dx + dy) * 0x01010101u;
+        const uint32_t w0 = 0x08080808u - w1;
+        for (row = 0; row < ht; row++, pu1_src += src_strd, pu1_dst += dst_strd) {
+            for (col = 0; col < n; col += 4) {
+                aavc_ll a = _mpyu4ll(AAVC_LD4(pu1_src + col), w0);
+                aavc_ll b = _mpyu4ll(AAVC_LD4(pu1_src + col + delta), w1);
+                uint32_t lo = _add2(_loll(a), _loll(b));
+                uint32_t hi = _add2(_hill(a), _hill(b));
+                lo = _shr2(_add2(lo, 0x00040004u), 3);
+                hi = _shr2(_add2(hi, 0x00040004u), 3);
+                AAVC_ST4(pu1_dst + col, _spacku4(hi, lo));
+            }
+        }
+        return;
+    }
     if (n & 3) {                       /* not used by the decoder; kept for completeness */
         for (row = 0; row < ht; row++, pu1_src += src_strd, pu1_dst += dst_strd)
             for (col = 0; col < n; col++) {

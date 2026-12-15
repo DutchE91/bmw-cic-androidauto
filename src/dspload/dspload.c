@@ -139,12 +139,21 @@ static int same(const char *a, const char *b)
 static unsigned be32(const unsigned char *p) { return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3]; }
 static void put_be32(unsigned char *p, unsigned v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 
+#define HD_QUERY 0x13621cL
+#define HD_INIT  0x13622cL
+#define HD_QUERY_ORIG 0x81951834u
+#define HD_INIT_ORIG  0x81950c90u
+static unsigned aa_le32(const unsigned char *p)
+{
+    return (unsigned)p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16 | (unsigned)p[3] << 24;
+}
+
 /* step B block into the boot table; returns the new image (malloc) or NULL */
 static unsigned char *add_aargb(unsigned char *img, long *pn, int k, const char *blk_path)
 {
     unsigned char *blk, *out;
     long bn, o = 4, term = -1, n = *pn, i;
-    unsigned entry, end;
+    unsigned entry, end, query = 0, init = 0;
     int fd = open(blk_path, O_RDONLY);
     if (fd < 0) { printf("PATCH open %s err=%d\n", blk_path, errno); return NULL; }
     blk = malloc(AARGB_MAX);
@@ -155,6 +164,14 @@ static unsigned char *add_aargb(unsigned char *img, long *pn, int k, const char 
     end = AARGB_BASE + (unsigned)bn;
     entry = (unsigned)blk[8] | (unsigned)blk[9] << 8 | (unsigned)blk[10] << 16 | (unsigned)blk[11] << 24;
     if (memcmp(blk, "AARG", 4) || entry < AARGB_BASE + 32 || entry >= end) { printf("PATCH %s bad header\n", blk_path); free(blk); return NULL; }
+    if (aa_le32(blk + 4) == 2) {
+        query = aa_le32(blk + 24); init = aa_le32(blk + 28);
+        if (k != 0 || be32(img + HD_QUERY) != HD_QUERY_ORIG || be32(img + HD_INIT) != HD_INIT_ORIG ||
+            query < AARGB_BASE + 32 || query >= end || init < AARGB_BASE + 32 || init >= end ||
+            ((query | init) & 3u) || query == init) {
+            printf("PATCH HD requires original C1A allocation callbacks\n"); free(blk); return NULL;
+        }
+    } else if (aa_le32(blk + 4) != 1) { free(blk); return NULL; }
     while (o + 4 <= n) {                               /* walk the sections, check no overlap */
         unsigned sn = be32(img + o), sa;
         if (sn == 0) { term = o; break; }              /* terminator: one zero word, file end */
@@ -177,6 +194,7 @@ static unsigned char *add_aargb(unsigned char *img, long *pn, int k, const char 
     for (i = 0; i < bn; i += 4)                        /* boot table: big-endian words of LE memory */
         put_be32(out + term + 8 + i, (unsigned)blk[i] | (unsigned)blk[i + 1] << 8 | (unsigned)blk[i + 2] << 16 | (unsigned)blk[i + 3] << 24);
     memcpy(out + term + 8 + bn, img + term, n - term);
+    if (query) { put_be32(out + HD_QUERY, query); put_be32(out + HD_INIT, init); }
     put_be32(out + kImage[k].proc_off, entry);
     *pn = n + 8 + bn;
     printf("PATCH aargb %ld bytes at 0x%08x, process() 0x%08x -> 0x%08x\n", bn, AARGB_BASE, kImage[k].proc_old, entry);
@@ -197,6 +215,12 @@ static int strip_aargb(unsigned char *img, long *pn)
         if (sn == 0 || o + len > n) break;
         if (sa == AARGB_BASE && sn >= 32 && be32(img + o + 8) == 0x47524141u) {   /* header word 0, "AARG" */
             unsigned entry = be32(img + o + 16), orig = be32(img + o + 20);
+            if (be32(img + o + 12) == 2) {
+                if (n - len != kImage[0].size || o < HD_INIT + 4 ||
+                    be32(img + HD_QUERY) != be32(img + o + 32) ||
+                    be32(img + HD_INIT) != be32(img + o + 36)) return -1;
+                put_be32(img + HD_QUERY, HD_QUERY_ORIG); put_be32(img + HD_INIT, HD_INIT_ORIG);
+            }
             memmove(img + o, img + o + len, n - o - len);
             n -= len;
             for (i = 0; i < N(kImage); i++)

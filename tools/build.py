@@ -124,6 +124,7 @@ def build_libcicaa(t, b, mbedtls):
            '-I' + str(mbedtls / 'include'), '-I' + str(mbedtls / 'library')]
     flags = ['-m4', '-ml', '-std=c99', '-D_QNX_SOURCE', '-fPIC', '-Os', '-Wall',
              '-DMBEDTLS_CONFIG_FILE=<cicaa_config.h>'] + inc
+    if HD: flags.append('-DAA_HD')
     patched = patched_sources(b, mbedtls)
     srcs = [patched.get(f.name, f) for f in sorted((mbedtls / 'library').glob('*.c'))
             if f.name not in ('net_sockets.c', 'timing.c')]
@@ -266,12 +267,14 @@ def build_aargb(t, b):
     inc = ['-I' + str(root / 'include'), '-I' + str(SRC / 'aavc/c64x'), '-I' + str(L / 'common'),
            '-I' + str(L / 'decoder'), '-I' + str(SRC / 'aavc')]
     opts = ['-mv6400', '--abi=coffabi', '--mem_model:data=far', '-q']
+    if HD: opts.append('-DAA_HD')
     # libavc (third party, Apache-2.0): its own warnings are not counted
     avc = [p for s in ('common', 'decoder') for p in sorted((L / s).glob('*.c'))
            if p.name not in ('ithread.c', 'ih264_resi_trans_quant.c')]
     (d / 'obj').mkdir(exist_ok=True)
     c6('cl6x', opts + ['-O3', '--gcc', '-DNDEBUG', '--no_warnings', '-fr' + 'obj'] + inc + ['-c'] + avc)
     own = []
+    shutil.copyfile(SRC / 'aargb/aa_bank.h', d / 'aa_bank.h')
     shutil.copyfile(SRC / 'aargb/aargb_conv.h', d / 'aargb_conv.h')
     for f in ('aargb/aargb.c', 'aargb/aargb_conv.c', 'aavc/aavc_dsp.c', 'aavc/aavc_arch.c', 'aavc/aavc_ithread.c', 'aavc/aavc_stack.asm',
               'aavc/c64x/aavc_c64x_inter.c', 'aavc/c64x/aavc_c64x_luma.c',
@@ -318,10 +321,17 @@ def build_plugin(t, b):
     return out
 
 
+HD = False
+
 def main():
+    global HD
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', default=str(ROOT / 'out'))
+    ap.add_argument('--hd', action='store_true', help='C1A only: reserve a second decoder bank and request 720p')
     args = ap.parse_args()
+    HD = args.hd
+    if HD and os.environ.get('CIC_CPR') == '1':
+        raise SystemExit('720p requires our DSP decoder')
     out = Path(args.out)
     b = out / 'build'
     b.mkdir(parents=True, exist_ok=True)
@@ -375,7 +385,8 @@ def main():
     print(f'USB stick content ready in {usb}')
     # Release zip: extract to the root of the stick. Includes the license texts
     # (libcicaa.so contains mbed TLS, Apache-2.0).
-    rel = out / f'AAPlugin-{ver}-usb.zip'
+    variant = '-720p-C1A' if HD else ''
+    rel = out / f'AAPlugin-{ver}{variant}-usb.zip'
     with zipfile.ZipFile(rel, 'w', zipfile.ZIP_DEFLATED) as z:
         for f in sorted(usb.rglob('*')):
             if f.is_file():

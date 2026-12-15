@@ -15,6 +15,9 @@ void conv_row_sp(uint32_t *d, const uint8_t *yl, const uint8_t *uvl, uint32_t w)
 void conv_row_argb(uint32_t *d, const uint8_t *yl, const uint8_t *ul, const uint8_t *vl,
                    uint32_t cstep, uint32_t w);
 
+/* One aligned 32x8 region including its four chroma rows. */
+uint32_t tile_hash_nv12(const uint8_t *y, const uint8_t *uv, uint32_t pitch, uint32_t cpitch);
+
 /* hash of rows yy0..yy0+rows-1, columns x0..x0+w-1 (chroma at half the columns; 4:2:0 when
  * fmt == 1, 4:2:2 when 2, 4:2:0 semi-planar when 3: U = interleaved Cb,Cr, V unused) */
 uint32_t strip_hash(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint32_t pitch,

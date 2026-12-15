@@ -38,18 +38,27 @@ void conv_row_sp(uint32_t *d, const uint8_t *yl, const uint8_t *uvl, uint32_t w)
         *d++ = (uint32_t)uvl[x] | (uint32_t)yl[x] << 8 | (uint32_t)uvl[x + 1] << 16 | (uint32_t)yl[x + 1] << 24;
 }
 
-static inline uint32_t clamp8(int32_t v) { return v < 0 ? 0u : v > 255 ? 255u : (uint32_t)v; }
+/* Signed Q8 channels stay 32-bit until rounding. SPACKU4 clips all four
+   channels in one instruction, including under/over-range luma. */
+static inline uint32_t argb(int32_t c, int32_t rv, int32_t gc, int32_t bu)
+{
+    return _spacku4(_pack2(255, (c + rv) >> 8), _pack2((c + gc) >> 8, (c + bu) >> 8));
+}
 
-void conv_row_argb(uint32_t *d, const uint8_t *yl, const uint8_t *ul,
+/* Only the PCI staging destination is disjoint. U and V can alias (NV12). */
+void conv_row_argb(uint32_t * AAVC_RESTRICT d, const uint8_t *yl, const uint8_t *ul,
                    const uint8_t *vl, uint32_t cstep, uint32_t w)
 {
     uint32_t x;
     for (x = 0; x + 2 <= w; x += 2) {
         int32_t cb = (int32_t)ul[(x >> 1) * cstep] - 128, cr = (int32_t)vl[(x >> 1) * cstep] - 128;
-        int32_t rv = 459 * cr + 128, gc = -55 * cb - 136 * cr + 128, bu = 541 * cb + 128;
-        int32_t c0 = 298 * ((int32_t)yl[x] - 16), c1 = 298 * ((int32_t)yl[x + 1] - 16);
-        d[x]     = 0xff000000u | clamp8((c0 + rv) >> 8) << 16 | clamp8((c0 + gc) >> 8) << 8 | clamp8((c0 + bu) >> 8);
-        d[x + 1] = 0xff000000u | clamp8((c1 + rv) >> 8) << 16 | clamp8((c1 + gc) >> 8) << 8 | clamp8((c1 + bu) >> 8);
+        uint32_t uv = _pack2(cr, cb);
+        aavc_ll rb = _mpy2ll(uv, _pack2(459, 541));
+        int32_t rv = (int32_t)_hill(rb) + 128, gc = _dotp2(uv, 0xff78ffc9u /* -136, -55 */) + 128;
+        int32_t bu = (int32_t)_loll(rb) + 128;
+        aavc_ll y = _mpy2ll(_sub2(_pack2(yl[x+1], yl[x]), 0x00100010u), _pack2(298, 298));
+        d[x] = argb((int32_t)_loll(y), rv, gc, bu);
+        d[x+1] = argb((int32_t)_hill(y), rv, gc, bu);
     }
 }
 
@@ -58,12 +67,37 @@ void conv_row_argb(uint32_t *d, const uint8_t *yl, const uint8_t *ul,
 static inline uint32_t mix(uint32_t h, uint32_t v) { return (((h << 5) | (h >> 27)) ^ v) * 0x01000193u; }
 
 /* n bytes from p (any alignment), into h */
+uint32_t tile_hash_nv12(const uint8_t *y, const uint8_t *uv, uint32_t pitch, uint32_t cpitch)
+{
+    uint32_t a = 1, b = 3, c = 5, d = 7, i, j;
+    for (i = 0; i < 12; i++) {
+        const uint8_t *p = i < 8 ? y + i * pitch : uv + (i - 8) * cpitch;
+        for (j = 0; j < 32; j += 16) {
+            aavc_ll ab = AAVC_LD8(p + j), cd = AAVC_LD8(p + j + 8);
+            a = mix(a, _loll(ab)); b = mix(b, _hill(ab));
+            c = mix(c, _loll(cd)); d = mix(d, _hill(cd));
+        }
+    }
+    return mix(mix(mix(a, b), c), d);
+}
+
 static uint32_t hash_bytes(uint32_t h, const uint8_t *p, uint32_t n)
 {
     uint32_t i = 0, a = h, b = 0x9e3779b9u;
-    for (; i + 8 <= n; i += 8) {                 /* two independent chains */
+    uint32_t c = 0x243f6a88u, d = 0xb7e15163u;
+    /* Four independent chains to overlap the C64x multiply latency. */
+    for (; i + 16 <= n; i += 16) {
+        aavc_ll ab = AAVC_LD8(p + i), cd = AAVC_LD8(p + i + 8);
+        a = mix(a, _loll(ab));
+        b = mix(b, _hill(ab));
+        c = mix(c, _loll(cd));
+        d = mix(d, _hill(cd));
+    }
+    a = mix(a, c);
+    b = mix(b, d);
+    if (i + 8 <= n) {
         a = mix(a, AAVC_LD4(p + i));
-        b = mix(b, AAVC_LD4(p + i + 4));
+        b = mix(b, AAVC_LD4(p + i + 4)); i += 8;
     }
     for (; i < n; i++) a = mix(a, p[i]);
     return a ^ (b * 0x85ebca6bu);

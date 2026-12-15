@@ -47,7 +47,7 @@ static int ring_put(ring_hdr *r,const av_packet *p)
         } else return 1;
     } else if(need+4>rd-w) return 1;
     memset(&h,0,sizeof h);h.kind=REC_FRAME;h.len=(uint32_t)p->size;h.idr=frame_is_idr(p->data,p->size);
-    h.pts_us=now_us();
+    h.pts_us=p->received_us ? p->received_us : now_us();
     memcpy(data+w,&h,sizeof h);memcpy(data+w+sizeof h,p->data,p->size);
     __asm__ __volatile__("" ::: "memory");
     r->wpos=(w+need)%r->size;

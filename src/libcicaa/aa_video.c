@@ -7,6 +7,12 @@ int access(const char *,int); /* unistd.h clashes with static lock */
 #define F_OK 0
 #endif
 #include "aa_video.h"
+#ifndef CICAA_HOST_TEST
+#include "aa_baseline.h"
+#include "aap_paths.h"
+#include <stdio.h>
+#include <time.h>
+#endif
 #define AV_SLOTS 8
 #define AV_LIMIT 262144
 #define AV_PARAM 4096
@@ -48,6 +54,11 @@ int av_open(aa_log_fn log,unsigned w,unsigned h) {
 int av_push(int id,const unsigned char *in,size_t n) {
  unsigned char tsps[AV_PARAM],tpps[AV_PARAM]; size_t sn,pn,off,prefix,pos,next,np,len,total=0;
  uint64_t pts=0; int changed=0,saw_params=0,vcl=0,idr=0,rc=-1; av_packet config={0},frame={0};
+#ifndef CICAA_HOST_TEST
+ struct timespec arrival;
+ if(!clock_gettime(CLOCK_MONOTONIC,&arrival))
+  frame.received_us=(uint64_t)arrival.tv_sec*1000000u+(uint64_t)arrival.tv_nsec/1000u;
+#endif
  if(!in || (id!=0 && id!=1) || n>AV_LIMIT) return -1;
  off=id==0?8:0;if(n<=off)return -1;
  if(id==0) {size_t j;for(j=0;j<8;j++)pts=(pts<<8)|in[j];}
@@ -81,6 +92,19 @@ int av_push(int id,const unsigned char *in,size_t n) {
  if(vcl && (!sn || !pn || ((need_idr || changed) && !idr)))goto done;
  if(id==1 && vcl)goto done; /* untimestamped media cannot acquire an invented PTS */
  if(changed && sn && pn) {
+#ifndef CICAA_HOST_TEST
+  {
+   aa_sps v={0};
+   int ok=aa_baseline(tsps,sn,tpps,pn,&v);
+   if(logger)logger("AA SPS profile=%u level=%u %ux%u refs=%u baseline_ok=%d",
+                    (unsigned)tsps[1],v.level,v.w,v.h,v.refs,ok);
+   if(width==1280 && (!ok || v.w!=width || v.h!=height || sn+pn+8>110)) {
+    FILE *f=fopen(AAP_SD_ONLY,"w"); if(f)fclose(f);
+    if(logger)logger("AA unsupported HD parameters, SD on reconnect");
+    goto done;
+   }
+  }
+#endif
   config.size=11+sn+pn;config.data=malloc(config.size);if(!config.data)goto done;config.kind=AV_CONFIG;
   config.data[0]=1;memcpy(config.data+1,tsps+1,3);config.data[4]=0xff;config.data[5]=0xe1;
   config.data[6]=(unsigned char)(sn>>8);config.data[7]=(unsigned char)sn;memcpy(config.data+8,tsps,sn);

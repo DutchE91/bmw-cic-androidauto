@@ -47,7 +47,7 @@ typedef struct {
     int enc;
     unsigned char rx[RXCAP]; size_t rxn;
     unsigned char msg[RXCAP]; size_t msgn;     /* reassembled (decrypted) message */
-    int msg_ch, msg_flags;
+    int msg_ch, msg_flags, partial, hd;
     unsigned char tin[65536]; size_t tin_r, tin_w;
     unsigned char tout[65536]; size_t tout_n;
     /* video */
@@ -158,7 +158,7 @@ static int send_msg(aa_t *a, int ch, int ctrl, int msgid, const unsigned char *b
 static int read_msg(aa_t *a, int timeout_ms)
 {
     int waited = 0;
-    a->msgn = 0;
+    if (!a->partial) a->msgn = 0;
     for (;;) {
         while (a->rxn >= 4) {
             int ch = a->rx[0], fl = a->rx[1];
@@ -192,7 +192,8 @@ static int read_msg(aa_t *a, int timeout_ms)
             memmove(a->rx, a->rx + hdr + sz, a->rxn - hdr - sz);
             a->rxn -= hdr + sz;
             a->msg_ch = ch; a->msg_flags = fl;
-            if (fl & F_LAST) return 1;
+            a->partial = !(fl & F_LAST);
+            if (!a->partial) return 1;
         }
         if (waited >= timeout_ms) return 0;
         {
@@ -224,7 +225,8 @@ extern int cicaa_entropy(void *d, unsigned char *o, size_t n, size_t *olen);
  * kind 2 = relative (rotary, value = signed steps). */
 #include <pthread.h>
 static pthread_mutex_t g_inmu = PTHREAD_MUTEX_INITIALIZER;
-static struct { int kind, code, val; } g_inq[32];
+static unsigned long long mono_us(void);
+static struct { int kind, code, val; unsigned long long queued; } g_inq[32];
 static unsigned g_inw, g_inr;
 static volatile int g_proj = 1;        /* 1 projected (AA on screen), 0 native */
 static volatile int g_proj_req;        /* 1 = plugin asks projection back */
@@ -232,7 +234,7 @@ int cicaa_input(int kind, int code, int value)
 {
     int ok = 0;
     pthread_mutex_lock(&g_inmu);
-    if (g_inw - g_inr < 32) { unsigned i = g_inw++ % 32; g_inq[i].kind = kind; g_inq[i].code = code; g_inq[i].val = value; ok = 1; }
+    if (g_inw - g_inr < 32) { unsigned i = g_inw++ % 32; g_inq[i].kind = kind; g_inq[i].code = code; g_inq[i].val = value; g_inq[i].queued = mono_us(); ok = 1; }
     pthread_mutex_unlock(&g_inmu);
     return ok ? 0 : -1;
 }
@@ -337,9 +339,16 @@ static int send_sd_response(aa_t *a)
        top-left corner (see aap_paths.h). video.txt overrides margins/dpi; then the UI is
        centred by the phone (no ui_config) and geom.txt must match. */
     vfile = video_cfg(&mw, &mh, &dpi);
+#ifdef AA_HD
+    a->hd = access(AAP_SD_ONLY, F_OK) != 0;
+    if (a->hd) {
+        mw = 0; mh = 240; dpi = 180; vfile = g_video_topleft = 1;
+        a->lg("AA HD 1280x720/30 UI 1280x480 top 180dpi");
+    }
+#endif
     memset(&ch, 0, sizeof ch); memset(&sub, 0, sizeof sub); memset(&cfg, 0, sizeof cfg);
     /* v19: field 2 frame_rate 2 = 30 fps (1 = 60 fps, what v13-v18 requested). */
-    pb_u(&cfg, 1, 1); pb_u(&cfg, 2, 2); pb_u(&cfg, 3, mw); pb_u(&cfg, 4, mh); pb_u(&cfg, 5, dpi);
+    pb_u(&cfg, 1, a->hd ? 2 : 1); pb_u(&cfg, 2, 2); pb_u(&cfg, 3, mw); pb_u(&cfg, 4, mh); pb_u(&cfg, 5, dpi);
     /* VideoConfiguration field 11 ui_config { 1 margins { 2 bottom, 4 right } }: AA puts
        its UI area in the top-left corner instead of centring it. */
     if (!vfile || g_video_topleft) {
@@ -389,7 +398,7 @@ static void send_sensor_events(aa_t *a)
 }
 
 #define VACK_MAX 2
-#define VACK_HOLD_MS 400
+#define VACK_HOLD_MS 100
 static unsigned g_vack_pend; static long g_vack_since; static unsigned long g_vack_held, g_vack_forced;
 static long mono_ms_core(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 static int vack_busy(void) { int b = av_native_backlog(); return b >= VACK_MAX; }
@@ -401,7 +410,8 @@ static long g_vack_last; static int g_vack_gap = -1;
 static int vack_gap(aa_t *a)
 {
     if (g_vack_gap < 0) {
-        int fps = 25; FILE *f = fopen(VACK_MAXFPS_FILE, "r");
+        int fps = 0; /* 30 fps negotiated, use backpressure without a second timer */
+        FILE *f = fopen(VACK_MAXFPS_FILE, "r");
         if (f) { int v; if (fscanf(f, "%d", &v) == 1 && (v == 0 || (v >= 5 && v <= 60))) fps = v; fclose(f); }
         g_vack_gap = fps ? 1000 / fps : 0;
         a->lg("VACK maxfps %d (gap %d ms), DSP backlog limit %d", fps, g_vack_gap, VACK_MAX);
@@ -416,7 +426,7 @@ static int vack_send(aa_t *a)
     g_vack_last = mono_ms_core();
     return send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n) ? -1 : 0;
 }
-/* from the main loop (every <= 20 ms): release held ACKs once the DSP caught up */
+/* from the main loop (5 ms idle poll): release held ACKs once the DSP caught up */
 static void vack_poll(aa_t *a)
 {
     int forced;
@@ -424,7 +434,10 @@ static void vack_poll(aa_t *a)
     forced = mono_ms_core() - g_vack_since >= VACK_HOLD_MS;
     if (!forced && (vack_busy() || vack_early(a))) return;
     if (forced && g_vack_forced++ % 50 == 0) a->lg("VACK held %d ms, sent anyway (forced %lu, held %lu)", VACK_HOLD_MS, g_vack_forced, g_vack_held);
-    while (g_vack_pend) { g_vack_pend--; if (vack_send(a)) break; }
+    /* Release one credit per poll. A burst after a stall rebuilds the queue. */
+    --g_vack_pend;
+    if (g_vack_pend) g_vack_since = mono_ms_core();
+    vack_send(a);
 }
 
 static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
@@ -459,7 +472,7 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
        max_unacked 1 the phone sends the next picture only after our ACK, and its encoder
        drops what it cannot send. So the ACK waits while the DSP has VACK_MAX or more
        pictures queued (no queue, no lag), at most VACK_HOLD_MS (the phone must not time out). */
-    if (vack_busy() || vack_early(a)) { if (!g_vack_pend++) g_vack_since = mono_ms_core(); ++g_vack_held; }
+    if (g_vack_pend || vack_busy() || vack_early(a)) { if (!g_vack_pend++) g_vack_since = mono_ms_core(); ++g_vack_held; }
     else if (vack_send(a)) return -1;
     /* v47 LIVE1: reader (cicaalive) attached late -> force a fresh IDR by
        toggling video focus native(2) -> projected(1). */
@@ -479,13 +492,11 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
  *  6 RelativeEvent{1 Rel{1 keycode, 2 delta}}}. Also projection re-request. */
 static void input_drain(aa_t *a)
 {
-    mic_poll(a);                     /* car microphone -> channel 7 while the phone listens */
-    vack_poll(a);                    /* video ACKs held while the DSP is behind */
     for (;;) {
-        int kind, code, val; pb_t ev, outer, item; unsigned long long ts;
+        int kind, code, val; pb_t ev, outer, item; unsigned long long ts, queued;
         pthread_mutex_lock(&g_inmu);
         if (g_inr == g_inw) { pthread_mutex_unlock(&g_inmu); break; }
-        { unsigned i = g_inr++ % 32; kind = g_inq[i].kind; code = g_inq[i].code; val = g_inq[i].val; }
+        { unsigned i = g_inr++ % 32; kind = g_inq[i].kind; code = g_inq[i].code; val = g_inq[i].val; queued = g_inq[i].queued; }
         pthread_mutex_unlock(&g_inmu);
         if (kind == CICAA_IN_BYEBYE) {
             /* Disconnect button: ByeByeRequest{1 reason = 1 USER_SELECTION} on the control
@@ -526,8 +537,10 @@ static void input_drain(aa_t *a)
         if (kind == CICAA_IN_KEY) { pb_u(&item, 2, val ? 1 : 0); pb_u(&item, 3, 0); pb_u(&item, 4, 0); pb_msg(&outer, 1, &item); pb_msg(&ev, 4, &outer); }
         else { pb_s32(&item, 2, val); pb_msg(&outer, 1, &item); pb_msg(&ev, 6, &outer); }
         send_msg(a, CH_INPUT, 0, 0x8001, ev.b, ev.n);
-        a->lg("V49 input kind=%d code=%d val=%d", kind, code, val);
+        a->lg("V49 input kind=%d code=%d val=%d queue_to_send_us=%lu", kind, code, val, (unsigned long)(mono_us() - queued));
     }
+    mic_poll(a);
+    vack_poll(a);
     {   /* IDR request of a (re)attached cicaalive: answered here, every <= 100 ms. 1.0 only
            checked it in on_video(), i.e. when the phone sent a frame - which it does not do
            while the screen is static, so the picture stayed black after a display restart. */
@@ -638,7 +651,7 @@ static int dispatch(aa_t *a, int *stage, char *summary, size_t sn)
             hexline(a, "AA video start", b, n);
             /* field 1 = session id */
             if (n >= 2 && b[0] == 0x08) a->vsession = b[1] & 0x7f;
-            if (av_open(a->lg, 800, 480)) { snprintf(summary,sn,"V13 adapter not available"); return 1; }
+            if (av_open(a->lg, a->hd ? 1280 : 800, a->hd ? 720 : 480)) { snprintf(summary,sn,"V13 adapter not available"); return 1; }
             if (*stage < 6) *stage = 6;
             snprintf(summary, sn, "VIDEO START session %d", a->vsession);
             return 0;
@@ -777,15 +790,14 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
     else if (a->cfd >= 0) { close(a->cfd); a->cfd = -1; }
     st("AA: session active");
 
-    /* 4.. main loop: up to 10 min or 60 s of silence. read_msg() waits at most 20 ms, so
-       iDrive input queued while the phone sends nothing (static screen) leaves after
-       <= 20 ms instead of <= 100 ms; 3000 empty passes are still 60 s. */
+    /* Bound input and ACK polling latency independently of incoming video. */
     g_proj = 1; g_proj_req = 0;
-    for (i = 0; idle < 3000; ++i) {
+    g_vack_pend = 0; g_vack_last = 0; g_vack_gap = -1;
+    for (i = 0; idle < 12000; ++i) {
         int r;
         if (av_failed()) { snprintf(summary,sn,"V13 video backend failure (see log)"); break; }
         input_drain(a);
-        r = read_msg(a, 20);
+        r = read_msg(a, 5);
         if (r == 0) { ++idle; continue; }
         if (r < 0) {
             lg("AA session read rc=%d", r);

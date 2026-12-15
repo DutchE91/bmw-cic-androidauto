@@ -232,10 +232,11 @@ static void ck_poll(volatile uint32_t *stv)
 }
 
 /* Flow control (switch "flowctl" in vlead_ms.txt): pictures sent to libavc and not yet
- * decoded = AUs sent since a base - libavc calls (status word 31) since that base.
+ * decoded = AUs sent since a base - decoded pictures (status word 23) since that base.
  * Rebased when it goes negative (SEI/non-AU or a missed count) or the session changes.
  * Returns -1 when the status block cannot be read (no libavc route). */
-static struct { uint32_t session, base_calls; unsigned long base_sent; int have; } fc;
+static struct { uint32_t session, base_pics; unsigned long base_sent; int have; } fc;
+static uint32_t fc_first;
 static int cm_inflight(unsigned long sent)
 {
     volatile uint32_t *stv;
@@ -246,14 +247,18 @@ static int cm_inflight(unsigned long sent)
     if (cpr.on) { if (cpr_decoded(&calls)) { fc.have = 0; return -1; } }
     else {
         if (stv[0] != 0x53524141u || stv[4] != cm.session || (int32_t)stv[20] < 2) { fc.have = 0; return -1; }
-        calls = stv[31];
+        calls = stv[23];
+        if (stv[1] >= 4 && (!fc.have || fc.session != cm.session)) {
+            fc.have = 1; fc.session = cm.session;
+            fc.base_pics = calls - stv[45]; fc.base_sent = fc_first;
+        }
     }
     if (!fc.have || fc.session != cm.session) {
-        fc.have = 1; fc.session = cm.session; fc.base_calls = calls; fc.base_sent = sent;
+        fc.have = 1; fc.session = cm.session; fc.base_pics = calls; fc.base_sent = sent;
         return 0;
     }
-    d = (long)(sent - fc.base_sent) - (long)(calls - fc.base_calls);
-    if (d < 0) { fc.base_calls = calls; fc.base_sent = sent; d = 0; }
+    d = (int32_t)((uint32_t)(sent - fc.base_sent) - (calls - fc.base_pics));
+    if (d < 0) { fc.base_pics = calls; fc.base_sent = sent; d = 0; }
     return (int)d;
 }
 
@@ -261,6 +266,8 @@ static void *cm_thread(void *u)
 {
     volatile uint32_t *stv = (volatile uint32_t *)cm.si[3].vaddr;
     uint32_t last_seq = 0, cam_gone_ms = 0, last_log = 0, t = 0;
+    uint32_t seen_session = 0, hist[51] = {0}, samples = 0, slow = 0;
+    uint64_t report = 0;
     int have_pic = 0;
     (void)u;
     /* car run 5 (2026-12-11): gf_vcap_bind_to_layer(vcap, -1) SIGSEGVed: the second argument
@@ -284,6 +291,7 @@ static void *cm_thread(void *u)
     while (!cm.quit) {
         int cam = access(AAP_CAM_FLAG, F_OK) == 0 || access(AAP_PARK_FLAG, F_OK) == 0;   /* camera view, or AA hidden (fast switch) */
         uint32_t magic = stv[0], session = stv[4], seq = stv[2], buf = stv[3];
+        uint32_t stamp = stv[44];
         usleep(1000); t += 1;
         /* camera / PDC (or AA parked) first: L1 and the capture go back even while the DSP is
            between sessions, the status block not valid yet */
@@ -291,11 +299,45 @@ static void *cm_thread(void *u)
         if (lr.ok) {   /* layer route: present the DSP's picture, keep our list shown */
             if (magic != 0x53524141u || session != cm.session) continue;
             ck_poll(stv);
+            if (session != seen_session) {
+                last_seq = samples = slow = 0; seen_session = session;
+                memset(hist, 0, sizeof hist); report = now_us();
+            }
             if (lr.shown) lr_show_ours(now_us(), 0);
-            if (seq == last_seq) continue;
+            if (now_us() - report >= 5000000u) {
+                unsigned k = 0, total = 0;
+                for (; k < 50 && samples; ++k) {
+                    total += hist[k];
+                    if (total * 100u >= samples * 95u) break;
+                }
+                lg("LR perf decoded=%u sentVRAM=%u presented=%lu misses=%lu calls=%u local=%u ext=%u err=%u pci=%u samples=%u receive_to_flip_p95_bin_ms=%u",
+                   (unsigned)stv[23], (unsigned)seq, lr.flips, lr.misses, (unsigned)stv[31],
+                   (unsigned)stv[27], (unsigned)stv[42], (unsigned)stv[43], (unsigned)stv[10],
+                   (unsigned)samples, samples ? 5*(k+1) : 0);
+                if (stv[1] >= 5)
+                    lg("LR DSP decode_us=%u mean_us=%u max_us=%u l2_us=%u metadata_skipped=%u transfer_us=%u",
+                       (unsigned)stv[24], (unsigned)stv[26], (unsigned)stv[25],
+                       (unsigned)stv[46], (unsigned)stv[47], (unsigned)stv[30]);
+                if (samples >= 30 && k >= 20) ++slow; else slow = 0;
+                samples = 0; memset(hist, 0, sizeof hist); report = now_us();
+            }
+            if (cm.w == 1280 && ((int32_t)stv[20] < 0 || slow >= 2) &&
+                access(AAP_SD_ONLY, F_OK) != 0) {
+                FILE *f = fopen(AAP_SD_ONLY, "w");
+                if (f) { fclose(f); lg("HD decoder or latency failure: SD next connection"); }
+            }
+            if (!seq || seq == last_seq || stv[2] != seq || stv[4] != session) continue;
             last_seq = seq;
             if (!have_pic) { have_pic = 1; lg("CARMINE first picture from the DSP (seq %u, layer route)", (unsigned)seq); }
-            lr_picture(buf);
+            {
+                unsigned long before = lr.flips;
+                lr_picture(buf);
+                if (before == lr.flips) continue;
+                if (stv[1] >= 4 && stamp) {
+                    uint32_t bin = ((uint32_t)now_us() - stamp) / 5000u;
+                    hist[bin < 50 ? bin : 50]++; samples++;
+                }
+            }
             if (!lr.shown) lr_show_ours(now_us(), 1);
             cm.flips++;
             continue;

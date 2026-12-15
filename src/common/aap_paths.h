@@ -6,6 +6,7 @@
 #define AAP_PATHS_H
 #define AAP_VERSION   "1.1.2"
 #define AAP_DIR       "/mnt/hbdebug/aap"            /* HDD: binaries + certificate (installer) */
+#define AAP_SD_ONLY "/dev/shmem/aap.sd-only" /* retry SD on next connection until reboot */
 #define AAP_LOGS_ON   AAP_DIR "/logs.on"            /* exists = logging enabled */
 #define AAP_LOGDIR    AAP_DIR "/logs"               /* log files (only when enabled) */
 #define AAP_ZOOM_ON   AAP_DIR "/zoom.on"            /* screen mode Left (old Fullscreen, Zoom Mode button) */

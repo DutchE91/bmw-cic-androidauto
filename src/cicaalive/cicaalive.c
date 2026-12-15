@@ -400,26 +400,34 @@ static int data(const unsigned char *s, uint32_t len)
 #define VBUF_OVER   0x1000u          /* filler runs this far past the wrap */
 static uint32_t g_vpos;              /* bytes stored in the DSP video ring this session */
 static unsigned char g_filler[VBUF_GUARD + VBUF_OVER];
-static int video_data(const unsigned char *s, uint32_t len)
+/* A large HD IDR can exceed the usual 60 KiB wrap guard. Move the
+ * boundary into filler before sending it. Keep each filler below 64 KiB. */
+static int video_pad(uint32_t rem)
 {
-    uint32_t rem, pad;
-    if (data(s, len)) return -1;
-    g_vpos += len;
-    rem = (0u - g_vpos) & (VBUF_RING - 1);       /* bytes to the next boundary (0 = on it) */
-    if (rem >= VBUF_GUARD) return 0;
-    pad = rem + VBUF_OVER;
-    memset(g_filler, 0xff, pad);
-    g_filler[0] = 0; g_filler[1] = 0;             /* 4-byte NAL length (AVC format), < 64 KB */
-    g_filler[2] = (unsigned char)((pad - 4) >> 8); g_filler[3] = (unsigned char)(pad - 4);
-    g_filler[4] = 12;                             /* nal_unit_type 12 = filler data */
-    g_filler[pad - 1] = 0x80;                     /* rbsp stop bit */
-    if (data(g_filler, pad)) return -1;
-    g_vpos += pad;
-    lg("PAD %u -> %u", (unsigned)pad, (unsigned)g_vpos);
+    uint32_t left = rem + VBUF_OVER;
+    while (left) {
+        uint32_t pad = left > sizeof g_filler ? VBUF_GUARD - VBUF_OVER : left;
+        memset(g_filler, 0xff, pad);
+        g_filler[0] = g_filler[1] = 0;
+        g_filler[2] = (unsigned char)((pad - 4) >> 8);
+        g_filler[3] = (unsigned char)(pad - 4);
+        g_filler[4] = 12; g_filler[pad-1] = 0x80;
+        if (data(g_filler, pad)) return -1;
+        g_vpos += pad; left -= pad;
+    }
+    lg("PAD -> %u", (unsigned)g_vpos);
     return 0;
 }
+static int video_data(const unsigned char *s, uint32_t len)
+{
+    uint32_t rem = (0u - g_vpos) & (VBUF_RING - 1);
+    if (rem && len > rem && video_pad(rem)) return -1;
+    if (data(s, len)) return -1;
+    g_vpos += len;
+    rem = (0u - g_vpos) & (VBUF_RING - 1);
+    return rem < VBUF_GUARD ? video_pad(rem) : 0;
+}
 
-/* video stream header, as writer_dm642 emitted for cic_f2 (car_logs/v46 capture) */
 static int send_header(const uint8_t *avcc, uint32_t n, unsigned w, unsigned h)
 {
     /* exact 92-byte blob from capture (words LE); host pointers at 0x00/0x58 kept */

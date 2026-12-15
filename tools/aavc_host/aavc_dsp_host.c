@@ -9,15 +9,27 @@
 #include <stdint.h>
 #include "aavc_dsp.h"
 
+/* AAVC_LARGE_ARENA=1 is for profiling only. */
 #define ARENA (16u << 20)
+#if AAVC_LINK_BYTES > ARENA
+#error Host backing array too small
+#endif
+uint32_t aavc_host_bytes = AAVC_LINK_BYTES, aavc_host_failed;
+uint32_t aavc_host_budget(void);
+void aavc_host_alloc_log(uint32_t offset, int32_t bytes)
+{
+    if (getenv("AAVC_ALLOC_LOG")) printf("alloc %u %d\n", offset, bytes);
+}
 uint8_t aa_zero_start[1], aa_zero_end[1];
 uint8_t aa_cinit[8];                       /* empty .cinit: size 0 */
-uint8_t aa_arena_start[ARENA], aa_arena_end[1], aa_stack_top[1];   /* end: see aavc_dsp.c AAVC_HOST */
+uint8_t aa_arena_start[ARENA] __attribute__((aligned(128)));
+uint8_t aa_stack_top[1];   /* end: see aavc_dsp.c AAVC_HOST */
 
 int32_t aavc_on_stack(int32_t (*fn)(void *), void *arg, void *top) { (void)top; return fn(arg); }
 
 int main(int argc, char **argv)
 {
+    if (argc < 2) return 2;
     FILE *f = fopen(argv[1], "rb"), *yf = argc > 2 ? fopen(argv[2], "wb") : 0;
     uint8_t *bs, *nal, sp[256];
     long n, i, s, e;
@@ -26,9 +38,16 @@ int main(int argc, char **argv)
     fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
     bs = malloc((size_t)n); nal = malloc((size_t)n + 4);
     if (fread(bs, 1, (size_t)n, f) != (size_t)n) return 2;
+    if (getenv("AAVC_LARGE_ARENA") && !strcmp(getenv("AAVC_LARGE_ARENA"), "1"))
+        aavc_host_bytes = ARENA;
+    printf("arena budget %u B, host pointers %u bits\n", aavc_host_budget(), (unsigned)(8 * sizeof(void *)));
     aavc_boot();
+    if (getenv("AAVC_SPLIT")) {
+        static uint8_t bank[AAVC_EXT_BYTES] __attribute__((aligned(128)));
+        aavc_external(bank);
+    }
     for (s = 0; s + 3 < n && !(bs[s] == 0 && bs[s + 1] == 0 && bs[s + 2] == 1); s++) ;
-    while (s + 3 < n) {
+    while (!aavc_host_failed && s + 3 < n) {
         s += 3;
         for (e = s; e + 3 <= n && !(bs[e] == 0 && bs[e + 1] == 0 && (bs[e + 2] == 1 || (bs[e + 2] == 0 && e + 3 < n && bs[e + 3] == 1))); e++) ;
         if (e + 3 > n) e = n;
@@ -41,6 +60,8 @@ int main(int argc, char **argv)
             } else {
                 aavc_pic_t pic;
                 int raw = getenv("RAWNAL") != 0;     /* bare NAL per call, as the car's framework does */
+                if (raw && (t == 1 || t == 5) && len > 1 && (bs[s+1] & 0x80) && getenv("AAVC_SLICES"))
+                    aavc_begin_au((uint32_t)atoi(getenv("AAVC_SLICES")));
                 nal[0] = (uint8_t)(len >> 24); nal[1] = (uint8_t)(len >> 16); nal[2] = (uint8_t)(len >> 8); nal[3] = (uint8_t)len;
                 memcpy(nal + 4, bs + s, (size_t)len);
                 if (aavc_decode(raw ? nal + 4 : nal, (uint32_t)len + (raw ? 0 : 4), &pic) > 0) {
@@ -62,8 +83,15 @@ int main(int argc, char **argv)
         }
         for (s = e; s + 3 < n && !(bs[s] == 0 && bs[s + 1] == 0 && bs[s + 2] == 1); s++) ;
     }
+    printf("decode entries %u metadata skipped %u\n", aavc_st.entries, aavc_st.metadata);
+    printf("external %u/%u errors %u\n", aavc_st.external_peak, AAVC_EXT_BYTES, aavc_st.errors);
     printf("raw %u\n", aavc_st.raw_nals); printf("== %u pictures %ux%u, checksum %08x, state %d err %x calls %u bad %u resets %u, arena peak %u B (%.2f MB)\n",
            pics, aavc_st.wd, aavc_st.ht, (unsigned)sum, (int)aavc_st.state, (unsigned)aavc_st.err, aavc_st.calls,
            aavc_st.bad_input, aavc_st.resets, aavc_st.arena_peak, aavc_st.arena_peak / 1048576.0);
-    return 0;
+    if (aavc_host_failed) {
+        fprintf(stderr, "arena exhausted: first failed allocation ends at %u B, budget %u B\n",
+                aavc_host_failed, aavc_host_budget());
+        return 3;
+    }
+    return pics ? 0 : 1;
 }

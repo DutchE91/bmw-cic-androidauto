@@ -43,24 +43,60 @@ typedef int32_t (*ProcessFn)(void *, void *, void *, int32_t *, int32_t *);
 
 int32_t aa_process(void *h, void *in, void *out, int32_t *inArgs, int32_t *outArgs);
 
+#ifdef AA_HD
+#include "aa_bank.h"
+static int aa_query(void *, void *, aa_mem_t *);
+static int aa_init(void *, aa_mem_t *, void *, void *);
+#endif
+
 /* ---- header at the load address, read and filled by dspload ---- */
 /* const: COFF places it in .aahdr as loaded data (non-const would need .cinit, and there is
  * no C start-up here). Written at run time only through HDR (word 4 = state zeroed). */
 #pragma DATA_SECTION(aa_hdr, ".aahdr")
 const uint32_t aa_hdr[8] = {
     0x47524141u,                    /* "AARG" */
-    1,                              /* version */
+#ifdef AA_HD
+    2,
+#else
+    1,
+#endif
     (uint32_t)aa_process,           /* entry for the process() slot */
     0,                              /* original process(), written by dspload */
     0,                              /* 0 at load: state not zeroed yet */
     0,                              /* the image's log(level, fmt, ...), written by dspload */
+#ifdef AA_HD
+    (uint32_t)aa_query, (uint32_t)aa_init
+#else
     0, 0
+#endif
 };
 #define HDR ((volatile uint32_t *)aa_hdr)
 
 /* lines in the DSP debug log (cicaalive.log "DSP(e7..."), level 10 like CreateDecoder's */
 typedef int (*LogFn)(int, const char *, ...);
 #define DLOG(...) do { LogFn lf_ = (LogFn)HDR[5]; if (lf_) lf_(10, __VA_ARGS__); } while (0)
+
+#ifdef AA_HD
+/* C1A IALG callbacks. The original constructor sees the unchanged prefix.
+   Header words 6/7 are consumed by the loader before these callbacks run. */
+static int aa_query(void *params, void *fx, aa_mem_t *r)
+{
+    typedef int (*query_t)(void *, void *, aa_mem_t *);
+    int n = ((query_t)0x81951834u)(params, fx, r);
+    if (n == 5 && r && aa_bank_record(&r[4]) && r[4].size <= 65536u)
+        r[4].size = ((r[4].size + 127u) & ~127u) + AAVC_EXT_BYTES;
+    return n;
+}
+static int aa_init(void *h, aa_mem_t *r, void *fx, void *params)
+{
+    typedef int (*init_t)(void *, aa_mem_t *, void *, void *);
+    uint32_t bank = r ? aa_bank_address(&r[4]) : 0;
+    int rc = ((init_t)0x81950c90u)(h, r, fx, params);
+    HDR[6] = rc ? 0 : bank;
+    HDR[4] = 0;
+    return rc;
+}
+#endif
 
 #define MAXW     1280u                     /* widest picture sent */
 #define ROWS     8u                        /* rows converted per PCI batch */
@@ -91,7 +127,7 @@ enum { S_MAGIC, S_VER, S_SEQ, S_BUF, S_SESSION, S_NBUFS, S_YSZ, S_CSZ, S_PITCH, 
           snapshot only when S_CLK_SEQ0 == S_CLK_SEQ1 (the PCI write goes in address order) */
        S_CLK_SEQ0, S_CLK_REF, S_CLK_COUNTER, S_CLK_STATE0, S_CLK_DSP_TICK, S_CLK_FLAGS,
        S_CLK_REBASES, S_CLK_SEQ1,
-       S_STRIPS_SENT, S_STRIPS_SAME, S_WORDS };
+       S_STRIPS_SENT, S_STRIPS_SAME, S_EXT_PEAK, S_AVC_ERRORS, S_STAMP, S_SESSION_PICS, S_L2_US, S_METADATA, S_WORDS };
 typedef char st_fits[sizeof st / sizeof st[0] >= S_WORDS ? 1 : -1];
 
 /* BMW A/V clock in the C1A image (dvd_dm642.bin, 2363004 B): reference getter (-1 while the
@@ -202,6 +238,22 @@ static int parse_sps_pps(const uint8_t *p, const uint8_t *end)
     return 1;
 }
 
+static uint32_t au_stamp;
+static int au_marker(const uint8_t *p, uint32_t n)
+{
+    uint32_t i, slices = 0, stamp = 0;
+    if (n != 40 || p[0] != 6 || p[1] != 5 || p[2] != 36 ||
+        memcmp(p + 3, kUuid, 16) || memcmp(p + 19, "AAU1", 4)) return 0;
+    for (i = 23; i < 39; ++i) {
+        int d = hexval(p[i]);
+        if (d < 0) return 0;
+        if (i < 31) slices = (slices << 4) | (uint32_t)d;
+        else stamp = (stamp << 4) | (uint32_t)d;
+    }
+    aavc_begin_au(slices);
+    au_stamp = stamp;
+    return 1;
+}
 static void scan_sei(const uint8_t *p, uint32_t n)
 {
     const uint8_t *end;
@@ -215,7 +267,8 @@ static void scan_sei(const uint8_t *p, uint32_t n)
         if (k < 16) continue;
         if (parse_cfg(p + 16, end)) {
             if (!have_cfg || st[S_SESSION] != cfg.session) {
-                st[S_SEQ] = 0;
+                st[S_SEQ] = 0; st[S_SESSION_PICS] = 0; au_stamp = 0;
+                aavc_begin_au(0);
                 buf_index = cfg.nbuf ? cfg.nbuf - 1 : 0;   /* the first picture goes to buffer 0 */
                 DLOG("AARG cfg session %x %dx%d flags %d status %x buf %x %x %x pitch %d",
                      cfg.session, cfg.w, cfg.h, cfg.flags, cfg.status_bus, cfg.buf_bus[0], cfg.buf_bus[1],
@@ -245,12 +298,20 @@ static uint32_t luma_pitch(uint32_t ysz)
 
 static int32_t last_state;
 
-/* strips already in each VRAM buffer: hash of their source samples; a strip with the same
- * hash is neither converted nor sent. The key (geometry) resets a buffer's table; every
- * FULL_EVERY pictures a buffer is sent whole (heals a hash collision or a lost write). */
-#define MAXSTRIPS 96u                      /* 768 rows / ROWS */
+/* The history is speculative until pp_finish. A failed transfer forces a
+ * complete refresh on the next use of that VRAM buffer. */
+#define MAXSTRIPS 96u
 #define FULL_EVERY 64u
-static uint32_t strip_h[3][MAXSTRIPS], strip_key[3], strip_age[3];
+#define TILE_W 32u
+#define TILE_COLS (MAXW / TILE_W)
+#define TILE_ROWS 60u
+#define MAX_PARTIAL 32u    /* <= 256 row commands for partial spans per picture */
+#define RUN_COST 160u      /* heuristic in pixels per row for one extra span */
+typedef char tiles_fit[3u * TILE_ROWS * TILE_COLS <= AAVC_TILE_WORDS ? 1 : -1];
+static uint32_t strip_h[3][MAXSTRIPS];
+static struct {
+    uint32_t valid, age, session, dst, stride, w, h, x, y, fmt, flags;
+} history[3];
 
 /* ---- picture -> VRAM, overlapped with the next decode (the CarPlay port's "pool yield") ----
  * The decoded picture N is not sent at once: it becomes "pending". While libavc decodes N+1 it
@@ -263,18 +324,19 @@ static uint32_t strip_h[3][MAXSTRIPS], strip_key[3], strip_age[3];
  * whole before that decode. Strips equal to what a buffer already holds are skipped (hash).
  * Any width up to MAXW, any pitch: rows are contiguous in VRAM when the pitch is the row size
  * (the layer route registers its displayable at the picture width), else one PCI run per row. */
-#define PP_STRIPS_MAX 64u
 static struct {
     int active;                                /* a picture is pending */
     const uint8_t *Y, *U, *V;
     uint32_t pitch, cpitch, fmt, w, hgt, x0, y0, dst, bi, bpl;
     uint32_t next_y;                           /* first row not converted yet */
-    struct { int ready; uint32_t y, n, total, sent; uint32_t si0, ns; uint32_t hs[PP_STRIPS_MAX]; } b[2];
+    uint32_t stride, flags, tiled, force, partial;
+    uint32_t x[2], width[2], span, count;
+    struct { int ready; uint32_t dst, rowbytes, total, sent; } b[2];
     int cur;                                   /* batch on the PCI (-1: none) */
     int err;
-    uint32_t t_start, t_conv, t_wait, t_yield;  /* ticks of this picture */
+    uint32_t stamp, t_start, t_conv, t_wait, t_yield;  /* ticks of this picture */
 } pp;
-static struct { uint32_t pics, conv, wait, total, yields, sync; } pps;   /* sums for the log */
+static struct { uint32_t pics, conv, wait, total, yields, sync, bytes, runs; } pps;   /* sums for the log */
 
 static int pci_busy(void) { return (PCIMC & 7u) != 0; }
 
@@ -283,64 +345,103 @@ static void pp_kick(int k)
 {
     uint32_t off = pp.b[k].sent, n, src, dst;
     const uint8_t *buf = aavc_pp_buf((uint32_t)k);
-    if (cfg.dst_pitch == pp.bpl) {             /* contiguous rows: big runs */
+    src = (uint32_t)(buf + off);
+    dst = pp.b[k].dst;
+    if (pp.stride == pp.b[k].rowbytes) {
         n = pp.b[k].total - off; if (n > SEG) n = SEG;
-        src = (uint32_t)(buf + off); dst = pp.dst + pp.b[k].y * cfg.dst_pitch + off;
-    } else {                                   /* one row at a time */
-        uint32_t r = off / pp.bpl, in = off % pp.bpl;
-        n = pp.bpl - in; if (n > SEG) n = SEG;
-        src = (uint32_t)(buf + off); dst = pp.dst + (pp.b[k].y + r) * cfg.dst_pitch + in;
+        pp.b[k].dst += n;
+    } else {
+        n = pp.b[k].rowbytes;
+        pp.b[k].dst += pp.stride;
     }
+    pps.bytes += n; pps.runs++;
     DSPMA = src; PCIMA = dst; PCIMC = (n << 16) | 1u;
     pp.b[k].sent += n;
 }
 
-/* convert the next run of changed strips of the pending picture into buffer k */
-static void pp_prepare(int k)
+/* Bound fragmentation by splitting only on the largest clean gap. Keep
+ * contiguous DMA when partial runs would save too little work. */
+static void pp_plan(uint32_t y, uint32_t r)
 {
-    uint32_t t0 = aavc_ticks(), room = AAVC_PP_BUF / (pp.bpl * ROWS), used = 0, *d32;
-    uint8_t *buf = aavc_pp_buf((uint32_t)k);
-    if (room > PP_STRIPS_MAX) room = PP_STRIPS_MAX;
-    pp.b[k].n = 0; pp.b[k].ns = 0; pp.b[k].sent = 0;
-    while (pp.next_y < pp.hgt && used < room) {
-        uint32_t y = pp.next_y, r = pp.hgt - y < ROWS ? pp.hgt - y : ROWS, si = y / ROWS, h, kk;
-        h = strip_hash(pp.Y, pp.U, pp.V, pp.pitch, pp.cpitch, pp.fmt, pp.x0, pp.y0 + y, r, pp.w) | 1u;
-        if (si < MAXSTRIPS && strip_h[pp.bi][si] == h) {   /* unchanged: ends the run */
-            st[S_STRIPS_SAME]++; pp.next_y += r;
-            if (used) break; else continue;
+    uint32_t si = y / ROWS;
+    pp.span = 0; pp.count = 0;
+    pp.x[0] = 0; pp.width[0] = pp.w;
+    if (pp.tiled) {
+        uint32_t *cache = aavc_tile_cache() + (pp.bi * TILE_ROWS + si) * TILE_COLS;
+        uint32_t x, left = pp.w, end = 0, gap = 0, split = 0;
+        const uint8_t *luma = pp.Y + (pp.y0 + y) * pp.pitch + pp.x0;
+        const uint8_t *uv = pp.U + ((pp.y0 + y) >> 1) * pp.cpitch + pp.x0;
+        for (x = 0; x < pp.w; x += TILE_W) {
+            uint32_t h = tile_hash_nv12(luma + x, uv + x, pp.pitch, pp.cpitch);
+            if (pp.force || cache[x / TILE_W] != h) {
+                cache[x / TILE_W] = h;
+                if (!end) left = x;
+                else if (x - end > gap) { gap = x - end; split = end; }
+                end = x + TILE_W;
+            }
         }
-        if (!used) { pp.b[k].y = y; pp.b[k].si0 = si; }
-        d32 = (uint32_t *)(buf + used * pp.bpl * ROWS);
-        for (kk = 0; kk < r; kk++) {
-            uint32_t yy = pp.y0 + y + kk, cy = pp.fmt != 2 ? yy >> 1 : yy;
-            if (cfg.flags & F_ARGB) {
-                if (pp.fmt == 3)
-                    conv_row_argb(d32, pp.Y + yy * pp.pitch + pp.x0, pp.U + cy * pp.cpitch + pp.x0, pp.U + cy * pp.cpitch + pp.x0 + 1, 2u, pp.w);
-                else
-                    conv_row_argb(d32, pp.Y + yy * pp.pitch + pp.x0, pp.U + cy * pp.cpitch + (pp.x0 >> 1), pp.V + cy * pp.cpitch + (pp.x0 >> 1), 1u, pp.w);
-            } else if (pp.fmt == 3)
-                conv_row_sp(d32, pp.Y + yy * pp.pitch + pp.x0, pp.U + cy * pp.cpitch + pp.x0, pp.w);
-            else
-                conv_row(d32, pp.Y + yy * pp.pitch + pp.x0, pp.U + cy * pp.cpitch + (pp.x0 >> 1), pp.V + cy * pp.cpitch + (pp.x0 >> 1), pp.w);
-            d32 += pp.bpl >> 2;
+        if (!end) return;
+        if (gap > RUN_COST && pp.partial + 2 <= MAX_PARTIAL &&
+            end - left - gap + 2 * RUN_COST < pp.w) {
+            pp.x[0] = left; pp.width[0] = split - left;
+            pp.x[1] = split + gap; pp.width[1] = end - pp.x[1];
+            pp.count = 2; pp.partial += 2;
+            return;
         }
-        pp.b[k].hs[pp.b[k].ns++] = h;
-        pp.b[k].n += r; used++;
-        pp.next_y += r;
-        st[S_STRIPS_SENT]++;
-        if (r < ROWS) break;                    /* last (short) strip */
+        if (pp.partial < MAX_PARTIAL && end - left + RUN_COST < pp.w) {
+            pp.x[0] = left; pp.width[0] = end - left; pp.partial++;
+        }
+    } else {
+        uint32_t h = strip_hash(pp.Y, pp.U, pp.V, pp.pitch, pp.cpitch, pp.fmt, pp.x0, pp.y0 + y, r, pp.w);
+        if (si < MAXSTRIPS) {
+            if (!pp.force && strip_h[pp.bi][si] == h) return;
+            strip_h[pp.bi][si] = h;
+        }
     }
-    pp.b[k].total = pp.b[k].n * pp.bpl;
-    if (pp.b[k].total) { l2_wbinv(buf, pp.b[k].total); pp.b[k].ready = 1; }
-    pp.t_conv += aavc_ticks() - t0;
+    pp.count = 1;
 }
 
-/* a batch fully on the PCI and the PCI idle: its strips are now what the buffer holds */
-static void pp_batch_done(int k)
+static void pp_prepare(int k)
 {
-    uint32_t i;
-    for (i = 0; i < pp.b[k].ns; i++) if (pp.b[k].si0 + i < MAXSTRIPS) strip_h[pp.bi][pp.b[k].si0 + i] = pp.b[k].hs[i];
-    pp.b[k].ready = 0;
+    uint32_t t0 = aavc_ticks(), used = 0, *d32;
+    uint8_t *buf = aavc_pp_buf((uint32_t)k);
+    pp.b[k].sent = 0;
+    while (pp.next_y < pp.hgt && used + pp.bpl * ROWS <= AAVC_PP_BUF) {
+        uint32_t y = pp.next_y, r = pp.hgt - y < ROWS ? pp.hgt - y : ROWS, kk, x, w;
+        if (pp.span == pp.count) pp_plan(y, r);
+        if (!pp.count) {
+            st[S_STRIPS_SAME]++; pp.next_y += r;
+            if (used) break;
+            continue;
+        }
+        w = pp.width[pp.span];
+        if (used && w != pp.w) break;  /* leave the planned span for the next batch */
+        x = pp.x0 + pp.x[pp.span];
+        if (!used) {
+            pp.b[k].dst = pp.dst + y * pp.stride + pp.x[pp.span] * 4u;
+            pp.b[k].rowbytes = w == pp.w ? pp.bpl : w * 4u;
+        }
+        d32 = (uint32_t *)(buf + used);
+        for (kk = 0; kk < r; kk++) {
+            uint32_t yy = pp.y0 + y + kk, cy = pp.fmt != 2 ? yy >> 1 : yy;
+            if (pp.flags & F_ARGB) {
+                if (pp.fmt == 3)
+                    conv_row_argb(d32, pp.Y + yy * pp.pitch + x, pp.U + cy * pp.cpitch + x, pp.U + cy * pp.cpitch + x + 1, 2u, w);
+                else
+                    conv_row_argb(d32, pp.Y + yy * pp.pitch + x, pp.U + cy * pp.cpitch + (x >> 1), pp.V + cy * pp.cpitch + (x >> 1), 1u, w);
+            } else if (pp.fmt == 3)
+                conv_row_sp(d32, pp.Y + yy * pp.pitch + x, pp.U + cy * pp.cpitch + x, w);
+            else
+                conv_row(d32, pp.Y + yy * pp.pitch + x, pp.U + cy * pp.cpitch + (x >> 1), pp.V + cy * pp.cpitch + (x >> 1), w);
+            d32 += pp.b[k].rowbytes >> 2;
+        }
+        used += r * pp.b[k].rowbytes;
+        if (++pp.span == pp.count) { pp.next_y += r; st[S_STRIPS_SENT]++; }
+        if (w != pp.w) break;
+    }
+    pp.b[k].total = used;
+    if (pp.b[k].total) { l2_wbinv(buf, pp.b[k].total); pp.b[k].ready = 1; }
+    pp.t_conv += aavc_ticks() - t0;
 }
 
 static void pp_finish(void)
@@ -348,14 +449,16 @@ static void pp_finish(void)
     uint32_t total = aavc_ticks() - pp.t_start;
     pp.active = 0;
     if (pp.err) {
-        strip_key[pp.bi] = 0;
+        history[pp.bi].valid = 0;
         if (!st[S_PCIERR]) DLOG("AARG PCI write failed PCIIS %x dst %x", st[S_PCIIS], pp.dst);
         st[S_PCIERR]++;
         return;
     }
+    history[pp.bi].valid = 1;
     st[S_SEND_US] = (pp.t_conv + pp.t_wait) * 8u / 600u;
     if (!st[S_SEQ]) DLOG("AARG first picture to VRAM %x (%dx%d %s, %d us)", pp.dst, pp.w, pp.hgt,
                          (cfg.flags & F_ARGB) ? "ARGB" : "UYVY", st[S_SEND_US]);
+    st[S_STAMP] = pp.stamp;
     st[S_BUF] = pp.bi;
     st[S_SEQ]++;
     pps.pics++; pps.conv += pp.t_conv; pps.wait += pp.t_wait; pps.total += total; pps.yields += pp.t_yield;
@@ -363,6 +466,8 @@ static void pp_finish(void)
         DLOG("AARG pipe %d pics: convert %d us, PCI wait %d us, yields %d, sync %d (per picture)",
              pps.pics, pps.conv / pps.pics * 8u / 600u, pps.wait / pps.pics * 8u / 600u,
              pps.yields / pps.pics, pps.sync);
+        DLOG("AARG PCI avg %d bytes %d runs", pps.bytes / pps.pics, pps.runs / pps.pics);
+        pps.bytes = pps.runs = 0;
         pps.pics = pps.conv = pps.wait = pps.total = pps.yields = pps.sync = 0;
     }
 }
@@ -384,7 +489,7 @@ static void pp_pump(int wait)
         }
         st[S_PCIIS] = PCIIS;
         if (pp.cur >= 0 && pp.b[pp.cur].sent < pp.b[pp.cur].total) { pp_kick(pp.cur); continue; }
-        if (pp.cur >= 0) { pp_batch_done(pp.cur); other = 1 - pp.cur; pp.cur = pp.b[other].ready ? other : -1; }
+        if (pp.cur >= 0) { pp.b[pp.cur].ready = 0; other = 1 - pp.cur; pp.cur = pp.b[other].ready ? other : -1; }
         if (pp.cur < 0) {
             if (pp.b[0].ready) pp.cur = 0;
             else if (pp.b[1].ready) pp.cur = 1;
@@ -428,23 +533,31 @@ static void pp_start(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint3
     pp.Y = Y; pp.U = U; pp.V = V; pp.pitch = pitch; pp.cpitch = cpitch; pp.fmt = fmt;
     pp.w = w; pp.hgt = hgt;
     pp.x0 = ((pw - w) >> 1) & ~1u;
-    pp.y0 = ((ph - hgt) >> 1) & ~1u;
+    pp.y0 = (pw == 1280u && ph == 720u && hgt == 480u) ? 0u : ((ph - hgt) >> 1) & ~1u;
     pp.bpl = w * ((cfg.flags & F_ARGB) ? 4u : 2u);
     buf_index = buf_index + 1 >= cfg.nbuf ? 0 : buf_index + 1;
     pp.bi = buf_index;
     pp.dst = cfg.buf_bus[buf_index];
     pp.cur = -1;
+    pp.stamp = au_stamp; au_stamp = 0;
     pp.t_start = aavc_ticks();
-    {
-        uint32_t key = (w << 20) ^ (hgt << 8) ^ pp.x0 ^ (pp.y0 << 4) ^ (fmt << 30) ^ cfg.session ^ pp.dst ^ cfg.flags;
-        uint32_t *t = strip_h[pp.bi];
-        if (strip_key[pp.bi] != key || ++strip_age[pp.bi] >= FULL_EVERY || hgt > MAXSTRIPS * ROWS) {
-            for (k = 0; k < MAXSTRIPS; k++) t[k] = 0;
-            strip_key[pp.bi] = key;
-            strip_age[pp.bi] = 0;
-        }
+    if (!w || !hgt || pp.bpl * ROWS > AAVC_PP_BUF || w > MAXW) { st[S_SKIP]++; return; }
+    pp.stride = cfg.dst_pitch; pp.flags = cfg.flags;
+    pp.tiled = fmt == 3 && (pp.flags & F_ARGB) && !(w % TILE_W) &&
+               !(hgt % ROWS) && hgt <= TILE_ROWS * ROWS;
+    k = pp.bi;
+    pp.force = !history[k].valid || ++history[k].age >= FULL_EVERY ||
+        history[k].session != cfg.session || history[k].dst != pp.dst ||
+        history[k].stride != pp.stride || history[k].flags != pp.flags ||
+        history[k].w != w || history[k].h != hgt || history[k].fmt != fmt ||
+        history[k].x != pp.x0 || history[k].y != pp.y0;
+    if (pp.force) {
+        history[k].age = 0; history[k].session = cfg.session;
+        history[k].dst = pp.dst; history[k].stride = pp.stride; history[k].flags = pp.flags;
+        history[k].w = w; history[k].h = hgt; history[k].fmt = fmt;
+        history[k].x = pp.x0; history[k].y = pp.y0;
     }
-    if (pp.bpl * ROWS > AAVC_PP_BUF || w > MAXW) { st[S_SKIP]++; return; }
+    history[k].valid = 0;
     pp.active = 1;
 }
 
@@ -508,17 +621,20 @@ static void clk_sample(void)
 static void send_status(void)
 {
     st[S_MAGIC] = 0x53524141u;   /* "AARS" */
-    st[S_VER] = 3;
+    st[S_VER] = 5;
+    st[S_L2_US] = aavc_st.l2_us; st[S_METADATA] = aavc_st.metadata;
     clk_sample();
     st[S_AVC_STATE] = (uint32_t)aavc_st.state;
     st[S_AVC_ERR] = aavc_st.err;
     st[S_AVC_SIZE] = aavc_st.wd << 16 | aavc_st.ht;
     st[S_AVC_PICS] = aavc_st.pictures;
     st[S_AVC_CALLS] = aavc_st.calls;
-    st[S_AVC_LAST_US] = aavc_st.last_ticks * 8u / 600u;   /* timer = CPU/8, CPU 600 MHz */
-    st[S_AVC_MAX_US] = aavc_st.max_ticks * 8u / 600u;
-    st[S_AVC_AVG_US] = aavc_st.calls ? aavc_st.sum_ticks / aavc_st.calls * 8u / 600u : 0;
+    st[S_AVC_LAST_US] = aavc_st.last_ticks / 75u;   /* timer = CPU/8, CPU 600 MHz */
+    st[S_AVC_MAX_US] = aavc_st.max_ticks / 75u;
+    st[S_AVC_AVG_US] = aavc_st.mean_us;
     st[S_AVC_ARENA] = aavc_st.arena_peak;
+    st[S_EXT_PEAK] = aavc_st.external_peak;
+    st[S_AVC_ERRORS] = aavc_st.errors;
     st[S_AVC_BAD] = aavc_st.bad_input;
     l2_wbinv(st, sizeof st);
     if (pci_write(st, cfg.status_bus, sizeof st)) st[S_PCIERR]++;
@@ -532,12 +648,16 @@ static int32_t avc_process(BufDesc *in, int32_t *inArgs, int32_t *outArgs)
     uint32_t n = (uint32_t)inArgs[1];
     int32_t r;
     if ((uint32_t)in->bufSizes[0] < n) n = (uint32_t)in->bufSizes[0];
+    if (au_marker(in->bufs[0], n)) {
+        if (outArgs) { outArgs[1] = 0; outArgs[2] = (int32_t)n; outArgs[4] = 0; }
+        return 0;
+    }
     aavc_yield_fn = pp_yield;
     /* the pending picture must be sent before this decode if libavc may reuse its buffer */
     if (pp.active && (!pp_ref || has_idr(in->bufs[0], n))) { pps.sync++; pp_pump(1); }
     r = aavc_decode(in->bufs[0], n, &pic);
-    if (r > 0 && have_cfg) { pp_start(pic.y, pic.u, pic.v, pic.pitch, pic.cpitch, pic.fmt, pic.wd, pic.ht); pp_ref = pic.ref; }
-    else if (pp.active) pp_pump(1);             /* no new picture (SEI, header): send the pending one now */
+    if (r > 0 && have_cfg) { st[S_SESSION_PICS]++; pp_start(pic.y, pic.u, pic.v, pic.pitch, pic.cpitch, pic.fmt, pic.wd, pic.ht); pp_ref = pic.ref; }
+    else if (pp.active && !aavc_pending_slices()) pp_pump(1);             /* no new picture (SEI, header): send the pending one now */
     if (outArgs) { outArgs[1] = 0; outArgs[2] = (int32_t)n; outArgs[4] = 0; }
     return 0;
 }
@@ -578,6 +698,10 @@ int32_t aa_process(void *h, void *in_raw, void *out_raw, int32_t *inArgs, int32_
         have_cfg = 0;
         buf_index = 0;
         last_state = 0;
+#ifdef AA_HD
+        aavc_external((uint8_t *)HDR[6]);
+        DLOG("AARG HD bank %x bytes %u", HDR[6], AAVC_EXT_BYTES);
+#endif
         HDR[4] = 1;
         DLOG("AARG v3 first call: libavc block, log %x", HDR[5]);
         /* L2 plan (docs/STEP_B_CARMINE.md): how much of L2 is cache (CCFG.L2MODE) and L1/L2 setup */
@@ -598,12 +722,21 @@ int32_t aa_process(void *h, void *in_raw, void *out_raw, int32_t *inArgs, int32_
         DLOG("AARG in %d: bytes %d size %d: %x %x %x %x %x %x %x %x", st[S_CALLS], inArgs[1], in->bufSizes[0],
              b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
     }
-    if (ok_in) scan_sei(in->bufs[0], (uint32_t)in->bufSizes[0]);
+    if (ok_in) {
+        uint32_t n = (uint32_t)inArgs[1];
+        if (n > (uint32_t)in->bufSizes[0]) n = (uint32_t)in->bufSizes[0];
+        if (n && (!in->bufs[0][0] || (in->bufs[0][0] & 31u) == 6u))
+            scan_sei(in->bufs[0], n);
+    }
     if (aavc_st.state == 0 && !aavc_l2_on) {   /* always (no switch): before create only */
         aavc_l2_on = 1;
         DLOG("AARG hot code in L2 on (0x1ce00, %u B), deblocking off", (unsigned)aa_l2_size);
     }
-    if (ok_in && have_cfg && (cfg.flags & F_AVC) && aavc_st.state >= 0)
+    if (ok_in && have_cfg && (cfg.flags & F_AVC) && aavc_st.state < 0) {
+        /* Do not feed the native PAL decoder a frame after an arena failure. */
+        if (outArgs) { outArgs[1] = 0; outArgs[2] = inArgs[1]; outArgs[4] = 0; }
+        rc = 0;
+    } else if (ok_in && have_cfg && (cfg.flags & F_AVC) && aavc_st.state >= 0)
         rc = avc_process(in, inArgs, outArgs);
     else {
         rc = orig(h, in_raw, out_raw, inArgs, outArgs);
@@ -622,7 +755,7 @@ int32_t aa_process(void *h, void *in_raw, void *out_raw, int32_t *inArgs, int32_
     if (st[S_CALLS] % 300u == 1u)
         DLOG("AARG calls %d cfg %d avc %d pics %d bad %d us avg %d max %d send %d seq %d pcierr %d strips %d same %d",
              st[S_CALLS], have_cfg, aavc_st.calls, aavc_st.pictures, aavc_st.bad_input,
-             aavc_st.calls ? aavc_st.sum_ticks / aavc_st.calls * 8u / 600u : 0, aavc_st.max_ticks * 8u / 600u,
+             aavc_st.mean_us, aavc_st.max_ticks / 75u,
              st[S_SEND_US], st[S_SEQ], st[S_PCIERR], st[S_STRIPS_SENT], st[S_STRIPS_SAME]);
     if (have_cfg) send_status();
     return rc;

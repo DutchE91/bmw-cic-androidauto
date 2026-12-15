@@ -5,7 +5,7 @@ aavc_ithread.c and the C64x-neutral generic kernels, as on the DSP.
 
 DIR: libavc source tree (env LIBAVC_DIR, default ../04_analysis/dm642_research/libavc
 in the first parent folder that has it)."""
-import argparse, os, subprocess, sys
+import re, argparse, os, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,9 +49,14 @@ if a.test:
 if a.c64x:
     src += [Path(p) for p in c64]
     inc += ['-DAAVC_C64X', '-idirafter', str(ROOT / 'src/aavc/c64x')]
+# Keep the host budget in sync with the TI linker script.
+linker = (ROOT / 'src/aargb/aargb.cmd').read_text()
+def address(symbol):
+    return int(re.search(rf'(?m)^_{symbol}\s*=\s*(0x[0-9a-fA-F]+)\s*;', linker)[1], 16)
+arena = address('aa_arena_end') - address('aa_arena_start')
 for main, out, extra in (('tools/aavc_host/aavc_host.c', a.out, []),
                          ('tools/aavc_host/aavc_dsp_host.c', str(Path(a.out).with_name('aavc_dsp_host.exe')),
-                          ['-DAAVC_HOST', str(ROOT / 'src/aavc/aavc_dsp.c')])):
+                          ['-DAAVC_HOST', f'-DAAVC_LINK_BYTES={arena}', str(ROOT / 'src/aavc/aavc_dsp.c')])):
     subprocess.run(['gcc', '-O2', '-g', '-w'] + a.cflags.split() + inc + ['-o', out] + extra + [str(s) for s in src] + [str(ROOT / main)],
                    check=True)
     print('built', out)

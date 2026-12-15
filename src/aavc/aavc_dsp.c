@@ -32,8 +32,8 @@ extern uint8_t aa_zero_start[], aa_zero_end[];    /* .bss + .far of the block */
 extern uint8_t aa_cinit[];                        /* .cinit records (COFF) */
 extern uint8_t aa_arena_start[], aa_arena_end[];
 #ifdef AAVC_HOST
-#undef aa_arena_end
-#define aa_arena_end (aa_arena_start + (16u << 20))
+extern uint32_t aavc_host_bytes, aavc_host_failed;
+#define aa_arena_end (aa_arena_start + aavc_host_bytes)
 #endif
 extern uint8_t aa_stack_top[];
 
@@ -88,15 +88,45 @@ static uint32_t g_arena_peak;
 /* top of the arena, never handed to libavc: one input NAL with a start code in front
  * (the DSP's own framework hands process() bare NAL units, car run 2026-12-11) */
 #define RAW_MAX (256u * 1024u)
-#define PP_BYTES (2u * AAVC_PP_BUF)   /* aargb's PCI ping-pong buffers, below the raw-NAL area */
-static uintptr_t g_arena_top;      /* aa_arena_end - RAW_MAX, set in aavc_boot() */
+#define PP_BYTES (2u * AAVC_PP_BUF + AAVC_TILE_WORDS * 4u)
+#ifdef AAVC_HOST
+uint32_t aavc_host_budget(void) { return aavc_host_bytes - RAW_MAX - PP_BYTES; }
+#endif
+static uintptr_t g_arena_top;      /* aa_arena_end - RAW_MAX - PP_BYTES, set in aavc_boot() */
 #define ARENA_TOP g_arena_top
+
+/* A second, independently owned memTab. Never assume that unallocated SDRAM is free. */
+static uint8_t *ext_base;
+static uint32_t ext_used, alloc_failed;
+void aavc_external(uint8_t *base)
+{
+    ext_base = base;
+}
 
 static void *ar_alloc(void *ctxt, WORD32 align, WORD32 size)
 {
     uintptr_t a = ((uintptr_t)g_arena + (uintptr_t)align - 1u) & ~((uintptr_t)align - 1u);
     (void)ctxt;
-    if (size < 0 || a + (uintptr_t)size > ARENA_TOP) return 0;
+#ifdef AAVC_HOST
+    extern void aavc_host_alloc_log(uint32_t offset, int32_t bytes);
+    aavc_host_alloc_log((uint32_t)(a - (uintptr_t)aa_arena_start), size);
+#endif
+    /* Only the 720p padded picture pool needs the external record. */
+    if (ext_base && size >= 3000000 && align > 0 && align <= 128) {
+        uint32_t off = (ext_used + 127u) & ~127u;
+        if ((uint32_t)size <= AAVC_EXT_BYTES - 128u - off) {
+            ext_used = off + (uint32_t)size;
+            if (ext_used > aavc_st.external_peak) aavc_st.external_peak = ext_used;
+            return ext_base + off;
+        }
+    }
+    if (size < 0 || a < (uintptr_t)g_arena || a > ARENA_TOP - 128u || (uintptr_t)size > ARENA_TOP - 128u - a) {
+        alloc_failed = 1;
+#ifdef AAVC_HOST
+        if (!aavc_host_failed) aavc_host_failed = (uint32_t)(a - (uintptr_t)aa_arena_start + size);
+#endif
+        return 0;
+    }
     g_arena = (uint8_t *)(a + (uintptr_t)size);
     if ((uint32_t)(g_arena - aa_arena_start) > g_arena_peak) g_arena_peak = (uint32_t)(g_arena - aa_arena_start);
     return (void *)a;
@@ -118,6 +148,7 @@ void aavc_boot(void)
 {
     uint8_t *p;
     const uint32_t *c;
+#ifndef AAVC_HOST
     for (p = aa_zero_start; p < aa_zero_end; p++) *p = 0;
     /* COFF .cinit: { size, address, data[size] padded to 8 } ..., size 0 */
     c = (const uint32_t *)aa_cinit;
@@ -126,6 +157,7 @@ void aavc_boot(void)
         memcpy((void *)c[1], c + 2, n);
         c = (const uint32_t *)((const uint8_t *)(c + 2) + ((n + 7u) & ~7u));
     }
+#endif
     { volatile uintptr_t e = (uintptr_t)aa_arena_end; g_arena_top = e - RAW_MAX - PP_BYTES; }   /* after .bss zeroing */
     timer_start();
 }
@@ -151,6 +183,9 @@ static int create(void)
 {
     ih264d_create_ip_t ip;
     ih264d_create_op_t op;
+    ext_used = alloc_failed = 0;
+    memset((void *)(ARENA_TOP - 128u), 0xa5, 128);
+    if (ext_base) memset(ext_base + AAVC_EXT_BYTES - 128u, 0xa5, 128);
     g_arena = aa_arena_start;
     g_h = 0; g_yuv = 0; g_wd = g_ht = 0; g_sps_pps_fed = 0;
     memset(&ip, 0, sizeof ip); memset(&op, 0, sizeof op);
@@ -262,7 +297,7 @@ static uint32_t input_annexb(uint8_t **ps, uint32_t n)
 
 static int32_t run(void *u)
 {
-    uint32_t n, t0;
+    uint32_t n;
     int32_t r;
     (void)u;
     if (!g_h) {
@@ -282,14 +317,18 @@ static int32_t run(void *u)
         uint8_t *in = g_arg.s;
         n = input_annexb(&in, g_arg.n);
         if (!n) { aavc_st.bad_input++; return 0; }
-        t0 = aavc_ticks();
         r = decode(in, n);
     }
-    t0 = aavc_ticks() - t0;
     aavc_st.calls++;
-    aavc_st.last_ticks = t0;
-    aavc_st.sum_ticks += t0;
-    if (t0 > aavc_st.max_ticks) aavc_st.max_ticks = t0;
+    if (aavc_st.err) aavc_st.errors++;
+    {
+        uint32_t i;
+        for (i = 0; i < 128; ++i)
+            if (((uint8_t *)ARENA_TOP)[(int)i - 128] != 0xa5 ||
+                (ext_base && ext_base[AAVC_EXT_BYTES - 128u + i] != 0xa5))
+                alloc_failed = 1;
+        if (alloc_failed) { aavc_st.state = -6; return -6; }
+    }
     aavc_st.arena_peak = g_arena_peak;
     if (r > 0) aavc_st.pictures++;
     return r;
@@ -298,6 +337,7 @@ static int32_t run(void *u)
 /* ---- C64x kernels in internal L2 (aargb.cmd .aavc_l2, run address in Margi's overlay
  * area). Set before the decoder is created (function pointers, aavc_arch.c). ---- */
 uint32_t aavc_l2_on;
+uint32_t *aavc_tile_cache(void) { return (uint32_t *)(g_arena_top + RAW_MAX + 2u * AAVC_PP_BUF); }
 uint8_t *aavc_pp_buf(uint32_t i) { return (uint8_t *)(g_arena_top + RAW_MAX + i * AAVC_PP_BUF);   /* raw NALs at g_arena_top, then these two */ }
 #ifdef __TI_COMPILER_VERSION__
 extern uint8_t aa_l2_load[], aa_l2_run[], aa_l2_size[];
@@ -336,14 +376,64 @@ static uint32_t l2_in(void) { return 0; }
 static void l2_out(uint32_t n) { (void)n; }
 #endif
 
+/* The CIC supplies bare NALs. libavc conceals missing rows at the end of
+   each decode call, so multiple VCL NALs of one picture must enter together. */
+static uint32_t slices_left, au_used, au_ticks, window_us, window_pics;
+int aavc_pending_slices(void) { return slices_left != 0; }
+void aavc_begin_au(uint32_t slices)
+{
+    if (slices_left) aavc_st.bad_input++;
+    slices_left = slices > 1 && slices <= 3600 ? slices : 0;
+    au_used = au_ticks = 0;
+}
+
 int32_t aavc_decode(uint8_t *s, uint32_t n, aavc_pic_t *pic)
 {
     int32_t r;
-    uint32_t l2n;
+    uint32_t l2n, before, after, end, elapsed;
+    uint32_t type = n ? s[0] & 31u : 0;
+    /* Bare SEI, AUD and filler never produce pixels. The caller has already
+       handled the protocol SEIs and flushes pending output on a zero result.
+       Annex B / length-prefixed AUs start with zero and may include VCL. */
+    if (n && !(s[0] & 0x80) && (type == 6 || type == 9 || type == 12)) {
+        aavc_st.metadata++;
+        return 0;
+    }
+    before = aavc_ticks();
+    if (slices_left && n && ((s[0] & 31u) == 1 || (s[0] & 31u) == 5)) {
+        uint8_t *raw = (uint8_t *)ARENA_TOP;
+        if (RAW_MAX - au_used < 4u || n > RAW_MAX - au_used - 4u) {
+            slices_left = 0; aavc_st.bad_input++; return -7;
+        }
+        raw[au_used++] = 0; raw[au_used++] = 0; raw[au_used++] = 0; raw[au_used++] = 1;
+        memcpy(raw + au_used, s, n); au_used += n;
+        if (--slices_left) { au_ticks += aavc_ticks() - before; return 0; }
+        s = raw; n = au_used;
+    } else if (slices_left && n && (s[0] & 31u)) {
+        return 0; /* non-VCL: do not overwrite the pending AU */
+    }
     g_arg.s = s; g_arg.n = n;
-    l2n = l2_in();
-    r = aavc_on_stack(run, 0, aa_stack_top);
-    l2_out(l2n);
+    {
+        uint32_t start = aavc_ticks();
+        l2n = l2_in();
+        after = aavc_ticks();
+        r = aavc_on_stack(run, 0, aa_stack_top);
+        end = aavc_ticks();
+        l2_out(l2n);
+        elapsed = aavc_ticks();
+        aavc_st.l2_us = ((after - start) + (elapsed - end)) / 75u;
+        aavc_st.entries++;
+    }
+    elapsed = elapsed - before + au_ticks;
+    au_ticks = 0;
+    aavc_st.last_ticks = elapsed;
+    if (elapsed > aavc_st.max_ticks) aavc_st.max_ticks = elapsed;
+    if (r > 0) {
+        /* A lifetime 32-bit cycle sum wraps after only 57 s of DSP work. */
+        window_us += elapsed / 75u;
+        aavc_st.mean_us = window_us / ++window_pics;
+        if (window_pics == 150) window_us = window_pics = 0;
+    }
     if (r > 0 && pic) {
         const iv_yuv_buf_t *f = &((dec_struct_t *)g_h->pv_codec_handle)->s_disp_frame_info;
         pic->y = (const uint8_t *)f->pv_y_buf;
