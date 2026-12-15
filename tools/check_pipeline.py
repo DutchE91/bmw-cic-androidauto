@@ -20,6 +20,7 @@ code = """
 #include <unistd.h>
 #include <fcntl.h>
 #include "aa_ring.h"
+#include "aa_baseline.h"
 static struct { int ready; unsigned session; } cm;
 static int dec_ok; static uint32_t dec_n;
 static int cpr_decoded(uint32_t *p) { if (!dec_ok) return -1; *p=dec_n; return 0; }
@@ -48,6 +49,20 @@ int main(void)
 #ifdef _WIN32
     _set_fmode(_O_BINARY);
 #endif
+    /* Progressive Baseline, 1280x720, 3 refs. Check the same gate as AA. */
+    unsigned char sps[]={0x67,0x42,0xc0,0x1f,0xd9,0x00,0x50,0x05,0xba,0x6a,2,2,2,0x80,0,0,3,0,0x80,0,0,0x1e,7,0x8c,0x19,0x24};
+    unsigned char pps[]={0x68,0xcb,0x8c,0xb2};
+    aa_sps v={0};
+    assert(aa_baseline(sps,sizeof sps,pps,sizeof pps,&v));
+    assert(v.w==1280 && v.h==720 && v.refs==3);
+    assert(!aa_baseline(sps,7,pps,sizeof pps,&v));
+    sps[5]=0x40; /* num_ref_frames = 4 */
+    assert(aa_baseline(sps,sizeof sps,pps,sizeof pps,&v) && v.refs==4);
+    sps[5]=0x80; /* 5 references exceed the DPB */
+    assert(!aa_baseline(sps,sizeof sps,pps,sizeof pps,&v));
+    sps[5]=0;
+    pps[1]|=0x20; /* CABAC */
+    assert(!aa_baseline(sps,sizeof sps,pps,sizeof pps,&v));
     uint32_t skip;
     unsigned char b[128]={0};
     ring_rec rec={REC_FRAME,4,0,0,1};
@@ -70,7 +85,7 @@ int main(void)
     }
     for (unsigned i=0;i<2048;++i)
         assert(video_data(b,1+(i*7927u)%262144)==0);
-    puts("PASS: flow control (c64avc count), wrap, IDR jump, HD ring boundaries");
+    puts("PASS: flow control (c64avc count), wrap, IDR jump, HD ring boundaries and Baseline parameters");
     return 0;
 }
 """

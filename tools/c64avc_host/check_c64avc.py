@@ -1,6 +1,6 @@
 '''PC check of src/c64avc against FFmpeg: encode test clips with libx264 (CABAC High and CAVLC Baseline),
 decode with c64avc (host build) and FFmpeg, compare the I420 output byte for byte.
-usage: python tools/c64avc_host/check_c64avc.py [--only cavlc|cabac] (FFMPEG env var: ffmpeg.exe)'''
+usage: python tools/c64avc_host/check_c64avc.py [--hd] [--only cavlc|cabac] (FFMPEG env var: ffmpeg.exe)'''
 import os, subprocess as sp, sys, tempfile, pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / 'src' / 'c64avc' / 'src'
@@ -24,7 +24,11 @@ def main():
     tmp = pathlib.Path(tempfile.mkdtemp())
     exe = tmp / 'c64avc_dec_host.exe'
     srcs = [str(p) for p in sorted(SRC.glob('*.c'))] + [str(ROOT / 'tools/c64avc_host/c64avc_dec_host.c')]
-    sp.run(['gcc', '-O2', '-std=gnu99', '-I', str(SRC), '-o', str(exe)] + srcs, check=True)
+    flags = []
+    if '--hd' in sys.argv:
+        flags.append('-DC64AVC_TEST_720P')
+        CASES.append(('cavlc-hd-ref4', '1280x720', ['-profile:v', 'baseline', '-refs', '4'], []))
+    sp.run(['gcc', '-O2', '-std=gnu99', '-I', str(SRC), '-o', str(exe)] + flags + srcs, check=True)
     fails = 0
     for name, size, x264, extra in CASES:
         if only and not name.startswith(only):
