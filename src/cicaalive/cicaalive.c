@@ -26,6 +26,7 @@
 #include "aa_ring.h"
 #include "aap_paths.h"
 #include "aac_sil.h"
+#include "aap_alog.h"
 #include <devctl.h>
 #include <sys/procfs.h>
 
@@ -54,17 +55,22 @@ int dspipc_drain(void *ch);
 #define DATA_MAX 0x7ff8
 #define ENT_MAX 123
 
-static FILE *g_log; static struct timespec g_t0;
+static FILE *g_log; static struct timespec g_t0; static int g_prio, g_prio_rc;
 static int g_dsp_c13;               /* argv[3] "c13": 2010 DSP 3.40, clock messages at level 60 */
 static unsigned g_dbglvl = 10;      /* DSP debug level at session start (vlead_ms.txt "dbg100" -> 100) */
+/* async (aap_alog.h): the line is formatted here, written to the HDD by the log thread */
 static void lg(const char *f, ...)
 {
-    struct timespec t; va_list a; double s;
+    struct timespec t; va_list a; double s; char b[1024]; int n, k;
     if (!g_log) return;
     clock_gettime(CLOCK_MONOTONIC, &t);
     s = (t.tv_sec - g_t0.tv_sec) + (t.tv_nsec - g_t0.tv_nsec) / 1e9;
-    fprintf(g_log, "%9.3f ", s); va_start(a, f); vfprintf(g_log, f, a); va_end(a);
-    fputc('\n', g_log); fflush(g_log);
+    n = snprintf(b, sizeof b, "%9.3f ", s);
+    va_start(a, f); k = vsnprintf(b + n, sizeof b - n - 1, f, a); va_end(a);
+    n = k < 0 ? n : n + k > (int)sizeof b - 2 ? (int)sizeof b - 2 : n + k;
+    b[n++] = '\n';
+    if (g_alog.on) alog_line(b, (unsigned)n);
+    else { fwrite(b, 1, (size_t)n, g_log); fflush(g_log); }
 }
 static int stop_requested(void) { return access(AAP_STOP, F_OK) == 0; }
 static uint64_t now_us(void)
@@ -249,7 +255,7 @@ static void *logger(void *u) { (void)u; while (!g_quit) { mq_drain(); fresh_star
 static int g_logfd = -1;
 static void hexw(char *o, unsigned v) { int i; for (i = 7; i >= 0; i--) { o[i] = "0123456789abcdef"[v & 15]; v >>= 4; } }
 static void cm_emergency(void);
-static void on_term(int sig) { cm_emergency(); _exit(128 + sig); }
+static void on_term(int sig) { alog_crash(g_logfd); cm_emergency(); _exit(128 + sig); }
 static void on_fault(int sig, siginfo_t *si, void *ctx)
 {
     char b[64] = "CRASH sig=00 addr=0x00000000 pc=0x00000000\n";
@@ -260,6 +266,7 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
 #else
     (void)ctx;
 #endif
+    alog_crash(g_logfd);      /* the lines the log thread has not written yet */
     if (g_logfd >= 0) write(g_logfd, b, 43);
     cm_emergency();   /* L1 and the capture back to the CIC, else the screen stays black */
     _exit(139);
@@ -464,18 +471,29 @@ int main(int argc, char **argv)
     clock_gettime(CLOCK_MONOTONIC, &g_t0);
     g_log = logp ? fopen(logp, "a") : 0;
     signal(SIGPIPE, SIG_IGN);
-    if (g_log) g_logfd = fileno(g_log);
+    if (g_log) { fflush(g_log); g_logfd = fileno(g_log); alog_open(g_log); }
+    {   /* the CarPlay port's priority for this loop (its rtprio.txt): 13, SCHED_RR, above HmiMain's
+           threads and the log thread (10); the threads made below inherit it */
+        struct sched_param sp; int pol, rc;
+        pthread_getschedparam(pthread_self(), &pol, &sp);
+        sp.sched_priority = 13;
+        rc = pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
+        pthread_getschedparam(pthread_self(), &pol, &sp);
+        g_prio_rc = rc; g_prio = sp.sched_priority;
+    }
     { struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO;
       sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGFPE, &sa, 0); }
     signal(SIGTERM, on_term); signal(SIGINT, on_term); signal(SIGHUP, on_term);
     atexit(cm_emergency);
     { pthread_t lt; pthread_create(&lt, 0, logger, 0); }
-    lg("cicaalive " AAP_VERSION " start pid=%d", getpid());
+    lg("cicaalive " AAP_VERSION " start pid=%d priority %d%s, log %s", getpid(), g_prio, g_prio_rc ? " (13 refused)" : "",
+       g_alog.on ? "async" : "direct");
     g_dsp_c13 = argc > 3 && !strcmp(argv[3], "c13");
     rc = live(0);
     cm_stop();
     g_quit = 1; usleep(120000); mq_drain();
     lg("cicaalive exit rc=%d", rc);
+    alog_close();
     if (g_log) fclose(g_log);
     return rc;
 }
