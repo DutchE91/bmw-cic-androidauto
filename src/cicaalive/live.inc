@@ -415,7 +415,13 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (frames == 0) { if (prop(121, 3, 0) || prop(9, 0, 0x8fa5) || prop(14, 0, 0)) { rc = 1; break; } }
             else if (g_vmode == 1 && g_clk) { if (prop(121, 3, 0)) { rc = 1; break; } }          /* free-run: no PTS */
             else if (prop(121, 3, 0) || prop(14, 0, g_vmode == 2 && g_clk ? 0xffffffffu : pts)) { rc = 1; break; }
-            if (cm.ready && cm.sei_n && (h.idr || (!cpr.on && now - cm_sei_us > 2000000u))) {   /* CPR: before every IDR only */   /* step B config: every IDR, else every 2 s */
+            if (cpr.on && cm.ready && cpr.sei_n && !h.idr && now - cm_sei_us > 2000000u) {
+                /* c64avc: the session SEI alone every 2 s (same session: no reset on the DSP), so a DSP that
+                   restarted finds its mailbox again without waiting for an IDR */
+                cm_sei_us = now;
+                if (video_data(cm.sei, cpr.sei_n)) { rc = 1; break; }
+            }
+            if (cm.ready && cm.sei_n && (h.idr || (!cpr.on && now - cm_sei_us > 2000000u))) {   /* CPR: before every IDR (with SPS/PPS) */   /* step B config: every IDR, else every 2 s */
                 cm_sei_us = now;
                 /* CPR: SEI + SPS + PPS go in the same buffer as the IDR (car 2026-12-13: as a
                    buffer of their own the PPS was last in it -> libavc 0x204 "insufficient
@@ -485,6 +491,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
 sent:
             g_fc_sent++;
+            if (cpr.on) cpr.sent_us[cpr.sent++ & 63u] = now_us();
             if (waiting_idr) lg("FIRST IDR sent len=%u", (unsigned)h.len);
             if (g_vonly && !g_vonly_idr_us) {
                 g_vonly_idr_us = now_us();

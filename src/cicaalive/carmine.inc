@@ -190,19 +190,39 @@ static void *cm_thread(void *u)
     while (!cm.quit) {
         uint32_t seq, stamp;
         usleep(1000); t++;
+        if (cpr.on && !report) report = now_us();
         if (cpr.on) {   /* c64avc: its mailbox -> the status block the plugin's flip thread follows (aargb layout) */
             int b = cpr_poll();
             if (b >= 0) {
+                uint32_t dn = 0;
+                /* latency: the decoded picture's AU (decoded count -> send order) to its flip */
+                if (!cpr_decoded(&dn) && dn && dn <= cpr.sent && cpr.sent - dn < 64u) {
+                    uint32_t bin = (uint32_t)(now_us() - cpr.sent_us[(dn - 1u) & 63u]) / 5000u;
+                    hist[bin < 50 ? bin : 50]++; samples++;
+                }
                 stv[4] = cm.session; stv[22] = (uint32_t)CM_W << 16 | CM_H; stv[3] = (uint32_t)b;
                 stv[2] = ++last_seq; stv[0] = 0x53524141u;
                 if (!have_pic) { have_pic = 1; lg("CARMINE first picture from c64avc (buffer %d)", b); }
                 cm.flips++;
             }
             if (now_us() - report >= 5000000u) {
-                uint32_t dec = 0;
+                static uint32_t dec0, skip0; static unsigned long flips0;
+                uint32_t dec = 0, skip = cpr_skipped(), k = 0, tot = 0, p50 = 0, p95 = 0, mx = 0;
+                uint64_t win = now_us() - report;
                 cpr_decoded(&dec);
-                lg("L1 perf c64avc decoded=%u flips=%lu stale=%lu jumps=%lu", (unsigned)dec, cm.flips, cpr.stale, cpr.jumps);
-                report = now_us();
+                for (; k <= 50; k++) {
+                    if (!hist[k]) continue;
+                    tot += hist[k]; mx = k;
+                    if (!p50 && tot * 2u >= samples) p50 = k + 1u;
+                    if (!p95 && tot * 100u >= samples * 95u) p95 = k + 1u;
+                }
+                if (dec < dec0 || skip < skip0) dec0 = skip0 = 0;   /* new session */
+                lg("L1 perf c64avc fps=%u.%u decoded=+%u skipped=+%u (total %u/%u) sent=%u latency_ms p50=%u p95=%u max=%u%s stale=%lu jumps=%lu",
+                   (unsigned)((cm.flips - flips0) * 10000000ull / win / 10u), (unsigned)((cm.flips - flips0) * 10000000ull / win % 10u),
+                   (unsigned)(dec - dec0), (unsigned)(skip - skip0), (unsigned)dec, (unsigned)skip, (unsigned)cpr.sent,
+                   5u * p50, 5u * p95, 5u * (mx + 1u), mx >= 50u ? "+" : "", cpr.stale, cpr.jumps);
+                dec0 = dec; skip0 = skip; flips0 = cm.flips;
+                samples = 0; memset(hist, 0, sizeof hist); report = now_us();
             }
             continue;
         }

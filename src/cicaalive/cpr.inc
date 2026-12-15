@@ -27,6 +27,9 @@ static struct {
     volatile uint32_t *mbx;            /* host block; DSP block at word 16 */
     uint32_t bus, session, cfg_seq, ack;
     unsigned long flips, stale, jumps, badbuf;
+    uint32_t sent;                     /* AUs sent in this session (live.inc) */
+    uint64_t sent_us[64];              /* their send times, by sent & 63: latency to the flip */
+    uint32_t sei_n;                    /* bytes of the session SEI alone at the start of cm.sei (periodic resend) */
     uint32_t dec_base; int have_base;
 } cpr;
 
@@ -88,7 +91,7 @@ static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *av
     h[3] = 0;                                    /* enable 0 while written */
     for (i = 16; i < 32; i++) h[i] = 0;          /* DSP block */
     cpr.cfg_seq++; if (!cpr.cfg_seq) cpr.cfg_seq = 1;
-    cpr.ack = 0; cpr.have_base = 0;
+    cpr.ack = 0; cpr.have_base = 0; cpr.sent = 0;
     h[0] = CPR_HOST_MAGIC; h[1] = CPR_VERSION; h[2] = cpr.cfg_seq;
     h[4] = CPR_FMT_UYVY; h[5] = CM_W; h[6] = CM_H; h[7] = cm.stride;
     h[8] = b[0]; h[9] = b[1]; h[14] = b[2];
@@ -103,6 +106,7 @@ static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *av
     sprintf((char *)sei + p, "CPRB:01:%08X:%08X", (unsigned)cpr.session, (unsigned)cpr.bus); p += 25;
     sei[p++] = 0x80;
     sei[0] = 0; sei[1] = 0; sei[2] = 0; sei[3] = (unsigned char)(p - 4);
+    cpr.sei_n = p;
     {   /* then SPS + PPS in band, so the IDR follows them in the DSP's stream */
         uint32_t q = cpr_avcc_nals(sei + p, room - p, avcc, avcc_n);
         if (!q) lg("CPR avcC (%u bytes) not usable: SPS/PPS not sent in band", (unsigned)avcc_n);
@@ -132,6 +136,13 @@ static int cpr_poll(void)
     cpr.mbx[10] = done;                                         /* ack_seq */
     if (!cpr.flips++) lg("CPR first picture: done_seq %u buffer %u colour 0x%08x", (unsigned)done, (unsigned)buf, (unsigned)d[14]);
     return (int)(buf < cm.nbuf ? buf : 0);
+}
+
+/* pictures the DSP skipped in this session (block +0x74) */
+static uint32_t cpr_skipped(void)
+{
+    volatile uint32_t *d = cpr.mbx ? cpr.mbx + 16 : 0;
+    return d && d[0] == CPR_DSP_MAGIC && d[10] == cpr.session ? d[29] : 0u;
 }
 
 /* pictures decoded by the DSP in this session (block +0x70), for the flow control */
