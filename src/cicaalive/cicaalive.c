@@ -177,6 +177,8 @@ static void backlog_watch(const unsigned char *b, unsigned n)
         return;
     }
     if (elapsed < 6000000u) return;
+    return;   /* car 2026-12-15 run 7: BACKLOG (log-line delay vs a slow DSP clock) -> drain + IDR every 30 s = the
+                 reloads; the c64avc route has its own flow control (vflow, LAG) */
     if (delay <= 350000) { g_over_since = 0; return; }
     if (!g_over_since) { g_over_since = now; return; }
     if (now - g_over_since < 2000000u || now - g_last_trigger < 30000000u) return;
