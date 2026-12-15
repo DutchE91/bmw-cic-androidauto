@@ -16,7 +16,7 @@ static unsigned long g_dspclk_used, g_dspclk_fallback;
 static int g_vonly = 1;                /* "vonly": no audio track; the DSP clock starts on video alone */
 static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet) */
 #define VONLY_WAIT_US 3000000u     /* no clock by then: silent audio track as before (fallback) */
-#define LAG_MAX_US 100000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
+#define LAG_MAX_US 250000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
 #define IDR_RETRY_US 2000000u       /* limit requests, not jumps to an IDR already available */
 static unsigned long g_lag_drops;
 static uint64_t g_vid_last_us;   /* last picture sent */
@@ -43,7 +43,7 @@ static uint32_t g_rec_taken;        /* ring records consumed (frames_in counts t
 static uint64_t g_vid_gap_us;
 static int g_flowctl = 1;             /* "flowctl": wait while the DSP has >= FC_LIMIT pictures pending */
 #define FC_LIMIT   2u
-#define FC_WAIT_US 100000u         /* longer: catch up (resync) instead of waiting more */
+#define FC_WAIT_US 250000u         /* longer: catch up (resync) instead of waiting more */
 static unsigned long g_fc_waits, g_fc_wait_max_us, g_fc_catchups, g_fc_sent;
 static uint32_t g_slew_last_pts; static uint64_t g_slew_last_host; static unsigned long g_slews;
 static uint64_t g_apts;            /* next audio PTS (us, DSP timeline) */

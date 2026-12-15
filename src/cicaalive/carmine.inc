@@ -289,6 +289,13 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         if (k == 40) { lg("CARMINE no L1 surfaces from the plugin (" AAP_L1_SHM "): no picture"); cm.sei_n = 0; return; }
     }
     if (w > CM_W) w = CM_W;
+    {
+        int keep = cm.sei_n && cm.w == (w & ~1u) && cm.h == (h > CM_H ? CM_H : h);
+        if (keep) {   /* same size: same session (a new avcC after an IDR request), only the SEI again */
+            cm.sei_n = cpr_session(cm.sei, sizeof cm.sei, avcc, avcc_n, 1);
+            return;
+        }
+    }
     cm.w = w & ~1u; cm.h = h > CM_H ? CM_H : h;
     if (ck.n) ck_window_log("session end");
     memset(&ck, 0, sizeof ck);             /* clock tracker: new session */
@@ -298,7 +305,7 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         if (f >= 0) close(f);
         lg("CARMINE %ux%u: c64avc decodes up to 576 lines: SD next connection", (unsigned)cm.w, (unsigned)cm.h);
     }
-    cm.sei_n = cpr_session(cm.sei, sizeof cm.sei, avcc, avcc_n);
+    cm.sei_n = cpr_session(cm.sei, sizeof cm.sei, avcc, avcc_n, 0);
     if (!cm.sei_n) lg("CPR session failed: no picture");
     cm_st_publish();
     lg("CARMINE session %08x: %ux%u, L1 UYVY bus 0x%08x 0x%08x 0x%08x stride %u, status 0x%08x", (unsigned)cm.session,

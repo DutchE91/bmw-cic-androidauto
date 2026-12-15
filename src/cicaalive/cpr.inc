@@ -79,12 +79,16 @@ static uint32_t cpr_avcc_nals(unsigned char *o, uint32_t room, const uint8_t *c,
     return p;
 }
 
-static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *avcc, uint32_t avcc_n)
+/* keep: same picture size as the running session -> only the SEI (with the new SPS/PPS) is rebuilt, the session,
+ * the host block and the DSP block stay (car 2026-12-15: every IDR request brings a new avcC; a new session each time
+ * reset rgbout's staging and its picture counters, and the picture crawled) */
+static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *avcc, uint32_t avcc_n, int keep)
 {
     volatile uint32_t *h;
     uint32_t b[3], i, p = 4;
     if (cpr_mailbox()) return 0;
     h = cpr.mbx;
+    if (keep && cpr.session) goto sei_only;
     do cpr.session = (uint32_t)now_us() * 0x19660du + 0x3c6ef35fu; while (!cpr.session);
     for (i = 0; i < 3; i++) b[i] = cm.bus[i < cm.nbuf ? i : 0];
     h[3] = 0;                                    /* enable 0 while written */
@@ -104,6 +108,7 @@ static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *av
     lg("CPR host block: version %u cfg_seq %u session %08X fmt 0x%x %ux%u stride %u buf_bus %08x %08x %08x, mailbox bus %08X",
        CPR_VERSION, (unsigned)cpr.cfg_seq, (unsigned)cpr.session, CPR_FMT_UYVY, CM_W, CM_H, (unsigned)cm.stride,
        (unsigned)b[0], (unsigned)b[1], (unsigned)b[2], (unsigned)cpr.bus);
+sei_only:
     /* SEI NAL with a 4-byte length (the stream to the DSP is AVC) */
     sei[p++] = 0x06; sei[p++] = 0x05; sei[p++] = 41;
     memcpy(sei + p, cpr_uuid, 16); p += 16;

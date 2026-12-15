@@ -762,12 +762,14 @@ static void menu_restore() {
     aal1_handback("menu back");          /* every way back to the HMI hands L1 back first (idempotent) */
     if (!g_menu_hidden) return;
     g_menu_hidden = 0;
-    if (g_cam_b) {                       /* HmiMain's own list: keeps a camera's cid 28 */
+    if (g_cam_b && g_cam_view) {         /* camera / PDC: HmiMain's own list, keeps the camera's cid 28 */
         cam_give_back();
         alog_val("HmiMain's own list re-applied, re-asserts", g_menu_reasserts);
         g_menu_reasserts = 0; g_menu_last = 0; g_menu_hold_on = 0; g_l1_listed = 0;
         return;
     }
+    /* car 2026-12-15: OPTION -> main menu with HmiMain's own list re-applied stayed black; outside a camera view the
+       HMI's display list {256} is set as before (menu alpha back first) */
     if (g_menu_idx >= 0 && g_iba_mgr) {
         unsigned long* vt = *(unsigned long**)g_iba_mgr;
         typedef void (*SetAlpha)(void*, unsigned, unsigned);
