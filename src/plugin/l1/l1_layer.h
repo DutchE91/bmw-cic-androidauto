@@ -113,6 +113,8 @@ uint32_t l1_fmt(void);
 int l1_take(void);
 /* Plugin or route: the screen goes back; also every exit path. Idempotent. */
 void l1_handback(const char *why);
+/* HmiMain's last display-0 show list (from the hook); count copied, 0 if none seen yet. */
+int l1_hmi_list(int *cids, int max);
 /* Plugin, right after a show list of its own on display 0. */
 void l1_assert(const char *why);
 /* Screen thread, when the phone's SPS gives a new picture width. The DSP writes a picture narrower than L1_W at

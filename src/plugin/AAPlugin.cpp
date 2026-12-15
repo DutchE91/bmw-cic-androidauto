@@ -73,6 +73,7 @@ private:
 };
 }
 
+#include <stdio.h>
 #include "aap_paths.h"
 #include "l1/aa_l1.h"
 
@@ -776,7 +777,15 @@ static void menu_restore() {
         ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)g_menu_idx, g_menu_saved); g_menu_idx = -1;
     }
     LmgrShow f = lmgr_show_fn();
-    if (f) { int cids[1] = {256}; f(cids, 1, 0); alog("L1 show list back to HMI (256)"); }
+    if (f) {   /* HmiMain's own last list (car 2026-12-15: {256} alone left the screen black after OPTION) */
+        int cids[32], n = aal1_hmi_list(cids, 32);
+        char b[160]; int o = 0;
+        if (n <= 0) { cids[0] = 256; n = 1; }
+        for (int i = 0; i < n && o < 140; i++) o += snprintf(b + o, sizeof b - o, "%s%d", i ? "," : "", cids[i]);
+        int rc = f(cids, n, 0);
+        char m[220]; snprintf(m, sizeof m, "show list back to HMI {%s} rc %d, menu alpha %u", b, rc, (unsigned)g_menu_saved);
+        alog(m);
+    }
     g_menu_reasserts = 0; g_menu_last = 0; g_menu_hold_on = 0; g_l1_listed = 0;
 }
 /* Camera guard (HMI thread, every auto_tick ~250 ms). Issue 47: with AA on screen the reverse

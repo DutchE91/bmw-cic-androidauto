@@ -796,9 +796,29 @@ static void handlers_install(void)
 }
 
 /* ---------------- the hook ---------------- */
+/* HmiMain's last display-0 list (the hook sees only HmiMain's calls; ours go to the real function) */
+static int g_hmi_list[32], g_hmi_list_n;
+int l1_hmi_list(int *cids, int max)
+{
+    int i, n;
+    pthread_mutex_lock(&g_l1m);
+    n = g_hmi_list_n < max ? g_hmi_list_n : max;
+    for (i = 0; i < n; i++)
+        cids[i] = g_hmi_list[i];
+    pthread_mutex_unlock(&g_l1m);
+    return n;
+}
+
 static int l1_show_hook(int *cids, int n, int display)
 {
     int i, has28 = 0, rc;
+    if (display == 0 && cids && n > 0 && n <= 32) {
+        pthread_mutex_lock(&g_l1m);
+        for (i = 0; i < n; i++)
+            g_hmi_list[i] = cids[i];
+        g_hmi_list_n = n;
+        pthread_mutex_unlock(&g_l1m);
+    }
     for (i = 0; cids && i < n && i < 64; i++)
         if (cids[i] == L1_CID_VIDEO)
             has28 = 1;
@@ -1022,6 +1042,13 @@ static int surface_check(struct l1_surface *s, int i)
         (s->info.stride & 3u) || !s->paddr) {
         LOGE(TAG, "l1.gf.surface_info: surface %d is not 1280x480 with 2 bytes per pixel and a paddr", i);
         return -1;
+    }
+    if (s->info.vaddr) {   /* UYVY black: the DSP writes only the picture, centred; the bands stay black */
+        unsigned y, x;
+        for (y = 0; y < L1_H; y++) {
+            volatile uint32_t *row = (volatile uint32_t *)((uint8_t *)s->info.vaddr + (size_t)y * s->info.stride);
+            for (x = 0; x < L1_W / 2u; x++) row[x] = 0x10801080u;
+        }
     }
     if (s->info.stride != L1_STRIDE)
         LOGW(TAG, "surface %d stride %u, carmine_alloc_surface gives %u", i, s->info.stride, L1_STRIDE);

@@ -16,7 +16,7 @@ static unsigned long g_dspclk_used, g_dspclk_fallback;
 static int g_vonly = 1;                /* "vonly": no audio track; the DSP clock starts on video alone */
 static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet) */
 #define VONLY_WAIT_US 3000000u     /* no clock by then: silent audio track as before (fallback) */
-#define LAG_MAX_US 250000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
+#define LAG_MAX_US 400000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
 #define IDR_RETRY_US 2000000u       /* limit requests, not jumps to an IDR already available */
 static unsigned long g_lag_drops;
 static uint64_t g_vid_last_us;   /* last picture sent */
@@ -433,11 +433,12 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                         if (cm.ready) {
                             /* no BMW "shown" messages to drain on: skip to a fresh IDR now and ask for it at
                                once (this frame still goes) */
-                            fc.base_sent = g_fc_sent; /* recover from a failed AU without repeated timeouts */
-                            if (!h.idr && (!last_idr_req || now_us() - last_idr_req >= IDR_RETRY_US)) {
-                                fc_skip = 1; r->want_idr = 1; last_idr_req = now_us();
-                            }
-                            lg("FLOWCTL %d pictures pending after %u ms -> skip to a new IDR (catch-up %lu)", inf, (unsigned)(wu / 1000u), g_fc_catchups);
+                            /* as the CarPlay port: no skip, no IDR here. The DSP does not count identical ("same")
+                               pictures, so a still screen looks "pending" (car 2026-12-15: an IDR every 250 ms, DSP
+                               at 2 %); rebase and keep feeding. Real lag is handled by LAG (picture age, 400 ms). */
+                            fc.base_sent = g_fc_sent;
+                            if (g_fc_catchups <= 3u || g_fc_catchups % 100u == 0)
+                                lg("FLOWCTL %d pictures not counted after %u ms -> rebase (%lu)", inf, (unsigned)(wu / 1000u), g_fc_catchups);
                         } else {
                             g_resync = 1;
                             lg("FLOWCTL %d pictures pending after %u ms -> catch up (resync %lu)", inf, (unsigned)(wu / 1000u), g_fc_catchups);

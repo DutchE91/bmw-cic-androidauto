@@ -90,7 +90,9 @@ static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *av
     h = cpr.mbx;
     if (keep && cpr.session) goto sei_only;
     do cpr.session = (uint32_t)now_us() * 0x19660du + 0x3c6ef35fu; while (!cpr.session);
-    for (i = 0; i < 3; i++) b[i] = cm.bus[i < cm.nbuf ? i : 0];
+    /* picture centred in the 1280 px surfaces: the DSP writes at an offset (car 2026-12-15: cutting the L1 window
+       to 800 px showed only part of it) */
+    for (i = 0; i < 3; i++) b[i] = cm.bus[i < cm.nbuf ? i : 0] + ((CM_W - cm.w) / 2u & ~15u) * 2u;
     h[3] = 0;                                    /* enable 0 while written */
     for (i = 16; i < 32; i++) h[i] = 0;          /* DSP block */
     cpr.cfg_seq++; if (!cpr.cfg_seq) cpr.cfg_seq = 1;

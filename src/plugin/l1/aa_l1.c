@@ -270,6 +270,8 @@ void aal1_tick(void)
         l1_tick();
 }
 
+int aal1_hmi_list(int *cids, int max) { return l1_hmi_list(cids, max); }
+
 int aal1_state(void)
 {
     return g_started > 0 ? l1_state() : 0;
