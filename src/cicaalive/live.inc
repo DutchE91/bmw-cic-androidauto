@@ -11,6 +11,7 @@ enum { FMT_PCMA = 1, FMT_DVDA = 2, FMT_AAC = 3, FMT_PCMB = 4 };  /* PCMB = PCMA 
 static const char *fmt_name(int f) { return f == FMT_PCMA ? "PCMA" : f == FMT_DVDA ? "DVDA" : f == FMT_PCMB ? "PCMB" : "M4AC"; }
 static int g_fmt = FMT_AAC;
 static int g_vmode;                /* 0 PTS+vlead, 1 no PTS, 2 PTS -1 (experimental) */
+static unsigned long g_pts_clamped;   /* pictures whose PTS was pulled back to the DSP clock */
 static int g_dspclk = 0;               /* "dspclk": video PTS from the DSP clock block. Off (car 2026-12-15: clkpub jumps -1..-6 s held pictures, DSP idle); host arrival + lead as the CarPlay port */
 static unsigned long g_dspclk_used, g_dspclk_fallback;
 static int g_vonly = 1;                /* "vonly": no audio track; the DSP clock starts on video alone */
@@ -417,6 +418,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                g_ar ? (unsigned)g_ar->active[0] : 0, g_ar ? (unsigned)g_ar->active[1] : 0, g_ar ? (unsigned)g_ar->active[2] : 0,
                g_ar ? (unsigned)g_ar->codec0 : 0, g_aac_real, g_aac_sil, g_aac_skip);
             perf_log();
+            lg("PTS pulled back to the DSP clock: %lu pictures", g_pts_clamped);
         }
         {   /* pacing for libcicaa's video ACKs: records taken off the ring minus pictures
                still queued in the DSP (libavc route); without a DSP count, records taken */
@@ -456,6 +458,15 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         if (!have_hdr || (waiting_idr && !h.idr)) skipped++;
         else {
             uint32_t pts = (g_clk && h.pts_us > g_clk_us) ? (uint32_t)(h.pts_us - g_clk_us) + vlead : 0;
+            {   /* Car 2026-12-15: the DSP clock runs 3-10 % slow and rebases every ~200 ms, so host-time PTS drift
+                   ahead of it and the DSP holds every picture longer (lag after a few seconds). A picture is never
+                   due later than the DSP clock now + lead. */
+                volatile uint32_t *k = cpr.mbx ? cpr.mbx + 0xa0 / 4 : 0;
+                if (k && k[0] == 0x44435043u && k[14] == cpr.session && k[5] != 0xffffffffu && !(k[1] & 1u)) {
+                    uint32_t dnow = (uint32_t)((uint64_t)k[5] * 1000u / 45u) + vlead;
+                    if ((int32_t)(pts - dnow) > 0) { pts = dnow; g_pts_clamped++; }
+                }
+            }
             if (g_dspclk && frames) {      /* DSP clock at the frame's arrival + lead */
                 uint64_t dus;
                 if (ck_dsp_us(h.pts_us, &dus)) {
@@ -605,14 +616,14 @@ static int live(int secs_unused)
               if (!strcmp(w, "pts")) g_vmode = 0;
               else if (!strcmp(w, "nopts")) g_vmode = 1;
               else if (!strcmp(w, "pts-1")) g_vmode = 2;
-              else if (sscanf(w, "%u", &v) == 1 && v >= 50 && v <= 2000) vlead = v * 1000u;
+              else if (sscanf(w, "%u", &v) == 1 && v >= 50 && v <= 2000) lg("vlead_ms.txt: %u ms ignored, %u ms used", v, (unsigned)(vlead / 1000u));
               while (fscanf(fp, "%15s", w2) == 1) {          /* optional words, any order */
                   if (!strcmp(w2, "dbg100")) g_dbglvl = 100;
-                  else if (!strcmp(w2, "dspclk")) g_dspclk = 1;
+                  else if (!strcmp(w2, "dspclk")) lg("vlead_ms.txt: dspclk ignored (car 2026-12-15: its clock jumps held the pictures)");
                   else if (!strcmp(w2, "flowctl")) g_flowctl = 1;
                   else if (!strcmp(w2, "vonly")) g_vonly = 1;
               }
-              if (!strcmp(w, "dspclk")) g_dspclk = 1;
+              if (!strcmp(w, "dspclk")) lg("vlead_ms.txt: dspclk ignored");
               if (!strcmp(w, "flowctl")) g_flowctl = 1;
               if (!strcmp(w, "vonly")) g_vonly = 1;
           }
