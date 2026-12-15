@@ -91,9 +91,19 @@ static int cv_zeros(c64avc_cabac_t *c)
     return 16 + z;
 }
 
+#if (defined(_TMS320C6X) && !defined(C64AVC_C_ONLY)) || defined(C64AVC_TEST_ASM)
+#define CV_LINEAR_ASM
+extern int cv_ue_c64x(c64avc_cabac_t *);
+#endif
+
 static uint32_t cv_ue(c64avc_cabac_t *c)
 {
-    int z = cv_zeros(c);
+    int z;
+#ifdef CV_LINEAR_ASM
+    int fast = cv_ue_c64x(c);
+    if (fast >= 0) return (uint32_t)fast;
+#endif
+    z = cv_zeros(c);
     if (z == 32) return 0u;
     if (z > 16) {
         uint32_t hi = cv_u(c, z - 16);
@@ -268,7 +278,7 @@ static int cv_block_c(c64avc_cabac_t *c, int nc, int max, int start, const uint8
     return c->overflow ? C64AVC_ERR_BITSTREAM : tc;
 }
 
-#if (defined(_TMS320C6X) && !defined(C64AVC_C_ONLY)) || defined(C64AVC_TEST_ASM)
+#ifdef CV_LINEAR_ASM
 /* The linear assembler commits the reader only on success. On fallback
  * cv_block_c starts at exactly the same bit and rewrites any coded dst. */
 extern int cv_block_c64x(c64avc_cabac_t *, int, int, const uint8_t *, int16_t *,

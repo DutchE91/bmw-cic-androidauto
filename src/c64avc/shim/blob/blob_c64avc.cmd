@@ -99,7 +99,7 @@ SECTIONS
         /* AA: parser and shared motion prediction, including inlined skip helpers. */
         c64avc_cabac_mv.obj(.c64avc_hot:_c64avc_mvp_grid_init_c64x)
         c64avc_cabac_mv.obj(.c64avc_hot:_c64avc_mb_reset_c64x)
-        c64avc_cavlc_block.obj(.text*)
+        c64avc_cavlc_*.obj(.text*)
         c64avc_dec.obj(.text:_dec_decode_slice_data_c)
         c64avc_cabac.obj(.text:_c64avc_cavlc*)
         c64avc_cabac.obj(.text:_cv_*)

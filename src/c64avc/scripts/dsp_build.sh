@@ -73,7 +73,7 @@ for s in "${SRCS[@]}"; do
     # linear assembly (*.sa): -mh, speculative loads, which its loops are scheduled with
     sf=()
     # Do not speculate RBSP loads across the CAVLC bounds check.
-    if [ "${s##*.}" = sa ] && [ "$stem" != c64avc_cavlc_block ]; then sf=(-mh); fi
+    if [ "${s##*.}" = sa ] && [[ "$stem" != c64avc_cavlc_* ]]; then sf=(-mh); fi
     ( "$T/bin/cl6x" "${CF[@]}" "${sf[@]}" -c "$s" > "$O/obj/${stem}.log" 2>&1 ) &
     pids+=($!)
     # at most 16 at a time
