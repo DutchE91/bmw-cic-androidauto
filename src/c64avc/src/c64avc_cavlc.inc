@@ -119,7 +119,7 @@ uint32_t c64avc_cavlc_bitpos(const c64avc_dec_t *dec, const uint8_t *b)
 }
 
 #if defined(_TMS320C6X)
-/* the CAVLC tables stay in SDRAM (blob_c64avc.cmd): c64avc_cabac.obj's .const is L2CONST, which is full */
+/* Separate the AA tables from CABAC constants for L2 placement. */
 #pragma DATA_SECTION(cv_ct_len, ".cavlc_const")
 #pragma DATA_SECTION(cv_ct_bits, ".cavlc_const")
 #pragma DATA_SECTION(cv_ctdc_len, ".cavlc_const")
@@ -326,8 +326,7 @@ static const uint8_t cv_ptype[5] = { MB_P_16x16, MB_P_16x8, MB_P_8x16, MB_P_8x8,
 /* I_NxN: grid cell of each 4x4 in decoding order (as c64avc_parse_mb_rest) */
 static const uint8_t cv_ipos[16] = { 7, 8, 13, 14, 9, 10, 15, 16, 19, 20, 25, 26, 21, 22, 27, 28 };
 
-/* Partition fills and the P_Skip MV, as fill_ref / fill_mv / mvp_pskip in c64avc_cabac.c (plain loops): those are
- * in the full L2 hot region on the DSP and unused there by the CABAC assembly, so the CAVLC path keeps its own. */
+/* CAVLC partition fills and P_Skip prediction. */
 static void cv_fill_ref(c64avc_mb_t *mb, int r0, int w4, int h4, int ref, int slot)
 {
     int x, y;
