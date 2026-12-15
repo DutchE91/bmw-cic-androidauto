@@ -782,6 +782,10 @@ static void menu_restore() {
         char b[160]; int o = 0;
         if (n <= 0) { cids[0] = 256; n = 1; }
         for (int i = 0; i < n && o < 140; i++) o += snprintf(b + o, sizeof b - o, "%s%d", i ? "," : "", cids[i]);
+        /* as aapsplash (whose exit always brought the HMI back): another list first, then HmiMain's, so the layer
+           manager really switches and composes the HMI again (car 2026-12-15: {256} straight after L1 stayed black) */
+        { int other[1] = {29}; f(other, 1, 0); }
+        usleep(50000);
         int rc = f(cids, n, 0);
         char m[220]; snprintf(m, sizeof m, "show list back to HMI {%s} rc %d, menu alpha %u", b, rc, (unsigned)g_menu_saved);
         alog(m);
