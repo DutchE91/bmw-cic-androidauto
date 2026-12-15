@@ -272,6 +272,9 @@ static volatile int g_recover_n = 0, g_recover_hidden = 0;
 static volatile int g_user_off = 0;        /* Disconnect pressed: no autoconnect until Connect */
 static fn_void g_aa_project = 0;
 static volatile int g_aa_polling = 0;
+/* aa_poll_thread is detached and its code is in this .so: aap_destroy asks it to stop and waits for it
+   (the CarPlay fork's CPPlugin fix, gozmanyoni 9ca64cf), else HmiMain may run unloaded code. */
+static volatile int g_poll_alive = 0, g_poll_quit = 0;
 static volatile int g_live_disp = 0;      /* AA video on screen */
 static volatile int g_live_user = 0;      /* user wants AA on screen */
 static volatile int g_focus_left = 0;     /* AA display was left by a focus loss (MENU, PDC...) */
@@ -1386,7 +1389,13 @@ static void status_show(bmw::PluginApp* app, const char* aa) {
     line[n] = 0;
     ui(app, MODEL_STATUS, line);
 }
+static void aa_poll_body();
 static void* aa_poll_thread(void*) {
+    aa_poll_body();
+    g_poll_alive = 0;
+    return 0;
+}
+static void aa_poll_body() {
     bmw::PluginApp* app = g_app;
     char st[96];
     int live_req = 0;
@@ -1394,8 +1403,9 @@ static void* aa_poll_thread(void*) {
     if (g_recover_n && g_recover_hidden) { g_live_user = 0; g_focus_left = 1; }   /* reconnect in the background */
     alog("=== AA session ===");
     if (!dsp_patch_ensure()) { ui(app, MODEL_STATUS, "Could not load the patched DSP (reinstall)"); }
-    while (app) {
+    while (app && !g_poll_quit) {
         sleep(1);
+        if (g_poll_quit) break;
         status_show(app, snap(g_aa_status(), st, sizeof st));
         int proj = g_aa_proj ? g_aa_proj() : 1;
         if (g_cam_resume && !live_req && !g_live_disp && !g_iba_layer && !g_iba_source_changed && !g_iba.owns_resources()) {
@@ -1415,6 +1425,7 @@ static void* aa_poll_thread(void*) {
         }
         if (!g_aa_busy()) break;
     }
+    if (g_poll_quit) { g_aa_polling = 0; alog("AA poll thread: plugin unloading, stopped"); return; }   /* no UI: app is going */
     if (live_req) { if (g_park_want) g_park_drop = 1; g_park_want = 0; unlink(AAP_PARK_FLAG); alog("AA ended -> stop display"); auto_request(4); }
     if (g_aa_lost && g_aa_lost() && !g_user_off) {
         if (!g_recover_n) { g_recover_n = 3; g_recover_hidden = !live_req; }
@@ -1424,7 +1435,6 @@ static void* aa_poll_thread(void*) {
     status_show(app, rs[0] ? rs : snap(g_aa_status(), st, sizeof st));
     g_aa_polling = 0;
     status_line(app);                  /* Disconnect hidden again */
-    return 0;
 }
 static void location_activate(bmw::PluginApp* app);
 static void keys_install();
@@ -1467,8 +1477,8 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
     if (g_logs) mkdir(AAP_LOGDIR, 0755);
     int rc = g_aa_start();
     if (rc != 0) { ui(app, MODEL_STATUS, rc == 1 ? "Already running" : "Error starting AA"); return true; }
-    g_aa_polling = 1;
-    if (spawn(&aa_poll_thread) != 0) { g_aa_polling = 0; ui(app, MODEL_STATUS, "Error creating thread"); return true; }
+    g_aa_polling = 1; g_poll_quit = 0; g_poll_alive = 1;
+    if (spawn(&aa_poll_thread) != 0) { g_aa_polling = 0; g_poll_alive = 0; ui(app, MODEL_STATUS, "Error creating thread"); return true; }
     ui(app, MODEL_STATUS, "Connect the phone via USB...");
     status_line(app);                  /* Disconnect shown */
     return true;
@@ -2021,6 +2031,11 @@ extern "C" void aap_destroy(void* app) {
     keys_restore();
     if (g_aux_tid_ok) { g_aux_stop = 1; pthread_join(g_aux_tid, 0); g_aux_tid_ok = 0; }   /* no plugin code may run after unload */
     tui_hook_restore();
+    if (g_poll_alive) {                /* its loop sleeps 1 s: at most ~3 s */
+        g_poll_quit = 1;
+        for (int i = 0; i < 300 && g_poll_alive; ++i) { struct timespec t = {0, 10000000}; nanosleep(&t, 0); }
+        alog(g_poll_alive ? "destroy: AA poll thread still running after 3 s" : "destroy: AA poll thread stopped");
+    }
     auto_runtime_shutdown();
     if (g_iba_target_live && pthread_self() == g_iba_tid) {
         typedef void (*Dtor)(void*); ((Dtor)iba_a(0x08d6ed6cUL))(g_iba_target); g_iba_target_live = 0;
