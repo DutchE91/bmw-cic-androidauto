@@ -28,11 +28,17 @@ extern "C" {
 #define C64AVC_PIC_B            2
 #define C64AVC_PIC_IDR          3
 
-/* Limits sized for 1280x480 with 4 refs (5 DPB buffers) */
+/* Decoder-only 720p build for offline validation. Does not enable HD output. */
 #define C64AVC_MAX_WIDTH        1280u
+#ifdef C64AVC_TEST_720P
+#define C64AVC_MAX_HEIGHT       720u
+#define C64AVC_SDRAM_MIN        (8u * 1024u * 1024u)
+#else
 #define C64AVC_MAX_HEIGHT       576u
+#define C64AVC_SDRAM_MIN        (6u * 1024u * 1024u)
+#endif
 #define C64AVC_MAX_MB_W         (C64AVC_MAX_WIDTH / 16u)   /* 80 */
-#define C64AVC_MAX_MB_H         (C64AVC_MAX_HEIGHT / 16u)  /* 36 */
+#define C64AVC_MAX_MB_H         (C64AVC_MAX_HEIGHT / 16u)
 #define C64AVC_MAX_REFS         4u
 #define C64AVC_MAX_DPB          (C64AVC_MAX_REFS + 1u)     /* 5 */
 #define C64AVC_PAD_Y            32u
@@ -43,7 +49,7 @@ extern "C" {
 /* Fixed memory footprints (caller supplies SDRAM + L2 State + L2 Scratch) */
 #define C64AVC_L2STATE_MIN      15872u   /* 0x3e00: 0x0fe00..0x13bff in vdd L2 State (leaves 0x13c00..0x169ff for L2HOT2) */
 #define C64AVC_L2SCR_MIN        62464u   /* fits inside vdd L2 Scratch 63,488 B (0x00500..0x0fd00) */
-#define C64AVC_SDRAM_MIN        (6u * 1024u * 1024u) /* 5 DPB frames (~5.48 MB) + RBSP scratch */
+
 
 typedef struct c64avc_sps_info {
     int      valid;

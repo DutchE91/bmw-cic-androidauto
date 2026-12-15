@@ -19,9 +19,6 @@ typedef void (*c64_cache_fn)(void *addr, uint32_t bytes, int wait);
 #define C64_CACHE_PIECE           0x20000u
 #endif
 
-/* 7 MiB SDRAM arena: holds 5 padded 1280x576 DPB frames (~6.15 MiB) + >= 256 KB RBSP */
-#define C64AVC_AVCD_SDRAM_BYTES (7u * 1024u * 1024u)
-
 void (*ih264d_bmw_row_hook)(void);
 
 typedef struct avcd_c64_ctx {

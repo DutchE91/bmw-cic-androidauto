@@ -9,6 +9,13 @@
 
 #include "avcd.h"
 
+/* Five padded frames, parameter sets and >=256 KiB for RBSP. */
+#ifdef C64AVC_TEST_720P
+#define C64AVC_AVCD_SDRAM_BYTES (8u * 1024u * 1024u)
+#else
+#define C64AVC_AVCD_SDRAM_BYTES (7u * 1024u * 1024u)
+#endif
+
 /* The decoder's L2 scratch for the next decode call (and again after the pool came back inside one) */
 void avcd_c64avc_set_scratch(avcd_t *d, void *l2_scratch, uint32_t l2_scratch_bytes);
 
