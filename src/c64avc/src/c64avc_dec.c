@@ -1120,10 +1120,15 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
     uint32_t mb_h = (uint32_t)sps->mb_h;
     uint32_t total_mbs = mb_w * mb_h;
     uint32_t mb_idx = (uint32_t)dec->sh.first_mb_in_slice;
-    uint32_t mb_x = (mb_idx == 0u) ? 0u : (mb_idx % mb_w);
-    uint32_t mb_y = (mb_idx == 0u) ? 0u : (mb_idx / mb_w);
+    uint32_t mb_x = mb_idx, mb_y = 0u;
     int track_base = (dec->yield_cb != NULL);
     int row_dirty = 0;
+
+    /* first_mb_in_slice is bounded by the picture (usually zero). */
+    while (mb_x >= mb_w) {
+        mb_x -= mb_w;
+        ++mb_y;
+    }
 
     if (dec->sh.slice_type == SLICE_I || dec->sh.wp_active || sps->crop_top != 0u ||
         dec->chg_prev_slot < 0) {

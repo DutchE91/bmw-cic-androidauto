@@ -62,15 +62,39 @@ static uint32_t cv_u(c64avc_cabac_t *c, int n)          /* n 0..25 */
     return v;
 }
 
+#ifdef _TMS320C6X
+#include <c6x.h>
+#define cv_clz(w) ((int)_lmbd(1, (w)))
+#else
+#define cv_clz(w) ((int)__builtin_clz(w))
+#endif
+
+/* Consume a unary prefix. A full reservoir has at least 25 valid bits.
+ * Never call clz(0) or shift a 32-bit word by 32 on long/invalid input. */
+static int cv_zeros(c64avc_cabac_t *c)
+{
+    int z;
+    if (c->bits_left < 16) cv_fill(c);
+    z = cv_clz(c->low | 1u);
+    if (z < 16) {
+        cv_skip(c, z + 1);
+        return z;
+    }
+    cv_skip(c, 16);
+    if (c->bits_left < 16) cv_fill(c);
+    z = cv_clz(c->low | 1u);
+    if (z >= 16) {
+        c->overflow = 1;
+        return 32;
+    }
+    cv_skip(c, z + 1);
+    return 16 + z;
+}
+
 static uint32_t cv_ue(c64avc_cabac_t *c)
 {
-    int z = 0;
-    while (!cv_u(c, 1)) {
-        if (++z > 31) {
-            c->overflow = 1;
-            return 0u;
-        }
-    }
+    int z = cv_zeros(c);
+    if (z == 32) return 0u;
     if (z > 16) {
         uint32_t hi = cv_u(c, z - 16);
         return ((1u << z) - 1u) + ((hi << 16) | cv_u(c, 16));
@@ -82,19 +106,6 @@ static int32_t cv_se(c64avc_cabac_t *c)
 {
     uint32_t k = cv_ue(c);
     return (k & 1u) ? (int32_t)((k + 1u) >> 1) : -(int32_t)(k >> 1);
-}
-
-/* Leading zeros (level_prefix, 9.2.2.1), up to 32 */
-static int cv_zeros(c64avc_cabac_t *c)
-{
-    int z = 0;
-    while (!cv_u(c, 1)) {
-        if (++z > 32) {
-            c->overflow = 1;
-            return z;
-        }
-    }
-    return z;
 }
 
 /* Slice data starts at byte p (RBSP) + bit_off bits */
@@ -120,16 +131,9 @@ uint32_t c64avc_cavlc_bitpos(const c64avc_dec_t *dec, const uint8_t *b)
 
 #if defined(_TMS320C6X)
 /* Separate the AA tables from CABAC constants for L2 placement. */
-#pragma DATA_SECTION(cv_ct_len, ".cavlc_const")
-#pragma DATA_SECTION(cv_ct_bits, ".cavlc_const")
-#pragma DATA_SECTION(cv_ctdc_len, ".cavlc_const")
-#pragma DATA_SECTION(cv_ctdc_bits, ".cavlc_const")
-#pragma DATA_SECTION(cv_tz_len, ".cavlc_const")
-#pragma DATA_SECTION(cv_tz_bits, ".cavlc_const")
-#pragma DATA_SECTION(cv_tzdc_len, ".cavlc_const")
-#pragma DATA_SECTION(cv_tzdc_bits, ".cavlc_const")
-#pragma DATA_SECTION(cv_rb_len, ".cavlc_const")
-#pragma DATA_SECTION(cv_rb_bits, ".cavlc_const")
+#pragma DATA_SECTION(cv_token, ".cavlc_const")
+#pragma DATA_SECTION(cv_total, ".cavlc_const")
+#pragma DATA_SECTION(cv_run, ".cavlc_const")
 #pragma DATA_SECTION(cv_cbp_intra, ".cavlc_const")
 #pragma DATA_SECTION(cv_cbp_inter, ".cavlc_const")
 #pragma DATA_SECTION(cv_ident16, ".cavlc_const")
@@ -138,75 +142,24 @@ uint32_t c64avc_cavlc_bitpos(const c64avc_dec_t *dec, const uint8_t *b)
 #pragma DATA_SECTION(cv_ipos, ".cavlc_const")
 #endif
 
-/* ---------------- VLC tables (Tables 9-5, 9-7, 9-8, 9-9, 9-10) ---------------- */
-/* coeff_token: index 4 * TotalCoeff + TrailingOnes; [nC class: 0..1, 2..3, 4..7, >= 8] */
-static const uint8_t cv_ct_len[4][68] = {
-    { 1, 0, 0, 0,  6, 2, 0, 0,  8, 6, 3, 0,  9, 8, 7, 5, 10, 9, 8, 6, 11,10, 9, 7, 13,11,10, 8, 13,13,11, 9,
-     13,13,13,10, 14,14,13,11, 14,14,14,13, 15,15,14,14, 15,15,15,14, 16,15,15,15, 16,16,16,15, 16,16,16,16,
-     16,16,16,16 },
-    { 2, 0, 0, 0,  6, 2, 0, 0,  6, 5, 3, 0,  7, 6, 6, 4,  8, 6, 6, 4,  8, 7, 7, 5,  9, 8, 8, 6, 11, 9, 9, 6,
-     11,11,11, 7, 12,11,11, 9, 12,12,12,11, 12,12,12,11, 13,13,13,12, 13,13,13,13, 13,14,13,13, 14,14,14,13,
-     14,14,14,14 },
-    { 4, 0, 0, 0,  6, 4, 0, 0,  6, 5, 4, 0,  6, 5, 5, 4,  7, 5, 5, 4,  7, 5, 5, 4,  7, 6, 6, 4,  7, 6, 6, 4,
-      8, 7, 7, 5,  8, 8, 7, 6,  9, 8, 8, 7,  9, 9, 8, 8,  9, 9, 9, 8, 10, 9, 9, 9, 10,10,10,10, 10,10,10,10,
-     10,10,10,10 },
-    { 6, 0, 0, 0,  6, 6, 0, 0,  6, 6, 6, 0,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,
-      6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,  6, 6, 6, 6,
-      6, 6, 6, 6 }
-};
-static const uint8_t cv_ct_bits[4][68] = {
-    { 1, 0, 0, 0,  5, 1, 0, 0,  7, 4, 1, 0,  7, 6, 5, 3,  7, 6, 5, 3,  7, 6, 5, 4, 15, 6, 5, 4, 11,14, 5, 4,
-      8,10,13, 4, 15,14, 9, 4, 11,10,13,12, 15,14, 9,12, 11,10,13, 8, 15, 1, 9,12, 11,14,13, 8,  7,10, 9,12,
-      4, 6, 5, 8 },
-    { 3, 0, 0, 0, 11, 2, 0, 0,  7, 7, 3, 0,  7,10, 9, 5,  7, 6, 5, 4,  4, 6, 5, 6,  7, 6, 5, 8, 15, 6, 5, 4,
-     11,14,13, 4, 15,10, 9, 4, 11,14,13,12,  8,10, 9, 8, 15,14,13,12, 11,10, 9,12,  7,11, 6, 8,  9, 8,10, 1,
-      7, 6, 5, 4 },
-    {15, 0, 0, 0, 15,14, 0, 0, 11,15,13, 0,  8,12,14,12, 15,10,11,11, 11, 8, 9,10,  9,14,13, 9,  8,10, 9, 8,
-     15,14,13,13, 11,14,10,12, 15,10,13,12, 11,14, 9,12,  8,10,13, 8, 13, 7, 9,12,  9,12,11,10,  5, 8, 7, 6,
-      1, 4, 3, 2 },
-    { 3, 0, 0, 0,  0, 1, 0, 0,  4, 5, 6, 0,  8, 9,10,11, 12,13,14,15, 16,17,18,19, 20,21,22,23, 24,25,26,27,
-     28,29,30,31, 32,33,34,35, 36,37,38,39, 40,41,42,43, 44,45,46,47, 48,49,50,51, 52,53,54,55, 56,57,58,59,
-     60,61,62,63 }
-};
-/* nC == -1 (chroma DC, 4:2:0): TotalCoeff 0..4 */
-static const uint8_t cv_ctdc_len[20] = { 2, 0, 0, 0, 6, 1, 0, 0, 6, 6, 3, 0, 6, 7, 7, 6, 6, 8, 8, 7 };
-static const uint8_t cv_ctdc_bits[20] = { 1, 0, 0, 0, 7, 1, 0, 0, 4, 6, 1, 0, 3, 3, 2, 5, 2, 3, 2, 0 };
+#include "c64avc_vlc.inc"
 
-/* total_zeros, tzVlcIndex = TotalCoeff 1..15 (row tc - 1), value = column */
-static const uint8_t cv_tz_len[15][16] = {
-    {1,3,3,4,4,5,5,6,6,7,7,8,8,9,9,9}, {3,3,3,3,3,4,4,4,4,5,5,6,6,6,6}, {4,3,3,3,4,4,3,3,4,5,5,6,5,6},
-    {5,3,4,4,3,3,3,4,3,4,5,5,5}, {4,4,4,3,3,3,3,3,4,5,4,5}, {6,5,3,3,3,3,3,3,4,3,6}, {6,5,3,3,3,2,3,4,3,6},
-    {6,4,5,3,2,2,3,3,6}, {6,6,4,2,2,3,2,5}, {5,5,3,2,2,2,4}, {4,4,3,3,1,3}, {4,4,2,1,3}, {3,3,1,2}, {2,2,1}, {1,1}
-};
-static const uint8_t cv_tz_bits[15][16] = {
-    {1,3,2,3,2,3,2,3,2,3,2,3,2,3,2,1}, {7,6,5,4,3,5,4,3,2,3,2,3,2,1,0}, {5,7,6,5,4,3,4,3,2,3,2,1,1,0},
-    {3,7,5,4,6,5,4,3,3,2,2,1,0}, {5,4,3,7,6,5,4,3,2,1,1,0}, {1,1,7,6,5,4,3,2,1,1,0}, {1,1,5,4,3,3,2,1,1,0},
-    {1,1,1,3,3,2,2,1,0}, {1,0,1,3,2,1,1,1}, {1,0,1,3,2,1,1}, {0,1,1,2,1,3}, {0,1,1,1,1}, {0,1,1,1}, {0,1,1}, {0,1}
-};
-/* chroma DC (4:2:0) total_zeros, TotalCoeff 1..3 */
-static const uint8_t cv_tzdc_len[3][4] = { {1,2,3,3}, {1,2,2,0}, {1,1,0,0} };
-static const uint8_t cv_tzdc_bits[3][4] = { {1,1,1,0}, {1,1,0,0}, {1,0,0,0} };
-/* run_before, zerosLeft 1..6 and > 6 (row 6) */
-static const uint8_t cv_rb_len[7][15] = {
-    {1,1}, {1,2,2}, {2,2,2,2}, {2,2,2,3,3}, {2,2,3,3,3,3}, {2,3,3,3,3,3,3}, {3,3,3,3,3,3,3,4,5,6,7,8,9,10,11}
-};
-static const uint8_t cv_rb_bits[7][15] = {
-    {1,0}, {1,1,0}, {3,2,1,0}, {3,2,1,1,0}, {3,2,3,2,1,0}, {3,0,1,3,2,5,4}, {7,6,5,4,3,2,1,1,1,1,1,1,1,1,1}
-};
-
-/* Decode one VLC of n entries from (len, bits); -1 if none matches */
-static int cv_vlc(c64avc_cabac_t *c, const uint8_t *len, const uint8_t *bits, int n, int maxlen)
+/* Index by leading zeros and the extra bits following the first one.
+ * The sentinel bounds z, but is excluded from the suffix. A zero length
+ * marks an invalid code. All rows use one load per symbol. */
+static unsigned cv_key(c64avc_cabac_t *c, int width, int extra)
 {
-    const uint32_t w = cv_peek(c, maxlen);
-    int i;
-    for (i = 0; i < n; i++) {
-        const int l = len[i];
-        if (l && (w >> (maxlen - l)) == bits[i]) {
-            cv_skip(c, l);
-            return i;
-        }
-    }
-    return -1;
+    uint32_t w = cv_peek(c, width) << (32 - width);
+    int z = cv_clz(w | (1u << (31 - width)));
+    return ((unsigned)z << extra) | ((w << (z + 1)) >> (32 - extra));
+}
+
+static int cv_small(c64avc_cabac_t *c, const uint8_t *row, int width)
+{
+    unsigned v = row[cv_key(c, width, 2)];
+    if (!v) return -1;
+    cv_skip(c, v & 15u);
+    return (int)(v >> 4);
 }
 
 /* coded_block_pattern me(v), ChromaArrayType 1 (Table 9-4): codeNum -> cbp, intra (I_NxN) and inter */
@@ -225,14 +178,16 @@ static int cv_block(c64avc_cabac_t *c, int nc, int max, int start, const uint8_t
 {
     int tc, t1, i, k, zeros_left, suffix, coeff;
     int level[16], run[16];
-    if (nc < 0) {
-        k = cv_vlc(c, cv_ctdc_len, cv_ctdc_bits, 20, 8);
+    if (nc >= 8) {
+        int fixed = (int)cv_u(c, 6);
+        if (fixed == 2 || fixed == 7) return C64AVC_ERR_BITSTREAM;
+        k = fixed == 3 ? 0 : fixed + 4;
     } else {
-        const int cls = (nc < 2) ? 0 : (nc < 4) ? 1 : (nc < 8) ? 2 : 3;
-        k = cv_vlc(c, cv_ct_len[cls], cv_ct_bits[cls], 68, 16);
-    }
-    if (k < 0) {
-        return C64AVC_ERR_BITSTREAM;
+        int cls = nc < 0 ? 3 : nc < 2 ? 0 : nc < 4 ? 1 : 2;
+        unsigned v = cv_token[cls][cv_key(c, 16, 3)];
+        if (!v) return C64AVC_ERR_BITSTREAM;
+        cv_skip(c, v & 31u);
+        k = (int)(v >> 5);
     }
     tc = k >> 2;
     t1 = k & 3;
@@ -280,12 +235,7 @@ static int cv_block(c64avc_cabac_t *c, int nc, int max, int start, const uint8_t
     }
     /* total_zeros, run_before */
     if (tc < max) {
-        int tz;
-        if (nc < 0) {
-            tz = cv_vlc(c, cv_tzdc_len[tc - 1], cv_tzdc_bits[tc - 1], 4, 3);
-        } else {
-            tz = cv_vlc(c, cv_tz_len[tc - 1], cv_tz_bits[tc - 1], 16, 9);
-        }
+        int tz = cv_small(c, cv_total[(nc < 0 ? 15 : 0) + tc - 1], 9);
         if (tz < 0 || tz + tc > max) {
             return C64AVC_ERR_BITSTREAM;
         }
@@ -296,7 +246,7 @@ static int cv_block(c64avc_cabac_t *c, int nc, int max, int start, const uint8_t
     for (i = 0; i < tc - 1; i++) {
         if (zeros_left > 0) {
             const int row = (zeros_left > 6) ? 6 : zeros_left - 1;
-            const int r = cv_vlc(c, cv_rb_len[row], cv_rb_bits[row], 15, 11);
+            const int r = cv_small(c, cv_run[row], 11);
             if (r < 0 || r > zeros_left) {
                 return C64AVC_ERR_BITSTREAM;
             }
@@ -625,7 +575,7 @@ static int cv_mb_layer(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t 
         mb->mb_type = MB_I_16x16;
         mb->flags = MBF_INTRA;
         mb->i16_pred_mode = (uint8_t)((itype - 1) & 3);
-        mb->cbp_chroma = (uint8_t)(((itype - 1) >> 2) % 3);
+        mb->cbp_chroma = (uint8_t)((itype - (itype > 12 ? 13 : 1)) >> 2);
         mb->cbp_luma = (uint8_t)((itype >= 13) ? 15 : 0);
     } else {
         const int num_ref = dec->sh.num_ref_idx_l0_active;
