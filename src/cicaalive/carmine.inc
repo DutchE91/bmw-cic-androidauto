@@ -1,13 +1,12 @@
 /* carmine.inc: step B host side in cicaalive (included by cicaalive.c).
  *
- * The picture goes as in the bmw-cic-mmi CarPlay port: the DSP (src/aargb, libavc) writes UYVY into
+ * The picture goes as in the bmw-cic-mmi CarPlay port: the DSP (src/c64avc, rgbout) writes UYVY into
  * three 1280x480 surfaces on hardware layer L1 that the plugin owns inside HmiMain (src/plugin/l1:
  * the port's l1_layer.c with its lmgrShowDisplayables hook, register flips at vsync, camera
  * hand-back). The plugin publishes their PCI bus addresses and stride in AAP_L1_SHM; this file
- * puts them in the config SEI in front of every IDR, keeps the DSP status surface (VRAM) and
- * publishes its offset and the session in AAP_ST_SHM so the plugin's flip thread can follow the
- * DSP. Nothing of L1, the capture or the layer manager is touched here.
- * Register facts: docs/STEP_B_CARMINE.md. */
+ * puts them in c64avc's mailbox host block (cpr.inc), turns its flips into a status block in VRAM
+ * and publishes its offset and the session in AAP_ST_SHM so the plugin's flip thread can follow the
+ * DSP. Nothing of L1, the capture or the layer manager is touched here. */
 #include <sys/neutrino.h>
 #include <hw/pci.h>
 
@@ -33,9 +32,6 @@ extern gf_surface_info_t *gf_surface_get_info(gf_surface_t, gf_surface_info_t *)
 #define CM_W        1280u             /* buffer width (px): the picture goes at its left */
 #define CM_H        480u
 
-static const uint8_t cm_uuid[16] = {   /* same as src/aargb/aargb.c */
-    0x6a, 0x8e, 0x41, 0x0c, 0x93, 0x5b, 0x4d, 0x27, 0xa1, 0x3e, 0x58, 0xc0, 0x2f, 0x77, 0x19, 0xd4 };
-
 static struct {
     int on, ready, taken, quit;
     int pci; void *pdev;
@@ -47,9 +43,7 @@ static struct {
     uint32_t bus[3], stride;         /* the plugin's L1 surfaces (AAP_L1_SHM) */
     uint32_t session, w, h;
     unsigned char sei[512]; uint32_t sei_n;
-    int avc;
-    unsigned nbuf;                  /* picture buffers in VRAM (1..3) */
-    uint32_t pitch_over, fmt_over;
+    unsigned nbuf;                  /* L1 surfaces (3) */
     pthread_t th;
     unsigned long flips;                 /* DSP pictures seen */
 } cm;
@@ -149,28 +143,17 @@ static void ck_poll(volatile uint32_t *stv)
     if (h - ck.w_host0 >= 10000000u) ck_window_log("10 s");
 }
 
-/* Flow control (switch "flowctl" in vlead_ms.txt): pictures sent to libavc and not yet
+/* Flow control (switch "flowctl" in vlead_ms.txt): pictures sent to the DSP decoder and not yet
  * decoded = AUs sent since a base - decoded pictures (status word 23) since that base.
  * Rebased when it goes negative (SEI/non-AU or a missed count) or the session changes.
- * Returns -1 when the status block cannot be read (no libavc route). */
+ * Returns -1 when the status block cannot be read (no c64avc mailbox). */
 static struct { uint32_t session, base_pics; unsigned long base_sent; int have; } fc;
 static uint32_t fc_first;
 static int cm_inflight(unsigned long sent)
 {
-    volatile uint32_t *stv;
     uint32_t calls;
     long d;
-    if (!cm.ready || !cm.avc || !cm.si[3].vaddr) return -1;
-    stv = (volatile uint32_t *)cm.si[3].vaddr;
-    if (cpr.on) { if (cpr_decoded(&calls)) { fc.have = 0; return -1; } }
-    else {
-        if (stv[0] != 0x53524141u || stv[4] != cm.session || (int32_t)stv[20] < 2) { fc.have = 0; return -1; }
-        calls = stv[23];
-        if (stv[1] >= 4 && (!fc.have || fc.session != cm.session)) {
-            fc.have = 1; fc.session = cm.session;
-            fc.base_pics = calls - stv[45]; fc.base_sent = fc_first;
-        }
-    }
+    if (!cm.ready || cpr_decoded(&calls)) { fc.have = 0; return -1; }
     if (!fc.have || fc.session != cm.session) {
         fc.have = 1; fc.session = cm.session; fc.base_pics = calls; fc.base_sent = sent;
         return 0;
@@ -184,88 +167,46 @@ static int cm_inflight(unsigned long sent)
 static void *cm_thread(void *u)
 {
     volatile uint32_t *stv = (volatile uint32_t *)cm.si[3].vaddr;
-    uint32_t last_seq = 0, t = 0, seen_session = 0, have_pic = 0, slow = 0, samples = 0, hist[51] = {0};
+    uint32_t last_seq = 0, have_pic = 0, samples = 0, hist[51] = {0};
     uint64_t report = 0;
     (void)u;
     while (!cm.quit) {
-        uint32_t seq, stamp;
-        usleep(1000); t++;
-        if (cpr.on && !report) report = now_us();
-        if (cpr.on) {
-            static uint32_t cv[40];
-            if (!cpr_clock(cv)) ck_poll(cv);   /* the DSP clock (clkpub): same tracker as aargb's block */
-        }
-        if (cpr.on) {   /* c64avc: its mailbox -> the status block the plugin's flip thread follows (aargb layout) */
-            int b = cpr_poll();
-            if (b >= 0) {
-                uint32_t dn = 0;
-                /* latency: the decoded picture's AU (decoded count -> send order) to its flip */
-                if (!cpr_decoded(&dn) && dn && dn <= cpr.sent && cpr.sent - dn < 64u) {
-                    uint32_t bin = (uint32_t)(now_us() - cpr.sent_us[(dn - 1u) & 63u]) / 5000u;
-                    hist[bin < 50 ? bin : 50]++; samples++;
-                }
-                stv[4] = cm.session; stv[22] = (uint32_t)CM_W << 16 | CM_H; stv[3] = (uint32_t)b;
-                stv[2] = ++last_seq; stv[0] = 0x53524141u;
-                if (!have_pic) { have_pic = 1; lg("CARMINE first picture from c64avc (buffer %d)", b); }
-                cm.flips++;
-            }
-            if (now_us() - report >= 5000000u) {
-                static uint32_t dec0, skip0; static unsigned long flips0;
-                uint32_t dec = 0, skip = cpr_skipped(), k = 0, tot = 0, p50 = 0, p95 = 0, mx = 0;
-                uint64_t win = now_us() - report;
-                cpr_decoded(&dec);
-                for (; k <= 50; k++) {
-                    if (!hist[k]) continue;
-                    tot += hist[k]; mx = k;
-                    if (!p50 && tot * 2u >= samples) p50 = k + 1u;
-                    if (!p95 && tot * 100u >= samples * 95u) p95 = k + 1u;
-                }
-                if (dec < dec0 || skip < skip0) dec0 = skip0 = 0;   /* new session */
-                lg("L1 perf c64avc fps=%u.%u decoded=+%u skipped=+%u (total %u/%u) sent=%u latency_ms p50=%u p95=%u max=%u%s stale=%lu jumps=%lu",
-                   (unsigned)((cm.flips - flips0) * 10000000ull / win / 10u), (unsigned)((cm.flips - flips0) * 10000000ull / win % 10u),
-                   (unsigned)(dec - dec0), (unsigned)(skip - skip0), (unsigned)dec, (unsigned)skip, (unsigned)cpr.sent,
-                   5u * p50, 5u * p95, 5u * (mx + 1u), mx >= 50u ? "+" : "", cpr.stale, cpr.jumps);
-                dec0 = dec; skip0 = skip; flips0 = cm.flips;
-                samples = 0; memset(hist, 0, sizeof hist); report = now_us();
-            }
-            continue;
-        }
-        if (stv[0] != 0x53524141u || stv[4] != cm.session) continue;
-        ck_poll(stv);
-        if (stv[4] != seen_session) {
-            seen_session = stv[4]; last_seq = samples = slow = 0;
-            memset(hist, 0, sizeof hist); report = now_us();
-        }
-        seq = stv[2]; stamp = stv[44];
-        if (seq && seq != last_seq) {
-            last_seq = seq;
-            if (!have_pic) { have_pic = 1; lg("CARMINE first picture from the DSP (seq %u, buffer %u)", (unsigned)seq, (unsigned)stv[3]); }
-            if (stv[1] >= 4 && stamp) {
-                uint32_t bin = ((uint32_t)now_us() - stamp) / 5000u;
+        static uint32_t cv[40];
+        int b;
+        usleep(1000);
+        if (!report) report = now_us();
+        if (!cpr_clock(cv)) ck_poll(cv);  /* the DSP clock (clkpub) */
+        b = cpr_poll();                   /* c64avc's mailbox -> the status block the plugin's flip thread follows */
+        if (b >= 0) {
+            uint32_t dn = 0;
+            /* latency: the decoded picture's AU (decoded count -> send order) to its flip */
+            if (!cpr_decoded(&dn) && dn && dn <= cpr.sent && cpr.sent - dn < 64u) {
+                uint32_t bin = (uint32_t)(now_us() - cpr.sent_us[(dn - 1u) & 63u]) / 5000u;
                 hist[bin < 50 ? bin : 50]++; samples++;
             }
+            stv[4] = cm.session; stv[22] = (uint32_t)CM_W << 16 | CM_H; stv[3] = (uint32_t)b;
+            stv[2] = ++last_seq; stv[0] = 0x53524141u;
+            if (!have_pic) { have_pic = 1; lg("CARMINE first picture from c64avc (buffer %d)", b); }
             cm.flips++;
         }
         if (now_us() - report >= 5000000u) {
-            unsigned k = 0, total = 0;
-            for (; k < 50 && samples; ++k) {
-                total += hist[k];
-                if (total * 100u >= samples * 95u) break;
+            static uint32_t dec0, skip0; static unsigned long flips0;
+            uint32_t dec = 0, skip = cpr_skipped(), k = 0, tot = 0, p50 = 0, p95 = 0, mx = 0;
+            uint64_t win = now_us() - report;
+            cpr_decoded(&dec);
+            for (; k <= 50; k++) {
+                if (!hist[k]) continue;
+                tot += hist[k]; mx = k;
+                if (!p50 && tot * 2u >= samples) p50 = k + 1u;
+                if (!p95 && tot * 100u >= samples * 95u) p95 = k + 1u;
             }
-            lg("L1 perf decoded=%u sentVRAM=%u calls=%u local=%u ext=%u err=%u pci=%u strips sent=%u same=%u samples=%u receive_to_vram_p95_bin_ms=%u",
-               (unsigned)stv[23], (unsigned)seq, (unsigned)stv[31], (unsigned)stv[27], (unsigned)stv[42],
-               (unsigned)stv[43], (unsigned)stv[10], (unsigned)stv[40], (unsigned)stv[41],
-               (unsigned)samples, samples ? 5*(k+1) : 0);
-            if (stv[1] >= 5)
-                lg("L1 DSP decode_us=%u mean_us=%u max_us=%u l2_us=%u metadata_skipped=%u transfer_us=%u",
-                   (unsigned)stv[24], (unsigned)stv[26], (unsigned)stv[25],
-                   (unsigned)stv[46], (unsigned)stv[47], (unsigned)stv[30]);
-            if (samples >= 30 && k >= 20) ++slow; else slow = 0;
+            if (dec < dec0 || skip < skip0) dec0 = skip0 = 0;   /* new session */
+            lg("L1 perf c64avc fps=%u.%u decoded=+%u skipped=+%u (total %u/%u) sent=%u latency_ms p50=%u p95=%u max=%u%s stale=%lu jumps=%lu",
+               (unsigned)((cm.flips - flips0) * 10000000ull / win / 10u), (unsigned)((cm.flips - flips0) * 10000000ull / win % 10u),
+               (unsigned)(dec - dec0), (unsigned)(skip - skip0), (unsigned)dec, (unsigned)skip, (unsigned)cpr.sent,
+               5u * p50, 5u * p95, 5u * (mx + 1u), mx >= 50u ? "+" : "", cpr.stale, cpr.jumps);
+            dec0 = dec; skip0 = skip; flips0 = cm.flips;
             samples = 0; memset(hist, 0, sizeof hist); report = now_us();
-        }
-        if (cm.w == 1280 && ((int32_t)stv[20] < 0 || slow >= 2) && access(AAP_SD_ONLY, F_OK) != 0) {
-            FILE *f = fopen(AAP_SD_ONLY, "w");
-            if (f) { fclose(f); lg("HD decoder or latency failure: SD next connection"); }
         }
     }
     lg("CARMINE end: DSP pictures %lu", cm.flips);
@@ -328,53 +269,12 @@ static int cm_init(void)
     return 0;
 }
 
-/* called with the stream size from every header */
-/* one SEI NAL (AVC 4-byte length): 06 | 05 size | UUID | text | 80; returns bytes or 0 */
-static uint32_t cm_sei_nal(unsigned char *o, const char *txt, uint32_t n)
-{
-    uint32_t p = 4, plen = 16 + n;
-    if (plen > 255) return 0;                    /* one size byte */
-    o[p++] = 0x06; o[p++] = 0x05; o[p++] = (unsigned char)plen;
-    memcpy(o + p, cm_uuid, 16); p += 16;
-    memcpy(o + p, txt, n); p += n;
-    o[p++] = 0x80;
-    o[0] = 0; o[1] = 0; o[2] = (unsigned char)((p - 4) >> 8); o[3] = (unsigned char)(p - 4);
-    return p;
-}
-
-/* "AAP1 nnnnnnnn" + hex of SPS and PPS with start codes, from the avcC record */
-static uint32_t cm_sps_pps_txt(char *txt, uint32_t max, const uint8_t *c, uint32_t n)
-{
-    uint8_t b[110];
-    uint32_t i = 6, o = 0, k, j, cnt;
-    if (n < 7 || c[0] != 1) return 0;
-    for (k = 0; k < 2; k++) {                    /* SPS list, then PPS list */
-        cnt = k ? c[i++] : (c[5] & 31u);
-        for (j = 0; j < cnt; j++) {
-            uint32_t len;
-            if (i + 2 > n) return 0;
-            len = (uint32_t)c[i] << 8 | c[i + 1]; i += 2;
-            if (i + len > n || o + 4 + len > sizeof b) return 0;
-            b[o] = 0; b[o + 1] = 0; b[o + 2] = 0; b[o + 3] = 1;
-            memcpy(b + o + 4, c + i, len);
-            o += 4 + len; i += len;
-        }
-        if (!k && i >= n) return 0;
-    }
-    if (13 + 2 * o + 1 > max) return 0;
-    sprintf(txt, "AAP1 %08x", (unsigned)o);
-    for (j = 0; j < o; j++) sprintf(txt + 13 + 2 * j, "%02x", b[j]);
-    return 13 + 2 * o;
-}
-
 static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avcc_n)
 {
     static int tried;
     if (!tried) {
         tried = 1;
         cm.on = 1;
-        cm.avc = 1;
-        cpr.on = 1;   /* c64avc (src/c64avc) is the DSP decoder; aargb's libavc branches stay for reference */
         lg("CARMINE step B on, c64avc on the DSP (CPR mailbox contract)");
         g_libavc_route = 1;
         if (cm_init()) { lg("CARMINE init failed: no picture"); cm.on = 0; return; }
@@ -393,24 +293,13 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
     if (ck.n) ck_window_log("session end");
     memset(&ck, 0, sizeof ck);             /* clock tracker: new session */
     cm.session = (uint32_t)now_us() | 1u;
-    if (cpr.on) {
-        cm.sei_n = cpr_session(cm.sei, sizeof cm.sei, avcc, avcc_n);
-        if (!cm.sei_n) lg("CPR session failed: no picture");
-    } else {   /* config SEI ("AAB1" 12 x " %08x"), with avc also the SPS/PPS SEI */
-        char txt2[300], sps[300];
-        uint32_t v[12], k, n2 = cm.avc ? cm_sps_pps_txt(sps, sizeof sps, avcc, avcc_n) : 0;
-        if (cm.avc && !n2) lg("CARMINE SPS/PPS do not fit the SEI (avcC %u bytes): BMW decoder", (unsigned)avcc_n);
-        v[0] = cm.session; v[1] = cm.w; v[2] = cm.h; v[3] = cm.pitch_over; v[4] = cm.fmt_over; v[5] = cm.nbuf;
-        v[6] = (uint32_t)(cm.vram_bus + cm.off[3]);
-        v[7] = cm.bus[0]; v[8] = cm.bus[1]; v[9] = cm.bus[2];   /* the plugin's L1 surfaces: UYVY */
-        v[10] = (n2 ? 1u : 0u)     /* libavc only with SPS/PPS */
-                | 2u;   /* kernels in L2: always */
-        v[11] = cm.stride;
-        memcpy(txt2, "AAB1", 4);
-        for (k = 0; k < 12; k++) { sprintf(txt2 + 4 + k * 9, " %08x", (unsigned)v[k]); }
-        cm.sei_n = cm_sei_nal(cm.sei, txt2, 4 + 12 * 9);
-        if (n2) cm.sei_n += cm_sei_nal(cm.sei + cm.sei_n, sps, n2);
+    if (cm.h > 576u && access(AAP_SD_ONLY, F_OK) != 0) {   /* HD: c64avc decodes up to 576 lines */
+        int f = open(AAP_SD_ONLY, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (f >= 0) close(f);
+        lg("CARMINE %ux%u: c64avc decodes up to 576 lines: SD next connection", (unsigned)cm.w, (unsigned)cm.h);
     }
+    cm.sei_n = cpr_session(cm.sei, sizeof cm.sei, avcc, avcc_n);
+    if (!cm.sei_n) lg("CPR session failed: no picture");
     cm_st_publish();
     lg("CARMINE session %08x: %ux%u, L1 UYVY bus 0x%08x 0x%08x 0x%08x stride %u, status 0x%08x", (unsigned)cm.session,
        (unsigned)cm.w, (unsigned)cm.h, (unsigned)cm.bus[0], (unsigned)cm.bus[1], (unsigned)cm.bus[2], (unsigned)cm.stride,

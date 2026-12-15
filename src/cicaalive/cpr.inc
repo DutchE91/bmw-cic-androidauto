@@ -23,7 +23,6 @@
 #define CPR_FMT_UYVY   0x1010u
 
 static struct {
-    int on;                            /* AAP_DIR/cpr.on (installer: blob linked) */
     volatile uint32_t *mbx;            /* host block; DSP block at word 16 */
     uint32_t bus, session, cfg_seq, ack;
     unsigned long flips, stale, jumps, badbuf;

@@ -51,34 +51,6 @@ if [ -d "$DIR/logs" ]; then
  done
 fi
 
-# ---- optional step B test: AACARMINE.TXT on the stick runs AAP/aacarmine once ----
-# First line: "dump" or "pattern <1..60> [w=800|w=1280] [unbind] [matrix]". The log goes
-# to AALOGS/aacarmine.txt; the trigger is renamed AACARMINE.DONE so it runs only once.
-# Runs from /tmp, before anything is installed; the tool restores every register it wrote.
-for T in "$USB/AACARMINE.TXT" "$USB/aacarmine.txt"; do
- [ -f "$T" ] && [ -f "$PAY/aacarmine" ] || continue
- mv -f "$T" "$USB/AACARMINE.DONE"; flush
- read A < "$USB/AACARMINE.DONE"
- OK=1
- for W in $A; do
-  case "$W" in dump|pattern|unbind|matrix|w=800|w=1280|[1-9]|[1-5][0-9]|60) ;; *) OK=0;; esac
- done
- case "$A" in dump*|pattern\ *) ;; *) OK=0;; esac
- mkdir -p "$USB/AALOGS"
- if [ "$OK" != 1 ]; then echo "AACARMINE_BAD_LINE $A"
- elif ! { cp "$PAY/aacarmine" /tmp/aacarmine && chmod 755 /tmp/aacarmine; }; then
-  echo "AACARMINE_NO_TMP (copy to /tmp failed)"; ls -ld /tmp; df /tmp 2>/dev/null
- else
-  prog "4 CARMINE TEST"
-  echo "AACARMINE_RUN $A"
-  LD_LIBRARY_PATH=/usr/lib:/lib:/lib/dll:/proc/boot:$LD_LIBRARY_PATH /tmp/aacarmine $A "$USB/AALOGS/aacarmine.txt" </dev/null >/dev/null 2>&1
-  echo "AACARMINE_EXIT $?"
-  rm -f /tmp/aacarmine
- fi
- flush
- break
-done
-
 # ---- helper tool (byte compare, DSP patch, reboot) from the stick ----
 cp "$PAY/dspload" "$V" && chmod 755 "$V" || { echo NO_HELPER; flush; exit 81; }
 "$V" verify "$V" "$PAY/dspload" || { echo HELPER_BAD; flush; exit 81; }
@@ -174,7 +146,7 @@ dump() {   # dump SRC NAME PCT LABEL: copy to the stick once, keep an existing c
 # Step B DSP block (inert until cicaalive sends its config SEI at each AA session).
 # CPR route (AAP/cpldsp/ on the stick): the CarPlay port's DSP decoder blob, linked by its own
 # dspload (blob path /mnt/hbdebug/aap/h264blob.bin); cicaalive then speaks its host-block
-# contract (cpr.inc). Otherwise our aargb block.
+# contract (cpr.inc). The only DSP decoder (src/c64avc).
 CPLD="$PAY/cpldsp"; CV=/tmp/aap_cpldspload; DSPP=
 if [ -f "$CPLD/dspload" ] && cp "$CPLD/dspload" "$CV" && chmod 755 "$CV"; then
  # The stock path may be linked (RAM) to the image in use (ours or an older one): their dspload
@@ -194,9 +166,8 @@ if [ -f "$CPLD/dspload" ] && cp "$CPLD/dspload" "$CV" && chmod 755 "$CV"; then
   # two days). Stop with an error on the splash; nothing of the DSP side changes.
   else echo "CPR_DSP_PATCH_FAILED rc=$RC: STOPPED (no fallback to libavc)"; prog "ERR CPR DSP PATCH FAILED RC $RC"; flush; exit 87; fi
  else echo "CPR_BLOB_BAD: STOPPED (no fallback to libavc)"; prog "ERR CPR BLOB REFUSED"; flush; exit 87; fi
-else rm -f "$DIR/cpr.on" "$DIR/h264blob.bin"; fi
-AARGB=; [ -f "$PAY/aargb.bin" ] && AARGB="$PAY/aargb.bin"
-if [ -z "$DSPP" ] && ! "$V" patch /tmp/aap_dsp.bin $AARGB; then
+else echo "CPR_DSP_MISSING: no cpldsp/ on the stick: STOPPED"; prog "ERR NO DSP DECODER ON THE STICK"; flush; exit 87; fi
+if [ -z "$DSPP" ]; then
  echo DSP_PATCH_FAILED_UNKNOWN_DSP_IMAGE
  prog "46 COPYING DSP IMAGE TO USB"
  dump /mnt/EFS_RO/DSP/DM642/dvd_dm642.bin dvd_dm642.bin 46 "COPYING DSP IMAGE"

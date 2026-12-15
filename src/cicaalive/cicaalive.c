@@ -144,13 +144,13 @@ static volatile uint64_t g_clk_us;
 static ring_hdr *g_ring;                  /* set in live() */
 static volatile uint32_t g_drain_since;   /* now_us() low 32 bits at resync, 0 = no drain pending */
 static int g_fresh;
-static volatile int g_libavc_route;     /* set by carmine.inc when libavc decodes on the DSP */                       /* fresh starts done in this DSP session */
+static volatile int g_libavc_route;     /* set by carmine.inc: our decoder (c64avc) on the DSP, not BMW's */
 static uint32_t g_last_shown, g_over_since, g_last_trigger;
 static void fresh_start_check(void)
 {
     if (!g_clk) { g_fresh = 0; return; }
     if (g_fresh >= 1 || now_us() - g_clk_us < 2500000u) return;
-    /* libavc route (step B): no BMW time-update messages, so no drain can complete; in car
+    /* our DSP decoder (step B): no BMW time-update messages, so no drain can complete; in car
        runs 6 and 7 the DSP stopped returning buffers right after this resync. Off there. */
     if (g_libavc_route) return;
     g_fresh++; g_resync = 1;

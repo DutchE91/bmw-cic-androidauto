@@ -1,8 +1,7 @@
 /* dspload: helper for the DM642 video DSP and the installer.
  *
- *   dspload patch <out> [aargb.bin]   read the car's own DSP image, check it is a known
- *                              version (C1A or C13), write a patched copy to <out>;
- *                              with aargb.bin: step B code added (see below)
+ *   dspload words <image>      our firmware word patches on the image the CarPlay port's dspload
+ *                              linked c64avc into (see words_file)
  *   dspload on <patched>       pathmgr_symlink(patched -> original) + DSP reboot
  *   dspload off                remove the link + DSP reboot (stock image)
  *   dspload linked <patched>   exit 0 if the link is active
@@ -35,12 +34,6 @@
  * produces new frames). With the counter store removed a late frame is simply shown
  * late and the next frames are shown normally.
  *
- * Step B (optional, aargb.bin given): our DSP block (src/aargb, linked at 0x819f7000, free
- * at run time in both images) is added as one more boot-table section in front of the
- * terminator, and the H.264 decoder's XDM process() slot (interface table, entry 8:
- * C1A file 0x136310 = 0x8197d760, C13 file 0x134ed0 = 0x8197cfe0) points at the block's
- * entry; the original pointer goes into the block's header word 3. The image grows by the
- * block size. Checked: "AARG" header, entry inside the block, no section overlaps it.
  * Output only to stdout. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,8 +71,6 @@ static const struct { const char *name; long size; const struct Word *w; int n; 
     { "C1A", 2363004L, kC1A, N(kC1A), 0x136310L, 0x8197d760u, 0x81f97f80u },
     { "C13", 2356132L, kC13, N(kC13), 0x134ed0L, 0x8197cfe0u, 0 },
 };
-#define AARGB_BASE 0x819f7000u
-#define AARGB_MAX   0x89000L        /* block up to libavc's arena at 0x81a80000 (aargb.cmd) */
 
 static int dsp_reboot(void)
 {
@@ -138,140 +129,6 @@ static int same(const char *a, const char *b)
 
 static unsigned be32(const unsigned char *p) { return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3]; }
 static void put_be32(unsigned char *p, unsigned v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
-
-#define HD_QUERY 0x13621cL
-#define HD_INIT  0x13622cL
-#define HD_QUERY_ORIG 0x81951834u
-#define HD_INIT_ORIG  0x81950c90u
-static unsigned aa_le32(const unsigned char *p)
-{
-    return (unsigned)p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16 | (unsigned)p[3] << 24;
-}
-
-/* step B block into the boot table; returns the new image (malloc) or NULL */
-static unsigned char *add_aargb(unsigned char *img, long *pn, int k, const char *blk_path)
-{
-    unsigned char *blk, *out;
-    long bn, o = 4, term = -1, n = *pn, i;
-    unsigned entry, end, query = 0, init = 0;
-    int fd = open(blk_path, O_RDONLY);
-    if (fd < 0) { printf("PATCH open %s err=%d\n", blk_path, errno); return NULL; }
-    blk = malloc(AARGB_MAX);
-    if (!blk) { close(fd); printf("PATCH malloc failed\n"); return NULL; }
-    bn = read_full(fd, blk, AARGB_MAX);
-    close(fd);
-    if (bn < 64 || (bn & 3) || bn == AARGB_MAX) { printf("PATCH %s size %ld\n", blk_path, bn); free(blk); return NULL; }
-    end = AARGB_BASE + (unsigned)bn;
-    entry = (unsigned)blk[8] | (unsigned)blk[9] << 8 | (unsigned)blk[10] << 16 | (unsigned)blk[11] << 24;
-    if (memcmp(blk, "AARG", 4) || entry < AARGB_BASE + 32 || entry >= end) { printf("PATCH %s bad header\n", blk_path); free(blk); return NULL; }
-    if (aa_le32(blk + 4) == 2) {
-        query = aa_le32(blk + 24); init = aa_le32(blk + 28);
-        if (k != 0 || be32(img + HD_QUERY) != HD_QUERY_ORIG || be32(img + HD_INIT) != HD_INIT_ORIG ||
-            query < AARGB_BASE + 32 || query >= end || init < AARGB_BASE + 32 || init >= end ||
-            ((query | init) & 3u) || query == init) {
-            printf("PATCH HD requires original C1A allocation callbacks\n"); free(blk); return NULL;
-        }
-    } else if (aa_le32(blk + 4) != 1) { free(blk); return NULL; }
-    while (o + 4 <= n) {                               /* walk the sections, check no overlap */
-        unsigned sn = be32(img + o), sa;
-        if (sn == 0) { term = o; break; }              /* terminator: one zero word, file end */
-        if (o + 8 > n) break;
-        sa = be32(img + o + 4);
-        if (sa < end && sa + sn > AARGB_BASE) { printf("PATCH section 0x%08x+0x%x overlaps the block\n", sa, sn); free(blk); return NULL; }
-        o += 8 + ((sn + 3) & ~3L);
-    }
-    if (term < 0) { printf("PATCH no boot-table terminator\n"); free(blk); return NULL; }
-    if (be32(img + kImage[k].proc_off) != kImage[k].proc_old) { printf("PATCH process() slot 0x%08x unexpected\n", be32(img + kImage[k].proc_off)); free(blk); return NULL; }
-    blk[12] = (unsigned char)kImage[k].proc_old; blk[13] = (unsigned char)(kImage[k].proc_old >> 8);
-    blk[14] = (unsigned char)(kImage[k].proc_old >> 16); blk[15] = (unsigned char)(kImage[k].proc_old >> 24);
-    blk[20] = (unsigned char)kImage[k].log_fn; blk[21] = (unsigned char)(kImage[k].log_fn >> 8);
-    blk[22] = (unsigned char)(kImage[k].log_fn >> 16); blk[23] = (unsigned char)(kImage[k].log_fn >> 24);
-    out = malloc(n + 8 + bn);
-    if (!out) { printf("PATCH malloc failed\n"); free(blk); return NULL; }
-    memcpy(out, img, term);
-    put_be32(out + term, (unsigned)bn);
-    put_be32(out + term + 4, AARGB_BASE);
-    for (i = 0; i < bn; i += 4)                        /* boot table: big-endian words of LE memory */
-        put_be32(out + term + 8 + i, (unsigned)blk[i] | (unsigned)blk[i + 1] << 8 | (unsigned)blk[i + 2] << 16 | (unsigned)blk[i + 3] << 24);
-    memcpy(out + term + 8 + bn, img + term, n - term);
-    if (query) { put_be32(out + HD_QUERY, query); put_be32(out + HD_INIT, init); }
-    put_be32(out + kImage[k].proc_off, entry);
-    *pn = n + 8 + bn;
-    printf("PATCH aargb %ld bytes at 0x%08x, process() 0x%08x -> 0x%08x\n", bn, AARGB_BASE, kImage[k].proc_old, entry);
-    free(img);
-    free(blk);
-    return out;
-}
-
-/* ORIG already links to an image with our block (reinstall): take the block section out and
- * put the original process() back. Returns the image index, or -1. */
-static int strip_aargb(unsigned char *img, long *pn)
-{
-    long o = 4, n = *pn;
-    int i;
-    while (o + 8 <= n) {
-        unsigned sn = be32(img + o), sa = be32(img + o + 4);
-        long len = 8 + ((sn + 3) & ~3L);
-        if (sn == 0 || o + len > n) break;
-        if (sa == AARGB_BASE && sn >= 32 && be32(img + o + 8) == 0x47524141u) {   /* header word 0, "AARG" */
-            unsigned entry = be32(img + o + 16), orig = be32(img + o + 20);
-            if (be32(img + o + 12) == 2) {
-                if (n - len != kImage[0].size || o < HD_INIT + 4 ||
-                    be32(img + HD_QUERY) != be32(img + o + 32) ||
-                    be32(img + HD_INIT) != be32(img + o + 36)) return -1;
-                put_be32(img + HD_QUERY, HD_QUERY_ORIG); put_be32(img + HD_INIT, HD_INIT_ORIG);
-            }
-            memmove(img + o, img + o + len, n - o - len);
-            n -= len;
-            for (i = 0; i < N(kImage); i++)
-                if (n == kImage[i].size && orig == kImage[i].proc_old && be32(img + kImage[i].proc_off) == entry) {
-                    put_be32(img + kImage[i].proc_off, orig);
-                    *pn = n;
-                    printf("PATCH old aargb block removed (%u bytes), process() back to 0x%08x\n", sn, orig);
-                    return i;
-                }
-            return -1;
-        }
-        o += len;
-    }
-    return -1;
-}
-
-static int patch(const char *out, const char *aargb)
-{
-    unsigned char *img; long n; int fd, i, k = -1; char tmp[256];
-    fd = open(ORIG, O_RDONLY);
-    if (fd < 0) { printf("PATCH open %s err=%d\n", ORIG, errno); return 1; }
-    n = lseek(fd, 0, SEEK_END); lseek(fd, 0, SEEK_SET);
-    if (n <= 0 || n > 0x400000L) { printf("PATCH unknown DSP image size %ld\n", n); close(fd); return 1; }
-    img = malloc(n);
-    if (!img) { printf("PATCH malloc %ld failed\n", n); close(fd); return 1; }
-    {
-        long got = read_full(fd, img, n);
-        if (got != n) { printf("PATCH read failed got=%ld want=%ld err=%d\n", got, n, errno); close(fd); free(img); return 1; }
-    }
-    close(fd);
-    for (i = 0; i < N(kImage); i++) if (n == kImage[i].size) k = i;
-    if (k < 0) k = strip_aargb(img, &n);   /* ORIG may already be our image (symlink) */
-    if (k < 0) { printf("PATCH unknown DSP image size %ld\n", n); free(img); return 1; }
-    for (i = 0; i < kImage[k].n; i++) {               /* check every word first: all or nothing */
-        const struct Word *p = &kImage[k].w[i];
-        unsigned w = be32(img + p->off);
-        if (w != p->old_w && w != p->new_w) { printf("PATCH unknown %s DSP image (0x%lx = 0x%08x)\n", kImage[k].name, p->off, w); free(img); return 1; }
-    }
-    for (i = 0; i < kImage[k].n; i++) put_be32(img + kImage[k].w[i].off, kImage[k].w[i].new_w);
-    printf("PATCH image %s\n", kImage[k].name);
-    if (aargb && !(img = add_aargb(img, &n, k, aargb))) return 1;
-    /* Written in place: /tmp on the CIC is shmem, where rename() fails with
-       EXDEV (err=18). The installer verifies and atomically installs the result. */
-    (void)tmp;
-    unlink(out);
-    fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0 || write_full(fd, img, n) != n) { printf("PATCH write %s failed err=%d\n", out, errno); if (fd >= 0) close(fd); unlink(out); free(img); return 1; }
-    fsync(fd); close(fd); free(img);
-    printf("PATCH_OK %s\n", out);
-    return 0;
-}
 
 /* "words FILE": our firmware word patches (width 720 -> 800, SPS 46 -> 51 MBs, no frame drop,
  * error log level) on an image patched by someone else (the CPR route: the CarPlay port's
@@ -336,7 +193,6 @@ int main(int argc, char **argv)
     int rc;
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(mode, "verify") && argc > 3) return same(argv[2], argv[3]);
-    if (!strcmp(mode, "patch") && argc > 2) return patch(argv[2], argc > 3 ? argv[3] : NULL);
     if (!strcmp(mode, "words") && argc > 2) return words_file(argv[2]);
     if (!strcmp(mode, "linked") && argc > 2) return linked(argv[2]);
     if (!strcmp(mode, "on") && argc > 2) {
@@ -357,6 +213,6 @@ int main(int argc, char **argv)
         printf("SYSREBOOT in 3 s\n"); sync(); sleep(3); sync();
         return sysmgr_reboot();
     }
-    printf("usage: dspload patch|words|on|off|linked|verify|sysreboot ...\n");
+    printf("usage: dspload words|on|off|linked|verify|sysreboot ...\n");
     return 1;
 }

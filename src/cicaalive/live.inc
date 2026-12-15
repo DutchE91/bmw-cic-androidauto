@@ -19,7 +19,7 @@ static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet
 #define LAG_MAX_US 100000u          /* a picture this late (since arrival) -> skip to a fresh IDR */
 #define IDR_RETRY_US 2000000u       /* limit requests, not jumps to an IDR already available */
 static unsigned long g_lag_drops;
-static uint64_t g_vid_last_us; static int g_vid_nudged;   /* last picture sent, pipeline flush SEI sent */
+static uint64_t g_vid_last_us;   /* last picture sent */
 static unsigned long g_lag_jumps, g_lag_jump_pics;
 /* PACE-style catch-up (the CarPlay port's "jumps"): the newest IDR already queued in the ring
    between rp and wp, so a late reader jumps to it at once instead of waiting a phone round
@@ -41,7 +41,7 @@ static uint32_t ring_newest_idr(const unsigned char *rbuf, uint32_t size, uint32
 }
 static uint32_t g_rec_taken;        /* ring records consumed (frames_in counts the same) */
 static uint64_t g_vid_gap_us;
-static int g_flowctl = 1;             /* "flowctl": wait while libavc has >= FC_LIMIT pictures pending */
+static int g_flowctl = 1;             /* "flowctl": wait while the DSP has >= FC_LIMIT pictures pending */
 #define FC_LIMIT   2u
 #define FC_WAIT_US 100000u         /* longer: catch up (resync) instead of waiting more */
 static unsigned long g_fc_waits, g_fc_wait_max_us, g_fc_catchups, g_fc_sent;
@@ -360,12 +360,6 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         }
         if (rp == wp) {
             if (waiting_idr && now - last_idr_req > 3000000u) { r->want_idr = 1; last_idr_req = now; }
-            /* the DSP sends each picture while it decodes the next one (aargb pipeline): when
-               the phone pauses (still screen), a config SEI makes it send the last one now */
-            if (g_vid_last_us && !g_vid_nudged && now > g_vid_last_us && now - g_vid_last_us > g_vid_gap_us + 2000u && cm.ready && cm.sei_n && !cpr.on) {
-                g_vid_nudged = 1;
-                if (video_data(cm.sei, cm.sei_n) || pkt_flush()) { rc = 1; break; }
-            }
             usleep(2000); continue;
         }
         if (r->size - rp < sizeof h) { r->rpos = 0; continue; }
@@ -415,21 +409,17 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (frames == 0) { if (prop(121, 3, 0) || prop(9, 0, 0x8fa5) || prop(14, 0, 0)) { rc = 1; break; } }
             else if (g_vmode == 1 && g_clk) { if (prop(121, 3, 0)) { rc = 1; break; } }          /* free-run: no PTS */
             else if (prop(121, 3, 0) || prop(14, 0, g_vmode == 2 && g_clk ? 0xffffffffu : pts)) { rc = 1; break; }
-            if (cpr.on && cm.ready && cpr.sei_n && !h.idr && now - cm_sei_us > 2000000u) {
+            if (cm.ready && cpr.sei_n && !h.idr && now - cm_sei_us > 2000000u) {
                 /* c64avc: the session SEI alone every 2 s (same session: no reset on the DSP), so a DSP that
                    restarted finds its mailbox again without waiting for an IDR */
                 cm_sei_us = now;
                 if (video_data(cm.sei, cpr.sei_n)) { rc = 1; break; }
             }
-            if (cm.ready && cm.sei_n && (h.idr || (!cpr.on && now - cm_sei_us > 2000000u))) {   /* CPR: before every IDR (with SPS/PPS) */   /* step B config: every IDR, else every 2 s */
+            if (cm.ready && cm.sei_n && h.idr) {   /* session SEI + SPS + PPS in the IDR's buffer (sent below) */
                 cm_sei_us = now;
-                /* CPR: SEI + SPS + PPS go in the same buffer as the IDR (car 2026-12-13: as a
-                   buffer of their own the PPS was last in it -> libavc 0x204 "insufficient
-                   data"); sent together below */
-                if (cpr.on) cpr_prefix = 1;
-                else if (video_data(cm.sei, cm.sei_n)) { rc = 1; break; }
+                cpr_prefix = 1;
             }
-            if (g_flowctl && frames) {     /* libavc route: keep the DSP queue short */
+            if (g_flowctl && frames) {     /* keep the DSP queue short */
                 uint64_t w0 = now_us(); int inf, waited = 0;
                 while ((inf = cm_inflight(g_fc_sent)) >= (int)FC_LIMIT && !stop_requested() && !d.fatal) {
                     if (now_us() - w0 > FC_WAIT_US) break;
@@ -440,12 +430,10 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                     g_fc_waits++; if (wu > g_fc_wait_max_us) g_fc_wait_max_us = (unsigned long)wu;
                     if (inf >= (int)FC_LIMIT && !g_drain_since) {
                         g_fc_catchups++;
-                        if (cm.ready && cm.avc) {
-                            /* libavc route: no BMW "shown" messages to drain on. Skip to a
-                               fresh IDR now and ask for it at once (this frame still goes). */
+                        if (cm.ready) {
+                            /* no BMW "shown" messages to drain on: skip to a fresh IDR now and ask for it at
+                               once (this frame still goes) */
                             fc.base_sent = g_fc_sent; /* recover from a failed AU without repeated timeouts */
-                            if (!cpr.on && cm.si[3].vaddr)
-                                fc.base_pics = ((volatile uint32_t *)cm.si[3].vaddr)[23];
                             if (!h.idr && (!last_idr_req || now_us() - last_idr_req >= IDR_RETRY_US)) {
                                 fc_skip = 1; r->want_idr = 1; last_idr_req = now_us();
                             }
@@ -456,26 +444,6 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                         }
                     }
                     if (g_fc_waits % 500u == 1u) lg("FLOWCTL waits %lu max %lu ms catchups %lu", g_fc_waits, g_fc_wait_max_us / 1000u, g_fc_catchups);
-                }
-            }
-            if (cm.ready && cm.avc && !cpr.on) {
-                /* Preserve picture boundaries across the CIC's bare-NAL callbacks.
-                   Include the monotonic arrival stamp only when logging. */
-                const unsigned char *p = rbuf + rp + sizeof h;
-                uint32_t off = 0, slices = 0;
-                while (h.len - off >= 5u) {
-                    uint32_t l = ((uint32_t)p[off] << 24) | ((uint32_t)p[off+1] << 16) |
-                                 ((uint32_t)p[off+2] << 8) | p[off+3];
-                    unsigned type = p[off+4] & 31u;
-                    if (!l || l > h.len - off - 4u) break;
-                    if (type == 1 || type == 5) ++slices;
-                    off += l + 4u;
-                }
-                if (off != h.len || !slices || slices > 3600u) { rc = 1; break; }
-                if (slices > 1 || g_log) {
-                    char text[24]; unsigned char marker[48];
-                    sprintf(text, "AAU1%08x%08x", (unsigned)slices, g_log ? (unsigned)h.pts_us : 0u);
-                    if (video_data(marker, cm_sei_nal(marker, text, 20))) { rc = 1; break; }
                 }
             }
             if (cpr_prefix) {
@@ -491,7 +459,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
 sent:
             g_fc_sent++;
-            if (cpr.on) cpr.sent_us[cpr.sent++ & 63u] = now_us();
+            cpr.sent_us[cpr.sent++ & 63u] = now_us();
             if (waiting_idr) lg("FIRST IDR sent len=%u", (unsigned)h.len);
             if (g_vonly && !g_vonly_idr_us) {
                 g_vonly_idr_us = now_us();
@@ -507,7 +475,7 @@ sent:
             }
             if (!g_clk && !prefilled && g_vonly && now_us() - g_vonly_idr_us < VONLY_WAIT_US) {
                 /* video only: no prefill yet */
-            } else if (!g_clk && !prefilled && g_vonly && cm.ready && cm.avc) {
+            } else if (!g_clk && !prefilled && g_vonly && cm.ready) {
                 /* libavc + L1 shows every picture as soon as it is decoded: the BMW clock is not
                    needed (car run 3: it never starts on video alone). No silent track, no wait. */
                 prefilled = 1; vid_only = 1; g_clk_us = now_us(); g_clk = 1;
@@ -541,7 +509,7 @@ sent:
                 uint64_t stamp = now_us(), gap = stamp - g_vid_last_us;
                 if (g_vid_last_us && gap >= 16000u && gap <= 50000u)
                     g_vid_gap_us = (3u * g_vid_gap_us + gap) / 4u;
-                g_vid_last_us = stamp; g_vid_nudged = 0;
+                g_vid_last_us = stamp;
             }
             if (fc_skip) { fc_skip = 0; waiting_idr = 1; }   /* flow control catch-up: P frames skipped until the IDR */
         }

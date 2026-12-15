@@ -220,89 +220,6 @@ def check_utf8(path):
         raise SystemExit(f'{path}: not valid UTF-8 ({e}); save it as UTF-8 without BOM')
 
 
-def build_aacarmine(t, b):
-    """Step B test tool: Carmine display-0 L1 test pattern; links against the car's libgf.so.1 (stub here)."""
-    stubs = b / 'stubs_carmine'
-    stubs.mkdir(exist_ok=True)
-    gf = stub_lib(t, stubs, 'libgf.so.1', {
-        'gf_dev_attach', 'gf_dev_detach', 'gf_display_attach', 'gf_surface_create', 'gf_surface_free',
-        'gf_surface_get_info', 'gf_vcap_attach', 'gf_vcap_detach', 'gf_vcap_bind_to_layer'})
-    o = b / 'aacarmine.o'
-    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-std=gnu99', '-D_QNX_SOURCE', '-Os', '-Wall',
-                              '-c', SRC / 'aacarmine/aacarmine.c', '-o', o])
-    out = b / 'aacarmine'
-    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', o, gf, '-o', out])
-    t.run('ntosh-strip', [out])
-    return out
-
-
-AARGB_BASE = 0x819f7000
-
-
-def build_aargb(t, b):
-    """Step B DSP code (C64x, TI cgt): raw bytes of the block linked at AARGB_BASE.
-    Needs the TI C6000 tools (env C6X_ROOT, default ~/Downloads/c6000_7.4.24)."""
-    root = Path(os.environ.get('C6X_ROOT', Path.home() / 'Downloads/c6000_7.4.24'))
-    if not (root / 'bin' / exe('cl6x')).exists():
-        raise SystemExit(f'TI C6000 code generation tools not found in {root} (set C6X_ROOT)')
-    d = b / 'aargb'
-    d.mkdir(exist_ok=True)
-
-    def c6(tool, args):
-        r = subprocess.run([str(root / 'bin' / exe(tool))] + [str(a) for a in args], cwd=d,
-                           capture_output=True, text=True)
-        out = r.stdout + r.stderr
-        if r.returncode:
-            raise SystemExit(f'FAILED: {tool}\n{out}')
-        for line in out.splitlines():
-            if 'warning' in line.lower() or 'remark' in line.lower():
-                print('  ' + line)
-                t.warn['own'] += 1
-        return out
-
-    sys.path.insert(0, str(ROOT / 'tools'))
-    from libavc_tree import patched_libavc, find_libavc
-    src_avc = find_libavc()
-    if not src_avc:
-        raise SystemExit('libavc source tree not found (set LIBAVC_DIR, official commit e67b0aa)')
-    L = patched_libavc(src_avc, d / 'libavc')
-    inc = ['-I' + str(root / 'include'), '-I' + str(SRC / 'aavc/c64x'), '-I' + str(L / 'common'),
-           '-I' + str(L / 'decoder'), '-I' + str(SRC / 'aavc')]
-    opts = ['-mv6400', '--abi=coffabi', '--mem_model:data=far', '-q']
-    if HD: opts.append('-DAA_HD')
-    # libavc (third party, Apache-2.0): its own warnings are not counted
-    avc = [p for s in ('common', 'decoder') for p in sorted((L / s).glob('*.c'))
-           if p.name not in ('ithread.c', 'ih264_resi_trans_quant.c')]
-    (d / 'obj').mkdir(exist_ok=True)
-    c6('cl6x', opts + ['-O3', '--gcc', '-DNDEBUG', '--no_warnings', '-fr' + 'obj'] + inc + ['-c'] + avc)
-    own = []
-    shutil.copyfile(SRC / 'aargb/aa_bank.h', d / 'aa_bank.h')
-    shutil.copyfile(SRC / 'aargb/aargb_conv.h', d / 'aargb_conv.h')
-    for f in ('aargb/aargb.c', 'aargb/aargb_conv.c', 'aavc/aavc_dsp.c', 'aavc/aavc_arch.c', 'aavc/aavc_ithread.c', 'aavc/aavc_stack.asm',
-              'aavc/c64x/aavc_c64x_inter.c', 'aavc/c64x/aavc_c64x_luma.c',
-              'aavc/c64x/aavc_c64x_deblk.c', 'aavc/c64x/aavc_c64x_itrans.c',
-              'aavc/c64x/aavc_c64x_intra.c'):
-        shutil.copyfile(SRC / f, d / Path(f).name)
-        own.append(Path(f).name)
-    shutil.copyfile(SRC / 'aargb/aargb.cmd', d / 'aargb.cmd')
-    c6('cl6x', opts + ['-O2', '-ms0', '--gcc', '-DAAVC_C64X', '--display_error_number', '-fr' + 'obj'] + inc + ['-c'] + own)
-    objs = sorted(str(p.relative_to(d)) for p in (d / 'obj').glob('*.obj'))
-    c6('lnk6x', ['--abi=coffabi', '-q', '-o', 'aargb.out', '-m', 'aargb.map'] + objs +
-       [str(root / 'lib' / 'rts6400.lib'), 'aargb.cmd'])
-    (d / 'aargb.hcmd').write_text('aargb.out\n-b\n-image\n-fill 0xffffffff\n-order L\n'
-                                  '-romwidth 32\n-memwidth 32\n-o aargb.bin\n'
-                                  'ROMS { R: o = 0x%x, l = 0x89000 }\n' % AARGB_BASE)
-    c6('hex6x', ['-q', 'aargb.hcmd'])
-    raw = (d / 'aargb.bin').read_bytes()
-    end = len(raw.rstrip(b'\xff'))
-    raw = raw[:(end + 3) & ~3]
-    if raw[:4] != b'AARG':
-        raise SystemExit('aargb.bin: header "AARG" not at the start')
-    out = b / 'aargb.bin'
-    out.write_bytes(raw)
-    return out
-
-
 def build_plugin(t, b):
     check_utf8(SRC / 'plugin/aap_i18n.h')
     stubs = b / 'stubs'
@@ -406,8 +323,6 @@ def main():
         'dspload': build_dspload(t, b),
         'aadsp': build_aadsp(t, b),
         'aapsplash': build_aapsplash(t, b),
-        'aacarmine': build_aacarmine(t, b),
-        'aargb.bin': build_aargb(t, b),
         'AAPlugin.so': build_plugin(t, b),
     }
     print(f"Warnings: {t.warn['own']} in our code, {t.warn['mbedtls']} in mbed TLS (not shown)")
