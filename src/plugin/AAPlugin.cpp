@@ -74,6 +74,7 @@ private:
 }
 
 #include <stdio.h>
+#include <unistd.h>
 #include "aap_paths.h"
 #include "l1/aa_l1.h"
 
@@ -759,6 +760,23 @@ static void cam_give_back() {
     }
     g_menu_idx = -1; g_menu_saved = 255;
 }
+/* HMI's list back (HmiMain's last one seen by the hook, else {256}); retried by auto_tick until accepted */
+static int g_hmi_show_tries = -1;
+static void hmi_show_back() {
+    LmgrShow f = lmgr_show_fn();
+    if (!f || g_hmi_show_tries < 0) return;
+    int cids[32], n = aal1_hmi_list(cids, 32);
+    if (n <= 0) { cids[0] = 256; n = 1; }
+    int rc = f(cids, n, 0);
+    g_hmi_show_tries++;
+    if (rc == 0 || g_hmi_show_tries >= 40) {
+        char b[160]; int o = 0;
+        for (int i = 0; i < n && o < 140; i++) o += snprintf(b + o, sizeof b - o, "%s%d", i ? "," : "", cids[i]);
+        char m[220]; snprintf(m, sizeof m, "show list back to HMI {%s} rc %d after %d tries", b, rc, g_hmi_show_tries);
+        alog(m);
+        g_hmi_show_tries = -1;
+    }
+}
 static void menu_restore() {
     aal1_handback("menu back");          /* every way back to the HMI hands L1 back first (idempotent) */
     if (!g_menu_hidden) return;
@@ -776,20 +794,8 @@ static void menu_restore() {
         typedef void (*SetAlpha)(void*, unsigned, unsigned);
         ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)g_menu_idx, g_menu_saved); g_menu_idx = -1;
     }
-    LmgrShow f = lmgr_show_fn();
-    if (f) {   /* HmiMain's own last list (car 2026-12-15: {256} alone left the screen black after OPTION) */
-        int cids[32], n = aal1_hmi_list(cids, 32);
-        char b[160]; int o = 0;
-        if (n <= 0) { cids[0] = 256; n = 1; }
-        for (int i = 0; i < n && o < 140; i++) o += snprintf(b + o, sizeof b - o, "%s%d", i ? "," : "", cids[i]);
-        /* as aapsplash (whose exit always brought the HMI back): another list first, then HmiMain's, so the layer
-           manager really switches and composes the HMI again (car 2026-12-15: {256} straight after L1 stayed black) */
-        { int other[1] = {29}; f(other, 1, 0); }
-        usleep(50000);
-        int rc = f(cids, n, 0);
-        char m[220]; snprintf(m, sizeof m, "show list back to HMI {%s} rc %d, menu alpha %u", b, rc, (unsigned)g_menu_saved);
-        alog(m);
-    }
+    g_hmi_show_tries = 0;
+    hmi_show_back();   /* car 2026-12-15: inside OPTION's setActiveApp the show is refused (rc 4): auto_tick retries */
     g_menu_reasserts = 0; g_menu_last = 0; g_menu_hold_on = 0; g_l1_listed = 0;
 }
 /* Camera guard (HMI thread, every auto_tick ~250 ms). Issue 47: with AA on screen the reverse
@@ -1266,6 +1272,7 @@ static void auto_tick(bmw::PluginApp* app) {
         else if (command == 4) g_auto_player.stop(b, now);
         g_auto_player.tick(b, now);
     }
+    if (g_hmi_show_tries >= 0 && !g_menu_hidden) hmi_show_back();
     cam_tick();
     aal1_tick();
     menu_hold(mono_ms());

@@ -11,7 +11,7 @@ enum { FMT_PCMA = 1, FMT_DVDA = 2, FMT_AAC = 3, FMT_PCMB = 4 };  /* PCMB = PCMA 
 static const char *fmt_name(int f) { return f == FMT_PCMA ? "PCMA" : f == FMT_DVDA ? "DVDA" : f == FMT_PCMB ? "PCMB" : "M4AC"; }
 static int g_fmt = FMT_AAC;
 static int g_vmode;                /* 0 PTS+vlead, 1 no PTS, 2 PTS -1 (experimental) */
-static int g_dspclk = 1;               /* "dspclk": video PTS from the DSP clock block (docs/CLOCK_BLOCK.md step 2) */
+static int g_dspclk = 0;               /* "dspclk": video PTS from the DSP clock block. Off (car 2026-12-15: clkpub jumps -1..-6 s held pictures, DSP idle); host arrival + lead as the CarPlay port */
 static unsigned long g_dspclk_used, g_dspclk_fallback;
 static int g_vonly = 1;                /* "vonly": no audio track; the DSP clock starts on video alone */
 static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet) */
@@ -549,7 +549,8 @@ static int live(int secs_unused)
       if (fp) {
           if (fscanf(fp, "%15s", w) == 1) {
               char w2[16];
-              if (!strcmp(w, "nopts")) g_vmode = 1;
+              if (!strcmp(w, "pts")) g_vmode = 0;
+              else if (!strcmp(w, "nopts")) g_vmode = 1;
               else if (!strcmp(w, "pts-1")) g_vmode = 2;
               else if (sscanf(w, "%u", &v) == 1 && v >= 50 && v <= 2000) vlead = v * 1000u;
               while (fscanf(fp, "%15s", w2) == 1) {          /* optional words, any order */
