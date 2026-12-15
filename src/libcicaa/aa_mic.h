@@ -34,8 +34,68 @@ static int microphone_dispatch(aa_t *a, int id, const unsigned char *b, size_t n
 #else
 #include <pthread.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/select.h>
 #include <sys/asoundlib.h>
 static unsigned long long mono_us(void);
+
+/* io-audio without blocking, as the CarPlay port's voice_qnx.c (bmw-cic-mmi 91ef794): both devices in
+ * non-blocking mode behind select() with timeouts, so a device that stops (its connection taken away, scp
+ * holding the clock) never keeps a thread from seeing its stop flag. Before: a blocked read/write/drain
+ * kept g_*_alive at 1 and the microphone or the voice never started again in that HmiMain run. */
+static int pcm_status(snd_pcm_t *h, int ch)
+{
+    snd_pcm_channel_status_t st;
+    memset(&st, 0, sizeof st); st.channel = ch;
+    return snd_pcm_plugin_status(h, &st) < 0 ? -1 : st.status;
+}
+/* 1 ready (readable capture / writable playback), 0 timeout */
+static int pcm_wait(int fd, int capture, int ms)
+{
+    fd_set set; struct timeval tv;
+    if (fd < 0) { usleep((ms < 10 ? ms : 10) * 1000); return 1; }
+    FD_ZERO(&set); FD_SET(fd, &set);
+    tv.tv_sec = ms / 1000; tv.tv_usec = (ms % 1000) * 1000;
+    return select(fd + 1, capture ? &set : NULL, capture ? NULL : &set, NULL, &tv) > 0;
+}
+/* all n bytes, or -1 when the device takes nothing for 1 s or fails */
+static int pcm_write_all(snd_pcm_t *h, int fd, const unsigned char *p, int n, int *xruns)
+{
+    int waited = 0, prepared = 0;
+    while (n > 0) {
+        int w, st;
+        errno = 0;
+        w = snd_pcm_plugin_write(h, p, n);
+        if (w > 0) { p += w; n -= w; continue; }
+        st = pcm_status(h, SND_PCM_CHANNEL_PLAYBACK);
+        if (st == SND_PCM_STATUS_UNDERRUN || st == SND_PCM_STATUS_READY) {   /* ran dry or stopped: start again */
+            (*xruns)++;
+            if (prepared++ > 2 || snd_pcm_plugin_prepare(h, SND_PCM_CHANNEL_PLAYBACK) < 0) return -1;
+            continue;
+        }
+        if (w == 0 || errno == EAGAIN || w == -EAGAIN) {
+            if (waited >= 1000) return -1;
+            pcm_wait(fd, 0, 100); waited += 100;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+/* play out what is queued (at most 1 s), then close; never waits longer */
+static void pcm_drain_close(snd_pcm_t *h)
+{
+    int i;
+    for (i = 0; i < 50; i++) {
+        snd_pcm_channel_status_t st;
+        memset(&st, 0, sizeof st); st.channel = SND_PCM_CHANNEL_PLAYBACK;
+        if (snd_pcm_plugin_status(h, &st) < 0 || st.status != SND_PCM_STATUS_RUNNING || st.count <= 0) break;
+        usleep(20000);
+    }
+    if (i < 50) { snd_pcm_nonblock_mode(h, 0); snd_pcm_plugin_playback_drain(h); }   /* nothing left to wait for */
+    else snd_pcm_plugin_flush(h, SND_PCM_CHANNEL_PLAYBACK);
+    snd_pcm_close(h);
+}
 
 #define MIC_CHUNK   1024u          /* bytes per AA packet: 512 samples = 32 ms at 16 kHz */
 #define MIC_RING    (64u * 1024u)  /* 2 s of 16 kHz mono */
@@ -72,7 +132,7 @@ static volatile unsigned g_voice_route_ms;
 static void *voice_thread(void *arg)
 {
     snd_pcm_t *pcm = 0; snd_pcm_channel_params_t pp; snd_pcm_channel_setup_t su;
-    static unsigned char buf[4096]; unsigned rpos = g_play_rpos, played = 0; int frag, errs = 0;
+    static unsigned char buf[4096]; unsigned rpos = g_play_rpos, played = 0; int frag, errs = 0, xruns = 0, fd;
     (void)arg;
     if (!g_aring || snd_pcm_open(&pcm, 0, VOICE_DEV, SND_PCM_OPEN_PLAYBACK) < 0) {
         if (g_mic_lg) g_mic_lg("voice: playback device %d not available", VOICE_DEV);
@@ -94,6 +154,8 @@ static void *voice_thread(void *arg)
     frag = su.buf.block.frag_size;
     if (frag <= 0 || frag > (int)sizeof buf) frag = 1024;
     frag &= ~1;
+    snd_pcm_nonblock_mode(pcm, 1);
+    fd = snd_pcm_file_descriptor(pcm, SND_PCM_CHANNEL_PLAYBACK);
     g_play_prefill = 1; g_play_prefill_ms = mic_ms();
     if (g_mic_lg) g_mic_lg("voice: AA speech -> playback device %d FABNavi (frag %d)", VOICE_DEV, frag);
     while (g_play_run || g_aring->wpos[1] - rpos >= (unsigned)frag) {
@@ -116,7 +178,7 @@ static void *voice_thread(void *arg)
                 unsigned k = w - rpos;
                 for (i = 0; i < (unsigned)frag; i++) buf[i] = i < k ? d[(rpos + i) & (ARING_CH - 1)] : 0;
                 rpos = w; g_play_rpos = rpos;
-                if (snd_pcm_plugin_write(pcm, buf, frag) < frag) { snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_PLAYBACK); snd_pcm_plugin_write(pcm, buf, frag); }
+                if (pcm_write_all(pcm, fd, buf, frag, &xruns)) errs++;
                 g_last_play_ms = mic_ms(); played += k;
             }
             if (w == rpos && mic_ms() - g_last_play_ms > 700) { g_play_prefill = 1; g_play_prefill_ms = mic_ms(); }
@@ -124,15 +186,17 @@ static void *voice_thread(void *arg)
         }
         for (i = 0; i < (unsigned)frag; i++) buf[i] = d[(rpos + i) & (ARING_CH - 1)];
         rpos += frag; g_play_rpos = rpos;
-        if (snd_pcm_plugin_write(pcm, buf, frag) < frag) {              /* underrun: same block again */
-            snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_PLAYBACK);
-            if (snd_pcm_plugin_write(pcm, buf, frag) < frag) errs++;
+        if (pcm_write_all(pcm, fd, buf, frag, &xruns)) {               /* 1 s without taking data */
+            errs++;
+            if (errs <= 3 || errs % 50 == 0)
+                if (g_mic_lg) g_mic_lg("voice: device takes no data for 1 s (status %d, error %d)",
+                                       pcm_status(pcm, SND_PCM_CHANNEL_PLAYBACK), errs);
+            snd_pcm_plugin_flush(pcm, SND_PCM_CHANNEL_PLAYBACK); snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_PLAYBACK);
         }
         g_last_play_ms = mic_ms(); played += frag;
     }
-    snd_pcm_plugin_playback_drain(pcm);
-    snd_pcm_close(pcm);
-    if (g_mic_lg) g_mic_lg("voice: stopped, %u bytes played, %d write errors", played, errs);
+    pcm_drain_close(pcm);
+    if (g_mic_lg) g_mic_lg("voice: stopped, %u bytes played, %d write errors, %d underruns", played, errs, xruns);
     g_play_alive = 0;
     return 0;
 }
@@ -253,7 +317,7 @@ static void mic_stats(const short *in, int n, int bytes)
 static void *mic_thread(void *arg)
 {
     snd_pcm_t *pcm = 0; snd_pcm_channel_params_t pp; snd_pcm_channel_setup_t su;
-    static short in[4096]; int frag, r; unsigned long total = 0;
+    static short in[4096]; int frag, r, fd; unsigned long total = 0, silence = 0; unsigned last_data;
     (void)arg;
     if (snd_pcm_open(&pcm, 0, 0, SND_PCM_OPEN_CAPTURE) < 0) {
         if (g_mic_lg) g_mic_lg("mic: capture device busy/unavailable");
@@ -288,16 +352,38 @@ static void *mic_thread(void *arg)
     }
     if (g_mic_lg) g_mic_lg("mic: capture started (frag %d, rate %d, voices %d, fmt %d)", frag, su.format.rate, su.format.voices, su.format.format);
     g_md_t0 = mic_ms(); g_md_err = 0;
+    snd_pcm_nonblock_mode(pcm, 1);
+    fd = snd_pcm_file_descriptor(pcm, SND_PCM_CHANNEL_CAPTURE);
+    last_data = mic_ms();
     while (g_mic_cap_run) {
         int i, n;
+        pcm_wait(fd, 1, 100);
+        /* read even after a timeout: with START_DATA a read may be what starts the capture */
+        errno = 0;
         r = snd_pcm_plugin_read(pcm, in, frag);
         if (r <= 0) {
-            snd_pcm_channel_status_t st; memset(&st, 0, sizeof st); st.channel = SND_PCM_CHANNEL_CAPTURE;
+            snd_pcm_channel_status_t st; unsigned now = mic_ms();
+            memset(&st, 0, sizeof st); st.channel = SND_PCM_CHANNEL_CAPTURE;
             snd_pcm_plugin_status(pcm, &st);
-            if (++g_md_err <= 5 || g_md_err % 100 == 0)
-                if (g_mic_lg) g_mic_lg("MICDBG read r=%d status=%d overrun=%d (err #%u)", r, st.status, st.overrun, g_md_err);
-            snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_CAPTURE); usleep(20000); continue;
+            /* no data while the phone listens: silence at the same pace (the port's capture thread), so the
+               phone's uplink keeps its clock instead of waiting for packets that never come */
+            if (g_mic_on && now - last_data >= 100u) {
+                unsigned k = (now - last_data) * 32u & ~1u;            /* 16 kHz mono = 32 bytes per ms */
+                for (i = 0; i < (int)k; i++) g_mic_ring[(g_mic_w + (unsigned)i) % MIC_RING] = 0;
+                g_mic_w += k; silence += k; last_data = now;
+            } else if (!g_mic_on) last_data = now;
+            if (st.status == SND_PCM_STATUS_OVERRUN || st.status == SND_PCM_STATUS_READY) {
+                if (++g_md_err <= 5 || g_md_err % 100 == 0)
+                    if (g_mic_lg) g_mic_lg("MICDBG read r=%d status=%d overrun=%d (err #%u)", r, st.status, st.overrun, g_md_err);
+                snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_CAPTURE);
+            } else if (r < 0 && errno != EAGAIN && r != -EAGAIN) {
+                if (++g_md_err <= 5 || g_md_err % 100 == 0)
+                    if (g_mic_lg) g_mic_lg("MICDBG read failed r=%d errno=%d status=%d (err #%u)", r, errno, st.status, g_md_err);
+                usleep(20000);
+            }
+            continue;
         }
+        last_data = mic_ms();
         n = r / (MIC_VOICES * 2);
         mic_stats(in, n, r);
         mic_detect(in, n);
@@ -313,8 +399,9 @@ static void *mic_thread(void *arg)
      * navigation prompt that had just started on FABNavi (car 2026-12-06: 2044 of
      * 497400 bytes played). speech_tick() decides about voice output. */
     g_mic_on = 0;
+    snd_pcm_plugin_flush(pcm, SND_PCM_CHANNEL_CAPTURE);
     snd_pcm_close(pcm);
-    if (g_mic_lg) g_mic_lg("mic: capture stopped, %lu bytes read", total);
+    if (g_mic_lg) g_mic_lg("mic: capture stopped, %lu bytes read, %lu bytes of silence fed", total, silence);
     g_mic_cap_alive = 0;
     return 0;
 }

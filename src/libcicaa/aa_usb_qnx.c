@@ -13,6 +13,7 @@
 #include <sys/usbdi.h>
 #include "aa_core.h"
 #include "aa_usb.h"
+#include "aa_usb_recover.h"
 
 #define GOOGLE_VID 0x18d1
 #define AOA_PID_ACC 0x2d00
@@ -25,6 +26,20 @@ static int g_ninst;
 static int g_gen;  /* bumps on every insertion/removal */
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
 static aa_log_fn LG;
+/* Dead link (from the CarPlay port's usb_qnx.c): a bulk OUT that timed out while nothing came IN either, and
+ * io-usb did not report the phone removed. io-usb or the controller may be wedged: nothing of this connection
+ * is touched again (usbd_detach/usbd_disconnect would wait for io-usb forever), and the next open restarts
+ * io-usb if the phone is still listed in the configuration it hung in. A REMOVE of it clears the state. */
+#define DEAD_MS 4500u
+static volatile int g_dead;
+static usbd_device_instance_t g_dead_inst, g_acc_inst;
+static volatile unsigned g_last_in;
+static unsigned mono_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (unsigned)(t.tv_sec * 1000u + t.tv_nsec / 1000000u);
+}
 
 static void ins(struct usbd_connection *c, usbd_device_instance_t *in)
 {
@@ -48,6 +63,8 @@ static void rem(struct usbd_connection *c, usbd_device_instance_t *in)
             g_inst[i] = g_inst[--g_ninst];
             --i;
         }
+    if (g_dead && g_dead_inst.path == in->path && g_dead_inst.devno == in->devno)
+        g_dead = 0;              /* io-usb still reports: it is alive, no restart needed */
     ++g_gen;
     pthread_mutex_unlock(&g_mx);
     if (LG) LG("USB REMOVE path=%d devno=%d", in->path, in->devno);
@@ -148,6 +165,8 @@ static int open_accessory(usbd_device_instance_t *in)
     rc = usbd_attach(g_conn, in, 0, &g_acc);
     LG("ACC attach rc=%d", rc);
     if (rc) return -1;
+    g_acc_inst = *in;
+    g_last_in = mono_ms();
     usbd_interface_descriptor(g_acc, (_uint8)in->config, (_uint8)in->iface, (_uint8)in->alternate, &root);
     for (i = 0; (d = usbd_parse_descriptors(g_acc, root, USB_DESC_ENDPOINT, i, &node)) != 0; ++i) {
         unsigned addr = d->endpoint.bEndpointAddress, attr = d->endpoint.bmAttributes;
@@ -210,6 +229,17 @@ static int t_send(void *ctx, const unsigned char *b, int n)
     rc = usbd_io(g_urb_out, g_pout, xfer_cb, &g_wout, USBD_TIME_INFINITY);
     if (rc) { LG("USB bulk out submit rc=%d", rc); return -1; }
     if (!xw_wait(&g_wout, 5000)) {
+        if (mono_ms() - g_last_in >= DEAD_MS) {
+            int first;
+            pthread_mutex_lock(&g_mx);
+            first = !g_dead; g_dead = 1; g_dead_inst = g_acc_inst;
+            pthread_mutex_unlock(&g_mx);
+            if (first) {
+                LG("USB link dead: nothing in or out for %u ms and the phone not reported removed", mono_ms() - g_last_in);
+                aa_ehci_log(LG, "at the hang");
+            }
+            return -1;           /* no abort: it would wait for a wedged io-usb */
+        }
         LG("USB bulk out timeout (phone not reading)");
         usbd_abort_pipe(g_pout);
         xw_wait(&g_wout, 500);
@@ -238,11 +268,50 @@ static int t_recv(void *ctx, unsigned char *b, int n, int timeout_ms)
     }
     if (!xw_wait(&g_win, timeout_ms)) return 0;     /* still pending: keep it */
     g_in_pending = 0;
+    g_last_in = mono_ms();
     usbd_urb_status(g_urb_in, &st, &got);
     if ((st & USBD_URB_STATUS_MASK) != USBD_STATUS_CMP) { LG("USB bulk in st=0x%08x", (unsigned)st); return -1; }
     if ((int)got > n) { g_rem_off = n; g_rem_len = got - n; got = n; }
     memcpy(b, g_bin, got);
     return (int)got;
+}
+
+/* Is the phone of the dead link still listed, in the configuration it hung in? A replugged one that io-usb
+ * noticed is gone or back in another configuration. */
+static int still_dead(void)
+{
+    int i, t, has = 0;
+    for (t = 0; t < 10 && !has && g_dead; t++) {
+        if (t) usleep(50000);
+        pthread_mutex_lock(&g_mx);
+        for (i = 0; i < g_ninst; i++)
+            if (g_inst[i].path == g_dead_inst.path && g_inst[i].devno == g_dead_inst.devno &&
+                g_inst[i].config == g_dead_inst.config)
+                has = 1;
+        pthread_mutex_unlock(&g_mx);
+    }
+    if (!has) g_dead = 0;
+    return has;
+}
+/* The connection kept over a dead link: io-usb restarted if the phone is still stuck, else just closed.
+ * usbd_disconnect only once io-usb is gone (it waits for a stuck one, not for a dead one). 0 or -1. */
+static int dead_restart(void)
+{
+    int rc;
+    if (!g_dead || !still_dead()) {
+        LG("USB link: the phone was reported removed, no io-usb restart");
+        usbd_disconnect(g_conn); g_conn = 0; g_ninst = 0; g_dead = 0;
+        return 0;
+    }
+    LG("USB hangs: restarting io-usb");
+    aa_ehci_log(LG, "before the restart");
+    if (aa_iousb_stop(LG) != 0) { LG("USB io-usb not stopped: the CIC needs a restart"); return -1; }
+    usbd_disconnect(g_conn); g_conn = 0;
+    pthread_mutex_lock(&g_mx); g_ninst = 0; pthread_mutex_unlock(&g_mx);
+    g_dead = 0;
+    rc = aa_iousb_start(LG);
+    aa_ehci_log(LG, rc == 0 ? "after the restart" : "after the failed restart");
+    return rc;
 }
 
 int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
@@ -255,6 +324,7 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
     usbd_device_instance_t in;
     int rc, s, switched = 0;
     LG = lg;
+    if (g_conn && dead_restart() != 0) return -1;
     memset(&cp, 0, sizeof cp);
     cp.vusb = USB_VERSION; cp.vusbd = USBD_VERSION;
     cp.ident = &any; cp.funcs = &funcs; cp.connect_wait = USBD_CONNECT_WAIT;
@@ -310,7 +380,7 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
 int aa_usb_reset(void)
 {
     int rc;
-    if (!g_acc) return -1;
+    if (!g_acc || g_dead) return -1;   /* a dead link: usbd_reset_device would wait for io-usb */
     if (g_in_pending && g_pin) { usbd_abort_pipe(g_pin); xw_wait(&g_win, 500); g_in_pending = 0; }
     rc = usbd_reset_device(g_acc);
     if (LG) LG("V61 USB reset of the phone rc=%d", rc);
@@ -319,6 +389,12 @@ int aa_usb_reset(void)
 
 void aa_usb_close(void)
 {
+    if (g_dead) {   /* nothing of it is touched (it may wait for a wedged io-usb); the connection stays for
+                       the next open, which restarts io-usb or closes it (dead_restart) */
+        if (LG) LG("USB close: dead link, pipes and connection left for the io-usb restart");
+        g_pin = g_pout = 0; g_acc = 0; g_urb_in = g_urb_out = 0; g_bin = g_bout = 0; g_in_pending = 0; g_rem_len = 0;
+        return;
+    }
     if (g_in_pending && g_pin) { usbd_abort_pipe(g_pin); xw_wait(&g_win, 500); g_in_pending = 0; }
     if (g_pin) usbd_close_pipe(g_pin);
     if (g_pout) usbd_close_pipe(g_pout);
