@@ -56,7 +56,6 @@ static struct {
 
 static uint64_t cm_sei_us;          /* last config SEI sent */
 
-#include "cpr.inc"
 
 /* DSP A/V clock from the status block (version 3, words 32..39; docs/CLOCK_BLOCK.md).
  * Step 1: measure and log only, the PTS are not changed. Each snapshot pairs the host time
@@ -162,8 +161,7 @@ static int cm_inflight(unsigned long sent)
     long d;
     if (!cm.ready || !cm.avc || !cm.si[3].vaddr) return -1;
     stv = (volatile uint32_t *)cm.si[3].vaddr;
-    if (cpr.on) { if (cpr_decoded(&calls)) { fc.have = 0; return -1; } }
-    else {
+    {
         if (stv[0] != 0x53524141u || stv[4] != cm.session || (int32_t)stv[20] < 2) { fc.have = 0; return -1; }
         calls = stv[23];
         if (stv[1] >= 4 && (!fc.have || fc.session != cm.session)) {
@@ -332,8 +330,7 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         tried = 1;
         cm.on = 1;
         cm.avc = 1;
-        cpr.on = access(AAP_DIR "/cpr.on", F_OK) == 0;
-        lg(cpr.on ? "CARMINE step B on, CPR route (CarPlay port's DSP decoder)" : "CARMINE step B on, libavc on the DSP  *** NOT the CarPlay decoder (no cpr.on) ***");
+        lg("CARMINE step B on, libavc on the DSP");
         g_libavc_route = 1;
         if (cm_init()) { lg("CARMINE init failed: no picture"); cm.on = 0; return; }
         memset(cm.si[3].vaddr, 0, 256);   /* status block: 40 words */
@@ -351,10 +348,7 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
     if (ck.n) ck_window_log("session end");
     memset(&ck, 0, sizeof ck);             /* clock tracker: new session */
     cm.session = (uint32_t)now_us() | 1u;
-    if (cpr.on) {
-        cm.sei_n = cpr_session(cm.sei, sizeof cm.sei, avcc, avcc_n);
-        if (!cm.sei_n) lg("CPR session failed: no picture");
-    } else {   /* config SEI ("AAB1" 12 x " %08x"), with avc also the SPS/PPS SEI */
+    {   /* config SEI ("AAB1" 12 x " %08x"), with avc also the SPS/PPS SEI */
         char txt2[300], sps[300];
         uint32_t v[12], k, n2 = cm.avc ? cm_sps_pps_txt(sps, sizeof sps, avcc, avcc_n) : 0;
         if (cm.avc && !n2) lg("CARMINE SPS/PPS do not fit the SEI (avcC %u bytes): BMW decoder", (unsigned)avcc_n);

@@ -21,8 +21,6 @@ code = """
 #include <fcntl.h>
 #include "aa_ring.h"
 static struct { int ready,avc; unsigned session; struct {void *vaddr;} si[4]; } cm;
-static struct {int on;} cpr;
-static int cpr_decoded(uint32_t *p) {(void)p;return -1;}
 static unsigned slices;
 static void aavc_begin_au(uint32_t n) { slices=n; }
 """

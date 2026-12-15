@@ -14,7 +14,6 @@
  *  Disconnect -> ends the AA session on the phone too (ByeByeRequest).
  *  Switch Audio -> BT Audio (default: phone music over Bluetooth, CIC source kept) or
  *              AA Audio (all AA audio over USB -> DSP); takes effect at the next Connect.
- *  Zoom Mode -> Normal / Centred / Left / Right / Stretched / Full screen (see screen_mode()).
  *  Keys     -> in AA Audio mode the steering-wheel and panel skip keys go to the phone
  *              as media next/previous (see key_hook()).
  *  GPS      -> the CIC position (RHMI data model vehicle.location) goes to the phone
@@ -124,7 +123,7 @@ typedef char delegate_must_be_two_words[sizeof(Handler) == 8 ? 1 : -1];
  * but have new jobs (185 was Logs, 204 the toolbar Back button of the AA page). */
 enum {
     ACTION_BACK_MAIN = 3,          /* hmiAction -> page 10 */
-    ACTION_CONNECT = 181, ACTION_ZOOM = 185, ACTION_LOGS = 204, ACTION_DISCONNECT = 187,
+    ACTION_CONNECT = 181, ACTION_LOGS = 204, ACTION_DISCONNECT = 187,
     ACTION_AUDIO = 189, ACTION_AUTO = 191,
     MODEL_STATUS = 182,            /* connection status text (kept, no label on the page) */
     MODEL_SCREEN = 186,
@@ -560,78 +559,15 @@ static int iba_snapshot_rect() {
 }
 static int g_dsp_pid = 0;
 static int g_dsp_attempted = 0;
-/* Screen mode (Zoom Mode button), stored as files so it survives a CIC restart:
- *   none      -> 0 Normal:      720x360 area shown 960x480 at x 256, CIC menu/arcs visible
- *   center.on -> 1 Centred:     same size centred (x 160), CIC menu hidden, black sides
- *   zoom.on   -> 2 Left:        same size at the left edge
- *   right.on  -> 3 Right:       same size at the right edge
- *   wide.on   -> 4 Stretched:   stretched to the full 1280 px width (distorted)
- *   full.on   -> 5 Full screen: the phone draws an 8:3 area (full_video.txt "80 210 116 topleft"
- *                -> 720x270 in the top-left corner) that is scaled to 1280x480 without
- *                distortion (full_geom.txt). 720 px is the widest the DSP shows of the 800x480
- *                stream, so this is the sharpest full-screen picture. The phone takes a new
- *                area only at connection time: switching into or out of it ends the session
- *                (like Switch Audio) and autoconnect starts the next one.
- * The CIC menu layer is hidden in every mode except Normal. */
-enum { MODE_NORMAL, MODE_CENTRED, MODE_LEFT, MODE_RIGHT, MODE_STRETCHED, MODE_FULL, MODE_COUNT };
-static int screen_mode() {
-    if (file_exists(AAP_FULL_ON)) return MODE_FULL;
-    if (file_exists(AAP_WIDE_ON)) return MODE_STRETCHED;
-    if (file_exists(AAP_RIGHT_ON)) return MODE_RIGHT;
-    if (file_exists(AAP_ZOOM_ON)) return MODE_LEFT;
-    return file_exists(AAP_CENTER_ON) ? MODE_CENTRED : MODE_NORMAL;
-}
 static void put_file(const char* path, const char* text) {
     int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (f >= 0) { unsigned n = 0; while (text[n]) ++n; write(f, text, n); close(f); }
 }
-static unsigned num_put(char* b, unsigned n, unsigned v) {
-    char t[12]; int k = 0; do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v);
-    while (k) b[n++] = t[--k];
-    return n;
-}
-/* Full screen on: full_video.txt + full_geom.txt from fullscreen.txt ("margin_w margin_h dpi")
- * or the built-in 80 210 116; off: both removed. They take precedence over the user's
- * video.txt / geom.txt, which are never touched. */
-static void full_files(int on) {
-    if (!on) { unlink(AAP_FULL_VIDEO); unlink(AAP_FULL_GEOM); return; }
-    unsigned v[3] = {AAP_FULL_MARGINS}, t[3] = {0, 0, 0}; int k = 0;
-    int f = open(AAP_FULL_TXT, 0);
-    if (f >= 0) {
-        char b[64]; int n = read(f, b, sizeof b - 1); close(f);
-        for (int i = 0; i < n && k < 3; ++i) {
-            if (b[i] < '0' || b[i] > '9') continue;
-            while (i < n && b[i] >= '0' && b[i] <= '9') t[k] = t[k] * 10 + (unsigned)(b[i++] - '0');
-            ++k;
-        }
-        if (k >= 2 && t[0] <= 600 && t[1] <= 320) { v[0] = t[0]; v[1] = t[1]; }
-        if (k >= 3 && t[2] >= 60 && t[2] <= 400) v[2] = t[2];
-    }
-    char b[64]; unsigned n = 0;
-    n = num_put(b, n, v[0]); b[n++] = ' '; n = num_put(b, n, v[1]); b[n++] = ' '; n = num_put(b, n, v[2]);
-    n = put_str(b, n, " topleft\n"); b[n] = 0;
-    put_file(AAP_FULL_VIDEO, b);
-    n = put_str(b, 0, "0 0 "); n = num_put(b, n, 800 - v[0]); b[n++] = ' '; n = num_put(b, n, 480 - v[1]);
-    n = put_str(b, n, " 0 0 1280 480\n"); b[n] = 0;
-    put_file(AAP_FULL_GEOM, b);
-}
-static void screen_mode_next() {
-    static const char* const kFile[MODE_COUNT] = {0, AAP_CENTER_ON, AAP_ZOOM_ON, AAP_RIGHT_ON, AAP_WIDE_ON, AAP_FULL_ON};
-    int old = screen_mode(), m = (old + 1) % MODE_COUNT;
-    unlink(AAP_CENTER_ON); unlink(AAP_ZOOM_ON); unlink(AAP_RIGHT_ON); unlink(AAP_WIDE_ON); unlink(AAP_FULL_ON);
-    if (m) { int f = open(kFile[m], O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }
-    if ((old == MODE_FULL) != (m == MODE_FULL)) {
-        full_files(m == MODE_FULL);
-        if (g_aa_busy && g_aa_busy() && g_aa_input) { g_aa_input(CICAA_IN_BYEBYE, 0, 0); alog("Full screen changed: new session"); }
-    }
-}
 static void geom_load(short* g) {
-    static const short def[MODE_COUNT][8] = {AAP_GEOM_NORMAL, AAP_GEOM_CENTRED, AAP_GEOM_LEFT, AAP_GEOM_RIGHT, AAP_GEOM_STRETCHED, AAP_GEOM_FULL};
-    int m = screen_mode();
-    for (int i = 0; i < 8; ++i) g[i] = def[m][i];
-    /* Full screen: full_geom.txt; otherwise geom.txt (optional, e.g. with video.txt on an E60)
-       replaces the built-in geometry */
-    int f = open(m == MODE_FULL ? AAP_FULL_GEOM : AAP_GEOM_TXT, 0);
+    static const short def[8] = AAP_GEOM_NORMAL;
+    for (int i = 0; i < 8; ++i) g[i] = def[i];
+    /* geom.txt (optional, e.g. with video.txt on an E60) replaces the built-in geometry */
+    int f = open(AAP_GEOM_TXT, 0);
     if (f < 0) return;
     char b[80]; int n = read(f, b, sizeof b - 1); close(f);
     if (n <= 0) return;
@@ -1579,33 +1515,31 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
     status_line(app);                  /* Disconnect shown */
     return true;
 }
-/* The one status line of the page: "Screen: Normal | BT Audio" (+ " | Auto", " | Logs ON").
+/* The one status line of the page: "BT Audio" (+ " | Auto", " | Logs ON").
  * Refreshed when the page opens (also via a programmed
  * favourite button), on Connect and after every button press. It also re-reads the
  * audio mode for the next display start. */
 static void status_line(bmw::PluginApp* app) {
-    static const char* const kMode[MODE_COUNT] = {"Normal", "Centred", "Left", "Right", "Stretched", "Full screen"};
     g_dra_mode = file_exists(AAP_AAUDIO_ON);
     g_iba_keep_audio = 0;               /* IBA C4 always released: AA media plays on the music DSP */
-    static const char* const kBtnText[] = {"Connect", "Disconnect", "Zoom Mode", "Switch Audio", "Logging", "Autoconnect"};
+    static const char* const kBtnText[] = {"Connect", "Disconnect", "Switch Audio", "Logging", "Autoconnect"};
+    static const int kBtnModel[] = {MODEL_BTN_FIRST, MODEL_BTN_FIRST + 1, MODEL_BTN_FIRST + 3, MODEL_BTN_FIRST + 4, MODEL_BTN_FIRST + 5};
     /* Toggle buttons show their state in the label ("Logging: ON"): no need to read the
        status line to know what a press will change. */
-    const char* state[sizeof kBtnText / sizeof kBtnText[0]] = {0, 0, tr(kMode[screen_mode()]), g_dra_mode ? "AA" : "BT",
+    const char* state[sizeof kBtnText / sizeof kBtnText[0]] = {0, 0, g_dra_mode ? "AA" : "BT",
                                                                g_logs ? "ON" : "OFF", file_exists(AAP_AUTO_ON) ? "ON" : "OFF"};
     for (unsigned i = 0; i < sizeof kBtnText / sizeof kBtnText[0]; ++i) {
-        if (!state[i]) { ui(app, MODEL_BTN_FIRST + i, kBtnText[i]); continue; }
+        if (!state[i]) { ui(app, kBtnModel[i], kBtnText[i]); continue; }
         char l[96]; unsigned k = put_str(l, 0, tr(kBtnText[i]));
         k = put_str(l, k, ": "); k = put_str(l, k, state[i]); l[k] = 0;
-        ui(app, MODEL_BTN_FIRST + i, l);
+        ui(app, kBtnModel[i], l);
     }
     {   /* Disconnect only while AA is connected. RHMI component property 3 = visible. */
         UiGuard g;
         bmw::Parcel visible(g_aa_polling != 0);
         app->setProperty(BTN_DISCONNECT, 3, visible);
     }
-    char b[128]; unsigned n = put_str(b, 0, tr("Screen: "));
-    n = put_str(b, n, tr(kMode[screen_mode()]));
-    n = put_str(b, n, tr(g_dra_mode ? " | AA Audio" : " | BT Audio"));
+    char b[128]; unsigned n = put_str(b, 0, tr(g_dra_mode ? "AA Audio" : "BT Audio"));
     if (file_exists(AAP_AUTO_ON)) n = put_str(b, n, tr(" | Auto"));
     if (g_logs) n = put_str(b, n, tr(" | Logs ON"));
     b[n] = 0;
@@ -1636,11 +1570,6 @@ static bool onSwitchAudio(void* obj, const bmw::Parcel& p) {
     else { int f = open(AAP_AAUDIO_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }
     status_line(static_cast<bmw::PluginApp*>(obj));
     return onDisconnect(obj, p);
-}
-static bool onZoom(void* obj, const bmw::Parcel&) {
-    screen_mode_next();
-    status_line(static_cast<bmw::PluginApp*>(obj));
-    return true;
 }
 /* Autoconnect on/off (autoconnect.on, default off). */
 static bool onAuto(void* obj, const bmw::Parcel&) {
@@ -1977,7 +1906,6 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
     g_logs = file_exists(AAP_LOGS_ON); aal1_logs = g_logs;
     add(app, ACTION_CONNECT, &onConnect);
     add(app, ACTION_DISCONNECT, &onDisconnectButton);
-    add(app, ACTION_ZOOM, &onZoom);
     add(app, ACTION_AUDIO, &onSwitchAudio);
     add(app, ACTION_LOGS, &onLogs);
     add(app, ACTION_AUTO, &onAuto);
@@ -1991,7 +1919,7 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
     g_app = app;
     auto_runtime_init();
     iba_capture_pu();     /* HMI ProcUnit of the loading thread, for native calls */
-    full_files(screen_mode() == MODE_FULL);          /* Full screen files match the stored mode */
+    unlink(AAP_DIR "/full_video.txt"); unlink(AAP_DIR "/full_geom.txt");   /* leftovers of the old screen modes */
     if (!g_aux_mtx_ok) g_aux_mtx_ok = pthread_mutex_init(g_aux_mtx, 0) == 0;
     g_aux_stop = 0;
     if (!g_aux_tid_ok) g_aux_tid_ok = pthread_create(&g_aux_tid, 0, &aux_thread, 0) == 0;   /* microphone route, autoconnect */

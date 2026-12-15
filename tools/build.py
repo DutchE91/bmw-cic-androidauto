@@ -337,8 +337,6 @@ def main():
     ap.add_argument('--hd', action='store_true', help='C1A only: reserve a second decoder bank and request 720p')
     args = ap.parse_args()
     HD = args.hd
-    if HD and os.environ.get('CIC_CPR') == '1':
-        raise SystemExit('720p requires our DSP decoder')
     out = Path(args.out)
     b = out / 'build'
     b.mkdir(parents=True, exist_ok=True)
@@ -369,15 +367,6 @@ def main():
         print(f'  {name:14s} {path.stat().st_size:8d} bytes')
     for name in ('AAPlugin.xml', 'AAPlugin.manifest'):
         shutil.copyfile(SRC / 'plugin' / name, pay / name)
-    # CPR route: the CarPlay port's DSP decoder (third_party/cpl, with its author's permission).
-    # Opt-in (CIC_CPR=1): car 2026-12-13 its blob is built for CarPlay's High/CABAC stream and
-    # rejects AA's Baseline/CAVLC PPS (libavc 0x204, every slice 0x6, black). Default: our libavc.
-    cpl = ROOT / 'third_party' / 'cpl'
-    if os.environ.get('CIC_CPR') == '1' and (cpl / 'dspload').exists():
-        (pay / 'cpldsp').mkdir()
-        for name in ('dspload', 'h264blob.bin', 'h264blob_2363004.bin', 'README.md'):
-            shutil.copyfile(cpl / name, pay / 'cpldsp' / name)
-        print('  cpldsp/        CarPlay port DSP blob + dspload (CPR route)')
     script = (ROOT / 'installer/copie_scr.plain.sh').read_text().replace('@VERSION@', ver)
     script = script.replace('\r\n', '\n').encode()
     (usb / 'copie_scr.sh').write_bytes(transform(script))

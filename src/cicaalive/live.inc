@@ -270,7 +270,7 @@ static void perf_log(void)
 /* one DSP session with format g_fmt. 0 normal end, 1 error, 2 audio format refused (try next) */
 static int live_once(ring_hdr *r, uint32_t vlead)
 {
-    uint32_t cfg_gen = 0; int have_hdr = 0, waiting_idr = 1, rc = 0, prefilled = 0, dbg_low = 0, fc_skip = 0, vid_only = 0, cpr_prefix = 0;
+    uint32_t cfg_gen = 0; int have_hdr = 0, waiting_idr = 1, rc = 0, prefilled = 0, dbg_low = 0, fc_skip = 0, vid_only = 0;
     uint64_t alead = 300000u, last_idr_req = 0, last_stat = 0; unsigned long frames = 0, bytes = 0, skipped = 0;
     unsigned char *rbuf = (unsigned char *)(r + 1);
     pid_t parent = getppid();
@@ -335,11 +335,6 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             uint8_t cfg[RING_CFGMAX]; uint32_t n = r->cfg_len, g = r->cfg_gen;
             if (n <= RING_CFGMAX) {
                 memcpy(cfg, r->cfg, n); cfg_gen = g;
-                if (cpr.on) {   /* the port's decoder takes only a PPS with the High tail */
-                    static uint8_t fx[RING_CFGMAX + 64]; uint32_t m = cpr_avcc_fix(cfg, n, fx, sizeof fx);
-                    if (m && m <= RING_CFGMAX) { lg("CPR avcC %u -> %u bytes (PPS extended)", (unsigned)n, (unsigned)m); memcpy(cfg, fx, m); n = m; }
-                    else lg("CPR avcC %u bytes kept (not extendable)", (unsigned)n);
-                }
                 if (send_header(cfg, n, r->width ? r->width : 800, r->height ? r->height : 480) || pkt_flush()) { rc = 1; break; }
                 fc_first = (uint32_t)g_fc_sent; fc.have = 0;
                 have_hdr = 1; waiting_idr = 1;
@@ -367,7 +362,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (waiting_idr && now - last_idr_req > 3000000u) { r->want_idr = 1; last_idr_req = now; }
             /* the DSP sends each picture while it decodes the next one (aargb pipeline): when
                the phone pauses (still screen), a config SEI makes it send the last one now */
-            if (g_vid_last_us && !g_vid_nudged && now > g_vid_last_us && now - g_vid_last_us > g_vid_gap_us + 2000u && cm.ready && cm.sei_n && !cpr.on) {
+            if (g_vid_last_us && !g_vid_nudged && now > g_vid_last_us && now - g_vid_last_us > g_vid_gap_us + 2000u && cm.ready && cm.sei_n) {
                 g_vid_nudged = 1;
                 if (video_data(cm.sei, cm.sei_n) || pkt_flush()) { rc = 1; break; }
             }
@@ -420,13 +415,9 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (frames == 0) { if (prop(121, 3, 0) || prop(9, 0, 0x8fa5) || prop(14, 0, 0)) { rc = 1; break; } }
             else if (g_vmode == 1 && g_clk) { if (prop(121, 3, 0)) { rc = 1; break; } }          /* free-run: no PTS */
             else if (prop(121, 3, 0) || prop(14, 0, g_vmode == 2 && g_clk ? 0xffffffffu : pts)) { rc = 1; break; }
-            if (cm.ready && cm.sei_n && (h.idr || (!cpr.on && now - cm_sei_us > 2000000u))) {   /* CPR: before every IDR only */   /* step B config: every IDR, else every 2 s */
+            if (cm.ready && cm.sei_n && (h.idr || now - cm_sei_us > 2000000u)) {   /* step B config: every IDR, else every 2 s */
                 cm_sei_us = now;
-                /* CPR: SEI + SPS + PPS go in the same buffer as the IDR (car 2026-12-13: as a
-                   buffer of their own the PPS was last in it -> libavc 0x204 "insufficient
-                   data"); sent together below */
-                if (cpr.on) cpr_prefix = 1;
-                else if (video_data(cm.sei, cm.sei_n)) { rc = 1; break; }
+                if (video_data(cm.sei, cm.sei_n)) { rc = 1; break; }
             }
             if (g_flowctl && frames) {     /* libavc route: keep the DSP queue short */
                 uint64_t w0 = now_us(); int inf, waited = 0;
@@ -443,7 +434,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                             /* libavc route: no BMW "shown" messages to drain on. Skip to a
                                fresh IDR now and ask for it at once (this frame still goes). */
                             fc.base_sent = g_fc_sent; /* recover from a failed AU without repeated timeouts */
-                            if (!cpr.on && cm.si[3].vaddr)
+                            if (cm.si[3].vaddr)
                                 fc.base_pics = ((volatile uint32_t *)cm.si[3].vaddr)[23];
                             if (!h.idr && (!last_idr_req || now_us() - last_idr_req >= IDR_RETRY_US)) {
                                 fc_skip = 1; r->want_idr = 1; last_idr_req = now_us();
@@ -457,7 +448,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                     if (g_fc_waits % 500u == 1u) lg("FLOWCTL waits %lu max %lu ms catchups %lu", g_fc_waits, g_fc_wait_max_us / 1000u, g_fc_catchups);
                 }
             }
-            if (cm.ready && cm.avc && !cpr.on) {
+            if (cm.ready && cm.avc) {
                 /* Preserve picture boundaries across the CIC's bare-NAL callbacks.
                    Include the monotonic arrival stamp only when logging. */
                 const unsigned char *p = rbuf + rp + sizeof h;
@@ -477,18 +468,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                     if (video_data(marker, cm_sei_nal(marker, text, 20))) { rc = 1; break; }
                 }
             }
-            if (cpr_prefix) {
-                static unsigned char combo[512 * 1024];
-                cpr_prefix = 0;
-                if (cm.sei_n + h.len <= sizeof combo) {
-                    memcpy(combo, cm.sei, cm.sei_n); memcpy(combo + cm.sei_n, rbuf + rp + sizeof h, h.len);
-                    if (video_data(combo, cm.sei_n + h.len) || pkt_flush()) { rc = 1; break; }
-                    goto sent;
-                }
-                if (video_data(cm.sei, cm.sei_n)) { rc = 1; break; }
-            }
             if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
-sent:
             g_fc_sent++;
             if (waiting_idr) lg("FIRST IDR sent len=%u", (unsigned)h.len);
             if (g_vonly && !g_vonly_idr_us) {

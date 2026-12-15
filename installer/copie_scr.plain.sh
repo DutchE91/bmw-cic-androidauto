@@ -113,11 +113,11 @@ fi
 # video.txt, driver.txt, gps.txt, any letter case).
 # File on the stick -> installed; not on the stick (or first word "default") -> the
 # copy on the CIC is removed and the built-in default applies.
-# geom.txt overrides the built-in geometry (Zoom Mode button) when present.
+# geom.txt overrides the built-in geometry when present.
 # Settings are read at each AA start: they never trigger a reboot.
 # voice_out.txt is obsolete (voice route fixed in the code: FABNavi + 0x58, mic 0x2E).
 [ -f "$DIR/voice_out.txt" ] && { rm -f "$DIR/voice_out.txt"; echo "SETTING_REMOVED voice_out.txt (obsolete)"; }
-for N in geom keymap vlead_ms video driver gps fullscreen; do
+for N in geom keymap vlead_ms video driver gps; do
  typeset -u U=$N
  F=
  for S in "$USB/$N.txt" "$USB/$N.TXT" "$USB/$U.TXT"; do
@@ -142,6 +142,8 @@ for N in dspl2 fastswitch; do
   [ -f "$DIR/$N.on" ] && { rm -f "$DIR/$N.on"; echo "SWITCH_OFF $N.on"; }
  fi
 done
+rm -f "$DIR/zoom.on" "$DIR/center.on" "$DIR/wide.on" "$DIR/right.on" "$DIR/full.on" "$DIR/fullscreen.txt" \
+      "$DIR/full_video.txt" "$DIR/full_geom.txt"   # screen modes removed: AA is always full screen on L1
 for N in geomzoom geomwide; do
  [ -f "$DIR/$N.txt" ] && { rm -f "$DIR/$N.txt"; echo "SETTING_REMOVED $N.txt (geometry is built in)"; }
 done
@@ -172,31 +174,9 @@ dump() {   # dump SRC NAME PCT LABEL: copy to the stick once, keep an existing c
  flush
 }
 # Step B DSP block (inert until cicaalive sends its config SEI at each AA session).
-# CPR route (AAP/cpldsp/ on the stick): the CarPlay port's DSP decoder blob, linked by its own
-# dspload (blob path /mnt/hbdebug/aap/h264blob.bin); cicaalive then speaks its host-block
-# contract (cpr.inc). Otherwise our aargb block.
-CPLD="$PAY/cpldsp"; CV=/tmp/aap_cpldspload; DSPP=
-if [ -f "$CPLD/dspload" ] && cp "$CPLD/dspload" "$CV" && chmod 755 "$CV"; then
- # The stock path may be linked (RAM) to the image in use (ours or an older one): their dspload
- # only knows the stock image and its own blob record, so unlink first (car run 10: it saw our
- # aargb image, "unknown DSP image size 2896756", and picked the C13 blob).
- "$V" off
- SB="$CPLD/h264blob.bin"
- "$CV" image 2363004 && SB="$CPLD/h264blob_2363004.bin"
- echo "CPR_BLOB_FILE $SB"
- if [ -f "$SB" ] && "$CV" blob "$SB"; then
-  inst "$SB" "$DIR/h264blob.bin" 644 || rm -f "$DIR/h264blob.bin"
-  "$CV" patch /tmp/aap_dsp.bin; RC=$?
-  # their image keeps the BMW size limits (720 px, 46 MBs): AA is 800 wide -> our word patches
-  [ "$RC" = 0 ] && { "$V" words /tmp/aap_dsp.bin || RC=7; }
-  if [ "$RC" = 0 ]; then DSPP=cpr; : > "$DIR/cpr.on"; echo "CPR_DSP_PATCHED"
-  # The user wants the CarPlay port's decoder: no silent fallback to libavc (it hid rc 7 for
-  # two days). Stop with an error on the splash; nothing of the DSP side changes.
-  else echo "CPR_DSP_PATCH_FAILED rc=$RC: STOPPED (no fallback to libavc)"; prog "ERR CPR DSP PATCH FAILED RC $RC"; flush; exit 87; fi
- else echo "CPR_BLOB_BAD: STOPPED (no fallback to libavc)"; prog "ERR CPR BLOB REFUSED"; flush; exit 87; fi
-else rm -f "$DIR/cpr.on" "$DIR/h264blob.bin"; fi
+rm -f "$DIR/cpr.on" "$DIR/h264blob.bin"   # leftovers of the old CPR route
 AARGB=; [ -f "$PAY/aargb.bin" ] && AARGB="$PAY/aargb.bin"
-if [ -z "$DSPP" ] && ! "$V" patch /tmp/aap_dsp.bin $AARGB; then
+if ! "$V" patch /tmp/aap_dsp.bin $AARGB; then
  echo DSP_PATCH_FAILED_UNKNOWN_DSP_IMAGE
  prog "46 COPYING DSP IMAGE TO USB"
  dump /mnt/EFS_RO/DSP/DM642/dvd_dm642.bin dvd_dm642.bin 46 "COPYING DSP IMAGE"
