@@ -16,6 +16,8 @@ Result: out/usb/  -> copy its content to the root of a FAT32 USB stick:
 """
 import argparse
 import json
+import re
+import struct
 import os
 import shutil
 import subprocess
@@ -330,6 +332,56 @@ def build_plugin(t, b):
 
 HD = False
 
+def fnv1a(data):
+    h = 2166136261
+    for c in data:
+        h = ((h ^ c) * 16777619) & 0xffffffff
+    return h
+
+
+def git_bash():
+    """bash of Git for Windows (plain "bash" may be WSL's); elsewhere bash."""
+    if os.name != 'nt':
+        return 'bash'
+    g = shutil.which('git')
+    for c in ([Path(g).resolve().parent.parent / 'bin' / 'bash.exe'] if g else []) + [Path('C:/Program Files/Git/bin/bash.exe')]:
+        if c.exists():
+            return str(c)
+    raise SystemExit('Git for Windows bash not found (needed for src/c64avc/scripts/dsp_build.sh)')
+
+
+def c64avc_blob(b, image):
+    """src/c64avc's DSP blob for one DSP image (scripts/dsp_build.sh, TI cgt in C6X_ROOT), in the file format the
+    port's dspload reads: "AAPB" header (5 LE words: magic, format 1, load address, length, FNV-1a of the data)."""
+    root = Path(os.environ.get('C6X_ROOT', Path.home() / 'Downloads/c6000_7.4.24'))
+    if not (root / 'bin' / exe('cl6x')).exists():
+        raise SystemExit(f'TI C6000 code generation tools not found in {root} (set C6X_ROOT)')
+    dsp = ROOT / 'src' / 'c64avc'
+    out = b / 'c64avc'
+    shim = b / 'pyshim'
+    shim.mkdir(parents=True, exist_ok=True)
+    (shim / 'python3').write_text('#!/bin/sh\nexec "%s" "$@"\n' % Path(sys.executable).as_posix())
+    env = dict(os.environ, BUILD=out.as_posix(), IMAGE=image, TI_CGT=root.as_posix())
+    env['PATH'] = str(shim) + os.pathsep + env.get('PATH', '')
+    r = subprocess.run([git_bash(), '-c', 'PATH="$(cygpath -u "$0" 2>/dev/null || echo "$0"):$PATH"; chmod +x "$0/python3"; exec bash "$1"',
+                        shim.as_posix(), (dsp / 'scripts' / 'dsp_build.sh').as_posix()],
+                       cwd=dsp, env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout[-4000:], r.stderr[-4000:])
+        raise SystemExit(f'c64avc DSP blob build failed (image {image})')
+    d = out / ('dsp-c64avc' if image == '2356132' else f'dsp-{image}-c64avc')
+    data = (d / 'blob.bin').read_bytes()
+    w = lambda off: struct.unpack_from('<I', data, off)[0]
+    if len(data) < 0x24 or len(data) % 4 or w(0) != 0x42435641:
+        raise SystemExit(f'{d}/blob.bin: no AVCB blob header')
+    addr = w(0x1c) - len(data)
+    m = re.search(r'ENTRY POINT SYMBOL: "_blob_header"\s+address: ([0-9a-fA-F]+)', (d / 'blob.map').read_text())
+    if not m or int(m[1], 16) != addr:
+        raise SystemExit(f'{d}/blob.bin: load address 0x{addr:08x} does not match blob.map')
+    info = f'0x{addr:08x} {len(data)} bytes fnv 0x{fnv1a(data):08x}'
+    return struct.pack('<5I', 0x42504141, 1, addr, len(data), fnv1a(data)) + data, info
+
+
 def main():
     global HD
     ap = argparse.ArgumentParser()
@@ -337,6 +389,8 @@ def main():
     ap.add_argument('--hd', action='store_true', help='C1A only: reserve a second decoder bank and request 720p')
     args = ap.parse_args()
     HD = args.hd
+    if HD:
+        raise SystemExit('--hd: c64avc decodes up to 576 lines (720p not supported yet)')
     out = Path(args.out)
     b = out / 'build'
     b.mkdir(parents=True, exist_ok=True)
@@ -367,6 +421,14 @@ def main():
         print(f'  {name:14s} {path.stat().st_size:8d} bytes')
     for name in ('AAPlugin.xml', 'AAPlugin.manifest'):
         shutil.copyfile(SRC / 'plugin' / name, pay / name)
+    # The DSP decoder: src/c64avc (the CarPlay port's c64avc + our CAVLC), linked into the DVD DSP image by the
+    # port's dspload (third_party/cpl/dspload) at install time.
+    (pay / 'cpldsp').mkdir()
+    shutil.copyfile(ROOT / 'third_party' / 'cpl' / 'dspload', pay / 'cpldsp' / 'dspload')
+    for img, name in (('2356132', 'h264blob.bin'), ('2363004', 'h264blob_2363004.bin')):
+        data, info = c64avc_blob(b, img)
+        (pay / 'cpldsp' / name).write_bytes(data)
+        print(f'  cpldsp/{name:22s} {info}')
     script = (ROOT / 'installer/copie_scr.plain.sh').read_text().replace('@VERSION@', ver)
     script = script.replace('\r\n', '\n').encode()
     (usb / 'copie_scr.sh').write_bytes(transform(script))

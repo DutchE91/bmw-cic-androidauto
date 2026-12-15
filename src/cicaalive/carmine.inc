@@ -56,6 +56,7 @@ static struct {
 
 static uint64_t cm_sei_us;          /* last config SEI sent */
 
+#include "cpr.inc"
 
 /* DSP A/V clock from the status block (version 3, words 32..39; docs/CLOCK_BLOCK.md).
  * Step 1: measure and log only, the PTS are not changed. Each snapshot pairs the host time
@@ -161,7 +162,8 @@ static int cm_inflight(unsigned long sent)
     long d;
     if (!cm.ready || !cm.avc || !cm.si[3].vaddr) return -1;
     stv = (volatile uint32_t *)cm.si[3].vaddr;
-    {
+    if (cpr.on) { if (cpr_decoded(&calls)) { fc.have = 0; return -1; } }
+    else {
         if (stv[0] != 0x53524141u || stv[4] != cm.session || (int32_t)stv[20] < 2) { fc.have = 0; return -1; }
         calls = stv[23];
         if (stv[1] >= 4 && (!fc.have || fc.session != cm.session)) {
@@ -188,6 +190,22 @@ static void *cm_thread(void *u)
     while (!cm.quit) {
         uint32_t seq, stamp;
         usleep(1000); t++;
+        if (cpr.on) {   /* c64avc: its mailbox -> the status block the plugin's flip thread follows (aargb layout) */
+            int b = cpr_poll();
+            if (b >= 0) {
+                stv[4] = cm.session; stv[22] = (uint32_t)CM_W << 16 | CM_H; stv[3] = (uint32_t)b;
+                stv[2] = ++last_seq; stv[0] = 0x53524141u;
+                if (!have_pic) { have_pic = 1; lg("CARMINE first picture from c64avc (buffer %d)", b); }
+                cm.flips++;
+            }
+            if (now_us() - report >= 5000000u) {
+                uint32_t dec = 0;
+                cpr_decoded(&dec);
+                lg("L1 perf c64avc decoded=%u flips=%lu stale=%lu jumps=%lu", (unsigned)dec, cm.flips, cpr.stale, cpr.jumps);
+                report = now_us();
+            }
+            continue;
+        }
         if (stv[0] != 0x53524141u || stv[4] != cm.session) continue;
         ck_poll(stv);
         if (stv[4] != seen_session) {
@@ -330,7 +348,8 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         tried = 1;
         cm.on = 1;
         cm.avc = 1;
-        lg("CARMINE step B on, libavc on the DSP");
+        cpr.on = 1;   /* c64avc (src/c64avc) is the DSP decoder; aargb's libavc branches stay for reference */
+        lg("CARMINE step B on, c64avc on the DSP (CPR mailbox contract)");
         g_libavc_route = 1;
         if (cm_init()) { lg("CARMINE init failed: no picture"); cm.on = 0; return; }
         memset(cm.si[3].vaddr, 0, 256);   /* status block: 40 words */
@@ -348,7 +367,10 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
     if (ck.n) ck_window_log("session end");
     memset(&ck, 0, sizeof ck);             /* clock tracker: new session */
     cm.session = (uint32_t)now_us() | 1u;
-    {   /* config SEI ("AAB1" 12 x " %08x"), with avc also the SPS/PPS SEI */
+    if (cpr.on) {
+        cm.sei_n = cpr_session(cm.sei, sizeof cm.sei, avcc, avcc_n);
+        if (!cm.sei_n) lg("CPR session failed: no picture");
+    } else {   /* config SEI ("AAB1" 12 x " %08x"), with avc also the SPS/PPS SEI */
         char txt2[300], sps[300];
         uint32_t v[12], k, n2 = cm.avc ? cm_sps_pps_txt(sps, sizeof sps, avcc, avcc_n) : 0;
         if (cm.avc && !n2) lg("CARMINE SPS/PPS do not fit the SEI (avcC %u bytes): BMW decoder", (unsigned)avcc_n);
