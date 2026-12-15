@@ -523,37 +523,9 @@ static unsigned iba_handle() {
     unsigned h = ((((Role)iba_a(0x08d6ebbcUL))() & 0xffffU) << 4) | 0xf000U;
     return (h + (g_iba_sequence++ & 15U)) & 0xffffU;
 }
-static int iba_idle_sink() {
-    typedef int (*Get)(void*, int*); int source = -1;
-    if (!iba_before("read current video source")) return 0;
-    typedef int (*ValidSource)(void*);
-    if (!((ValidSource)iba_a(0x08d1ae64UL))(iba_off(g_iba_sink, 0xc80))) return 0;
-    int rc = ((Get)iba_a(0x08ce4890UL))(iba_off(g_iba_sink, 0xc80), &source);
-    alog_val("current source", source);
-    int own = g_iba.result[IBA_CONNECT] == 1;
-    if (!rc || (source != 0 && !(own && source == 8))) { iba_ui(g_app, "Video screen busy with another source"); return 0; }
-    typedef int (*Valid)(void*);
-    typedef int (*Table)(void*, int, int*);
-    void* table = iba_off(g_iba_vcm, 0x7f8);
-    if (!((Valid)iba_a(0x08d1ae64UL))(table)) return 0;
-    int connected = -1;
-    if (!((Table)iba_a(0x08ce160cUL))(table, 1, &connected) || connected != (own ? 8 : 0)) {
-        /* car: connect ACK but table stays 0 until video starts; only that case continues */
-        if (!(own && connected == 0 && source == 0)) { iba_ui(g_app, "Unexpected video table"); return 0; }
-    }
-    if (!own) g_iba_previous_source = source;
-    return 1;
-}
 static int iba_rect_valid(unsigned offset) {
     typedef int (*Valid)(void*);
     return ((Valid)iba_a(0x08d1ae64UL))(iba_off(g_iba_sink, offset)) != 0;
-}
-static int iba_snapshot_rect() {
-    if (!iba_before("snapshot rectangles")) return 0;
-    if (!iba_rect_valid(0xb78) || !iba_rect_valid(0xbfc)) return 0;
-    for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j)
-        g_iba_rect[i][j] = ((short*)iba_off(g_iba_sink, (i ? 0xbfc : 0xb78) + 124))[j];
-    return 1;
 }
 static int g_dsp_pid = 0;
 static int g_dsp_attempted = 0;
@@ -877,13 +849,15 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
     if (stopping) g_iba.stopping = 1;
     IbaOp op = g_iba.next();
     if (g_iba.stopping && (op == IBA_DISCONNECT || op == IBA_RELEASE || op == IBA_DONE) && !iba_restore_sink(app)) return;
-    if (op >= IBA_WAIT) return;
-    if (op == IBA_AUDIO) {
-        if (!file_exists(AAP_LIVE)) { iba_ui(app, "cicaalive missing (reinstall)"); return; }
-        if (!iba_idle_sink()) return;
-        if (!iba_snapshot_rect()) return;
+    /* Stop (as the CarPlay port): screen back to the HMI first, then cicaalive reaped. No IBA connection of ours is
+       left to release (audio C4 and video 8->1 are gone). */
+    if (g_iba.stopping) {
+        if (g_iba_layer) { menu_restore(); g_iba_layer = 0; }
+        if (!live_reap()) return;
     }
+    if (op >= IBA_WAIT) return;
     if (op == IBA_SHOW) {
+        if (!file_exists(AAP_LIVE)) { iba_ui(app, "cicaalive missing (reinstall)"); return; }
         if (!live_prepare(app)) return;
         if (!iba_before("show (L1)")) return;
         typedef void* (*Draw)(); void* draw = ((Draw)iba_a(0x08ae34e4UL))();
@@ -901,20 +875,6 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
         menu_hide_for_video();
         return;
     }
-    if (g_iba.stopping && g_iba_layer) {   /* screen back to the HMI first */
-        menu_restore();
-        g_iba_layer = 0;
-    }
-    if (g_iba.stopping && !live_reap()) return;
-    if (!iba_before(kIbaNames[op])) return;
-    unsigned h = iba_handle();
-    if (!g_iba.issue(op, h, mono_ms())) return;
-    int rc = 0;
-    typedef int (*Connection)(void*, unsigned short, unsigned short);
-    if (op == IBA_AUDIO) rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), (unsigned short)h, 0xc4);
-    else if (op == IBA_RELEASE) rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), (unsigned short)h, 0xc4);
-    alog_val(kIbaNames[op], rc);
-    if (!rc) g_iba.ack(op, h, 0);
 }
 static void iba_restart() {
     if (g_dsp_pid || g_iba_layer || g_iba_source_changed || g_iba_restore_failed || g_iba_suspended) return;
