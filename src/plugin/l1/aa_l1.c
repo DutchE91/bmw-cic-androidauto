@@ -121,6 +121,7 @@ static int bars_read(void)
 static struct l1_surface g_s[L1_NSURF];
 static int g_started;                 /* 1 ok, -1 failed for good */
 static pthread_t g_th;
+static volatile unsigned long g_flips;   /* pictures flipped onto L1 (flip thread) */
 
 /* AAP_ST_SHM: "AAST off session" (hex) */
 static int st_read(uint32_t *off, uint32_t *session)
@@ -200,6 +201,7 @@ static void *flip_main(void *u)
         last_seq = seq;
         if (rc != 0 && rc != L1_FLIP_TAKE_FAILED)
             LOGW(TAG, "l1_flip(%u) rc %d", (unsigned)buf, rc);
+        g_flips++;
         if (!flips++)
             LOGI(TAG, "first picture flipped (buffer %u, seq %u)", (unsigned)buf, (unsigned)seq);
         else if (!(flips % 3000u))
@@ -266,6 +268,11 @@ void aal1_tick(void)
 {
     if (g_started > 0)
         l1_tick();
+}
+
+unsigned long aal1_flips(void)
+{
+    return g_flips;
 }
 
 unsigned long aal1_hmi_shows(void)

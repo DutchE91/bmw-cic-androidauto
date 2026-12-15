@@ -191,6 +191,10 @@ static void *cm_thread(void *u)
         uint32_t seq, stamp;
         usleep(1000); t++;
         if (cpr.on && !report) report = now_us();
+        if (cpr.on) {
+            static uint32_t cv[40];
+            if (!cpr_clock(cv)) ck_poll(cv);   /* the DSP clock (clkpub): same tracker as aargb's block */
+        }
         if (cpr.on) {   /* c64avc: its mailbox -> the status block the plugin's flip thread follows (aargb layout) */
             int b = cpr_poll();
             if (b >= 0) {
@@ -288,13 +292,15 @@ static int cm_l1_read(void)
     return 0;
 }
 
+/* One write(), no rename: /dev/shmem has no rename (car 2026-12-15: aap.st never appeared, the plugin never
+ * flipped, black). A reader that catches it half written fails its sscanf and reads again 50 ms later. */
 static void cm_st_publish(void)
 {
-    FILE *f = fopen(AAP_ST_SHM ".tmp", "w");
-    if (!f) { lg("CARMINE " AAP_ST_SHM " not written"); return; }
-    fprintf(f, "AAST %x %x\n", (unsigned)cm.off[3], (unsigned)cm.session);
-    fclose(f);
-    rename(AAP_ST_SHM ".tmp", AAP_ST_SHM);
+    char b[48];
+    int n = sprintf(b, "AAST %x %x\n", (unsigned)cm.off[3], (unsigned)cm.session);
+    int f = open(AAP_ST_SHM, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0 || write(f, b, (size_t)n) != n) lg("CARMINE " AAP_ST_SHM " not written (errno %d)", errno);
+    if (f >= 0) close(f);
 }
 
 static int cm_init(void)

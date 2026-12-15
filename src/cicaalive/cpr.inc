@@ -96,6 +96,11 @@ static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *av
     h[4] = CPR_FMT_UYVY; h[5] = CM_W; h[6] = CM_H; h[7] = cm.stride;
     h[8] = b[0]; h[9] = b[1]; h[14] = b[2];
     h[10] = 0; h[11] = cpr.session; h[12] = 0; h[13] = 0;
+    /* clock control (+0x080, src/c64avc/shim/clkpub.h): the DSP publishes its A/V clock at +0x0a0 every 20 ms */
+    h[0x80 / 4 + 3] = 0;
+    for (i = 0xa0 / 4; i < 0xe0 / 4; i++) h[i] = 0;
+    h[0x80 / 4 + 0] = 0x48435043u; h[0x80 / 4 + 1] = 1; h[0x80 / 4 + 2] = cpr.session; h[0x80 / 4 + 4] = 20;
+    h[0x80 / 4 + 3] = 1;
     h[3] = 1;
     lg("CPR host block: version %u cfg_seq %u session %08X fmt 0x%x %ux%u stride %u buf_bus %08x %08x %08x, mailbox bus %08X",
        CPR_VERSION, (unsigned)cpr.cfg_seq, (unsigned)cpr.session, CPR_FMT_UYVY, CM_W, CM_H, (unsigned)cm.stride,
@@ -138,11 +143,29 @@ static int cpr_poll(void)
     return (int)(buf < cm.nbuf ? buf : 0);
 }
 
+/* clkpub's clock block (+0x0a0, seqlock) as the words 32..39 of an aargb status block, for ck_poll:
+ * 32/39 seq, 33 ref (45 kHz, -1 = not started), 35 mode (a change = rebase), 36 DSP tick, 37 valid, 38 rebases.
+ * 0: a new consistent snapshot in v. */
+static int cpr_clock(uint32_t v[40])
+{
+    volatile uint32_t *k;
+    uint32_t s1, s2;
+    if (!cpr.mbx) return -1;
+    k = cpr.mbx + 0xa0 / 4;
+    s1 = k[1];
+    if (k[0] != 0x44435043u || (s1 & 1u) || k[14] != cpr.session) return -1;
+    v[33] = k[5]; v[35] = k[6]; v[36] = k[2]; v[38] = k[13];
+    s2 = k[1];
+    if (s1 != s2) return -1;
+    v[1] = 3; v[32] = v[39] = s1; v[34] = 0; v[37] = 1;
+    return 0;
+}
+
 /* pictures the DSP skipped in this session (block +0x74) */
 static uint32_t cpr_skipped(void)
 {
     volatile uint32_t *d = cpr.mbx ? cpr.mbx + 16 : 0;
-    return d && d[0] == CPR_DSP_MAGIC && d[10] == cpr.session ? d[29] : 0u;
+    return d && d[0] == CPR_DSP_MAGIC && d[10] == cpr.session ? cpr.mbx[0x74 / 4] : 0u;
 }
 
 /* pictures decoded by the DSP in this session (block +0x70), for the flow control */
@@ -152,6 +175,6 @@ static int cpr_decoded(uint32_t *n)
     if (!cpr.mbx) return -1;
     d = cpr.mbx + 16;
     if (d[0] != CPR_DSP_MAGIC || d[10] != cpr.session) return -1;
-    *n = d[28];
+    *n = cpr.mbx[0x70 / 4];   /* mailbox +0x70 (rgbout.c: DSP block words at +0x40, decoded at +0x70) */
     return 0;
 }

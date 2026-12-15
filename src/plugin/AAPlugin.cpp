@@ -674,7 +674,7 @@ static int live_reap() {
  * whose cid is 256 alpha 0 while AA is shown (HMI then composes cid 28 only). */
 typedef int (*LmgrShow)(int*, int, int);
 static LmgrShow g_lmgr_show = 0;
-static int g_menu_hidden = 0, g_menu_idx = -1, g_menu_hold_on = 0, g_menu_reasserts = 0;
+static int g_menu_hidden = 0, g_menu_idx = -1, g_menu_hold_on = 0, g_menu_reasserts = 0, g_l1_listed = 0;
 static unsigned char g_menu_saved = 255;
 static long g_menu_last = 0;
 static int l1_cid() {
@@ -726,11 +726,12 @@ static void menu_hide_for_video() {
        L1DA/L1M with its own buffer and format -> striped flashes (car 2026-12-13). The CarPlay
        port shows list {29} for this; HmiMain's own lists come back on every menu change, so the
        list is asserted again every 500 ms (menu_hold). l1cid.txt overrides the cid (28 = old way). */
-    LmgrShow f = lmgr_show_fn();
-    if (f) { int cids[1] = {l1_cid()}; int rc = f(cids, 1, 0); alog_val("L1 show list cid", cids[0]); alog_val("L1 show list rc", rc); }
+    /* Car 2026-12-15: list {29} shown before any picture -> the whole screen black (no HMI, L1 empty). Our list
+       goes up only once the flip thread has put a picture on L1 (menu_hold); until then the HMI stays. */
+    g_l1_listed = 0;
+    lmgr_show_fn();
     aal1_take();                     /* L1 ours (from the first DSP picture on) */
-    aal1_assert();
-    g_menu_hold_on = 1;              /* menu_hold: our list again after each of HmiMain's */
+    g_menu_hold_on = 1;              /* menu_hold: our list at the first picture, again after each of HmiMain's */
 }
 /* As the CarPlay port: our list is shown again only when HmiMain has shown one of its own since
    (the hook counts them); blindly re-showing blanks L1 each time. */
@@ -738,7 +739,15 @@ static void menu_hold(long now) {
     static unsigned long seen = 0;
     unsigned long n = aal1_hmi_shows();
     (void)now;
-    if (g_cam_view || !g_menu_hidden || !g_menu_hold_on || !g_lmgr_show || n == seen) return;
+    if (g_cam_view || !g_menu_hidden || !g_menu_hold_on || !g_lmgr_show) return;
+    if (!g_l1_listed) {
+        if (!aal1_flips()) return;   /* no picture on L1 yet: the HMI stays on screen */
+        g_l1_listed = 1; seen = n;
+        int cids[1] = {l1_cid()}; int rc = g_lmgr_show(cids, 1, 0); aal1_assert();
+        alog_val("L1 show list at the first picture, cid", cids[0]); alog_val("L1 show list rc", rc);
+        return;
+    }
+    if (n == seen) return;
     seen = n; int cids[1] = {l1_cid()}; g_lmgr_show(cids, 1, 0); aal1_assert(); g_menu_reasserts++;
 }
 static void menu_restore() {
@@ -752,7 +761,7 @@ static void menu_restore() {
     }
     LmgrShow f = lmgr_show_fn();
     if (f) { int cids[1] = {256}; f(cids, 1, 0); alog("L1 show list back to HMI (256)"); }
-    g_menu_reasserts = 0; g_menu_last = 0; g_menu_hold_on = 0;
+    g_menu_reasserts = 0; g_menu_last = 0; g_menu_hold_on = 0; g_l1_listed = 0;
 }
 /* Camera guard (HMI thread, every auto_tick ~250 ms). Issue 47: with AA on screen the reverse
  * camera came up zoomed (geometry_hold put the AA rectangles back over the camera's), without
