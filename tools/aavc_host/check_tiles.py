@@ -1,4 +1,4 @@
-'''Replay the firmware presentation loop against simulated PCI and a full ARGB reference.'''
+'''Replay the firmware presentation loop against simulated PCI and a full UYVY reference.'''
 import argparse
 import os
 from pathlib import Path
@@ -52,9 +52,9 @@ static void frame(int fail)
     for(i=0;i<480;i++) {
         unsigned j;
         uint8_t *out=vram[pp.bi]+i*cfg.dst_pitch;
-        conv_row_argb(row,image+i*w,uv+(i/2)*w,uv+(i/2)*w+1,2,w);
-        assert(!memcmp(row,out,w*4));
-        for(j=w*4;j<cfg.dst_pitch;j++) assert(out[j]==0);
+        conv_row_sp(row,image+i*w,uv+(i/2)*w,w);
+        assert(!memcmp(row,out,w*2));
+        for(j=w*2;j<cfg.dst_pitch;j++) assert(out[j]==0);
     }
 }
 int main(int argc, char **argv)
@@ -64,22 +64,22 @@ int main(int argc, char **argv)
     cfg.w=w=argc>1 ? atoi(argv[1]) : 1280;
     h=argc>2 ? atoi(argv[2]) : 720;
     assert(w>=64 && w<=1280 && !(w%2) && (h==480 || (w==1280 && h==720)));
-    cfg.flags=F_ARGB; cfg.h=480; cfg.dst_pitch=w*4;
+    cfg.flags=0; cfg.h=480; cfg.dst_pitch=w*2;
     cfg.nbuf=2; buf_index=1;
     for(i=0;i<3;i++) cfg.buf_bus[i]=(i+1)*0x400000;
     if(argc==1) {
         cfg.nbuf=1; memset(image,128,sizeof image);
-        frame(0); assert(bytes==w*480*4);
+        frame(0); assert(bytes==w*480*2);
         for(i=1;i<64;i++){ frame(0); assert(!bytes); }
-        frame(0); assert(bytes==w*480*4);
+        frame(0); assert(bytes==w*480*2);
         image[500*w]=42; frame(0); assert(!bytes);
-        image[w*h+300]=38; frame(0); assert(bytes==32*8*4 && runs==8);
-        image[0]=51; image[w-1]=42; frame(0); assert(bytes==2*32*8*4 && runs==16);
-        image[0]++; frame(1); frame(0); assert(bytes==w*480*4);
-        cfg.session++; frame(0); assert(bytes==w*480*4);
-        memset(image,60,sizeof image); frame(0); assert(bytes==w*480*4 && runs==60);
+        image[w*h+300]=38; frame(0); assert(bytes==32*8*2 && runs==8);
+        image[0]=51; image[w-1]=42; frame(0); assert(bytes==2*32*8*2 && runs==16);
+        image[0]++; frame(1); frame(0); assert(bytes==w*480*2);
+        cfg.session++; frame(0); assert(bytes==w*480*2);
+        memset(image,60,sizeof image); frame(0); assert(bytes==w*480*2 && runs==20);
         memset(vram,0,sizeof vram); cfg.dst_pitch+=64; cfg.nbuf=3;
-        for(i=0;i<3;i++){ frame(0); assert(bytes==w*480*4 && runs==480); }
+        for(i=0;i<3;i++){ frame(0); assert(bytes==w*480*2 && runs==480); }
         for(i=0;i<120;i++){ image[(i*7919)%(480*w)]++; frame(0); }
         puts("PASS refresh, crop, chroma, split, abort, session, full motion, padded triple buffer");
         return 0;
@@ -93,7 +93,7 @@ int main(int argc, char **argv)
     }
     assert(frames && !ferror(stdin));
     printf("%u frames, %llu bytes (%.2f%%), %llu PCI commands (%.1f avg, %u peak), pixels OK\n",
-        frames,total,100.0*total/frames/(w*480*4),kicks,(double)kicks/frames,peak);
+        frames,total,100.0*total/frames/(w*480*2),kicks,(double)kicks/frames,peak);
     return 0;
 }
 '''

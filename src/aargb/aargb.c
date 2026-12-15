@@ -112,7 +112,6 @@ static struct {
 } cfg;
 #define F_AVC 1u
 #define F_L2  2u                           /* bit 1: C64x kernels in internal L2 (always now) */
-#define F_ARGB 4u                          /* bit 2: ARGB8888 into the host's displayable (the CarPlay port's RGB route) */
 static int have_cfg;
 static uint32_t buf_index;                  /* buffer of the last picture written */
 
@@ -212,7 +211,7 @@ static int parse_cfg(const uint8_t *p, const uint8_t *end)
     cfg.buf_bus[0] = v[7]; cfg.buf_bus[1] = v[8]; cfg.buf_bus[2] = v[9];
     cfg.flags = v[10];
     cfg.dst_pitch = v[11];
-    if (cfg.dst_pitch < cfg.w * ((cfg.flags & F_ARGB) ? 4u : 2u)) return 0;
+    if (cfg.dst_pitch < cfg.w * 2u) return 0;   /* UYVY into the plugin's L1 surfaces */
     return 1;
 }
 
@@ -316,7 +315,7 @@ static struct {
 /* ---- picture -> VRAM, overlapped with the next decode (the CarPlay port's "pool yield") ----
  * The decoded picture N is not sent at once: it becomes "pending". While libavc decodes N+1 it
  * calls pp_yield() once per MB row (libavc patch yield-hook); each call converts the next rows
- * of N (UYVY or ARGB) into one of two 64 KB ping-pong buffers and starts the PCI master on the
+ * of N (UYVY) into one of two 64 KB ping-pong buffers and starts the PCI master on the
  * other one without waiting for it. What is left of N is finished after that decode (pp_pump
  * with wait), then N's sequence number goes into the status block and N+1 becomes pending.
  * N's planes stay intact meanwhile: N is the reference of N+1 (AA: 1 ref frame, no B). A
@@ -418,18 +417,13 @@ static void pp_prepare(int k)
         if (used && w != pp.w) break;  /* leave the planned span for the next batch */
         x = pp.x0 + pp.x[pp.span];
         if (!used) {
-            pp.b[k].dst = pp.dst + y * pp.stride + pp.x[pp.span] * 4u;
-            pp.b[k].rowbytes = w == pp.w ? pp.bpl : w * 4u;
+            pp.b[k].dst = pp.dst + y * pp.stride + pp.x[pp.span] * 2u;
+            pp.b[k].rowbytes = w == pp.w ? pp.bpl : w * 2u;
         }
         d32 = (uint32_t *)(buf + used);
         for (kk = 0; kk < r; kk++) {
             uint32_t yy = pp.y0 + y + kk, cy = pp.fmt != 2 ? yy >> 1 : yy;
-            if (pp.flags & F_ARGB) {
-                if (pp.fmt == 3)
-                    conv_row_argb(d32, pp.Y + yy * pp.pitch + x, pp.U + cy * pp.cpitch + x, pp.U + cy * pp.cpitch + x + 1, 2u, w);
-                else
-                    conv_row_argb(d32, pp.Y + yy * pp.pitch + x, pp.U + cy * pp.cpitch + (x >> 1), pp.V + cy * pp.cpitch + (x >> 1), 1u, w);
-            } else if (pp.fmt == 3)
+            if (pp.fmt == 3)
                 conv_row_sp(d32, pp.Y + yy * pp.pitch + x, pp.U + cy * pp.cpitch + x, w);
             else
                 conv_row(d32, pp.Y + yy * pp.pitch + x, pp.U + cy * pp.cpitch + (x >> 1), pp.V + cy * pp.cpitch + (x >> 1), w);
@@ -457,7 +451,7 @@ static void pp_finish(void)
     history[pp.bi].valid = 1;
     st[S_SEND_US] = (pp.t_conv + pp.t_wait) * 8u / 600u;
     if (!st[S_SEQ]) DLOG("AARG first picture to VRAM %x (%dx%d %s, %d us)", pp.dst, pp.w, pp.hgt,
-                         (cfg.flags & F_ARGB) ? "ARGB" : "UYVY", st[S_SEND_US]);
+                         "UYVY", st[S_SEND_US]);
     st[S_STAMP] = pp.stamp;
     st[S_BUF] = pp.bi;
     st[S_SEQ]++;
@@ -534,7 +528,7 @@ static void pp_start(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint3
     pp.w = w; pp.hgt = hgt;
     pp.x0 = ((pw - w) >> 1) & ~1u;
     pp.y0 = (pw == 1280u && ph == 720u && hgt == 480u) ? 0u : ((ph - hgt) >> 1) & ~1u;
-    pp.bpl = w * ((cfg.flags & F_ARGB) ? 4u : 2u);
+    pp.bpl = w * 2u;
     buf_index = buf_index + 1 >= cfg.nbuf ? 0 : buf_index + 1;
     pp.bi = buf_index;
     pp.dst = cfg.buf_bus[buf_index];
@@ -543,7 +537,7 @@ static void pp_start(const uint8_t *Y, const uint8_t *U, const uint8_t *V, uint3
     pp.t_start = aavc_ticks();
     if (!w || !hgt || pp.bpl * ROWS > AAVC_PP_BUF || w > MAXW) { st[S_SKIP]++; return; }
     pp.stride = cfg.dst_pitch; pp.flags = cfg.flags;
-    pp.tiled = fmt == 3 && (pp.flags & F_ARGB) && !(w % TILE_W) &&
+    pp.tiled = fmt == 3 && !(w % TILE_W) &&
                !(hgt % ROWS) && hgt <= TILE_ROWS * ROWS;
     k = pp.bi;
     pp.force = !history[k].valid || ++history[k].age >= FULL_EVERY ||

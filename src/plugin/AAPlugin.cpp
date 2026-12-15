@@ -75,6 +75,7 @@ private:
 }
 
 #include "aap_paths.h"
+#include "l1/aa_l1.h"
 
 /* QNX 6.3 libc (no C++ runtime headers available for this target). */
 extern "C" {
@@ -699,6 +700,10 @@ static int iba_restore_sink(bmw::PluginApp* app) {
 static int live_spawn() {
     unlink(AAP_STOP);
     if (!iba_before("spawn cicaalive")) return 0;
+    /* L1 route (the CarPlay port's l1_layer.c, here in HmiMain): surfaces + hook + flip thread before
+       cicaalive starts, it reads their bus addresses from AAP_L1_SHM */
+    aal1_logs = g_logs;
+    if (aal1_start() != 0) alog("L1 route not set up: no AA picture (see aal1 lines)");
     /* argv[3] "c13": the 2010 C13 DSP (3.40) logs StartRefClk / first PTS at debug levels 30..60
        (E9x 4.05: 10), so cicaalive must raise the DSP debug level to see the clock start. */
     const char* dsp = g_iba_profile && g_iba_profile->xlat == kXlatC13 ? "c13" : "";
@@ -739,7 +744,7 @@ static long g_menu_last = 0;
 static int l1_cid() {
     static int c = -1;
     if (c < 0) {
-        c = 302;  /* cicaalive's displayable: the DSP writes the picture into it (layer route, lr.inc) */
+        c = 29;   /* as the CarPlay port: a display-1 cid, nothing of the HMI on display 0; L1 is ours (aa_l1.c) */
         int f = open(AAP_DIR "/l1cid.txt", 0 /* O_RDONLY */);
         if (f >= 0) { char b[8]; int n = read(f, b, sizeof b - 1); close(f);
             if (n > 0) { int v = 0, i = 0; while (i < n && b[i] >= '0' && b[i] <= '9') v = v * 10 + (b[i++] - '0'); if (i && v > 0 && v < 0x1000) c = v; } }
@@ -787,17 +792,23 @@ static void menu_hide_for_video() {
        list is asserted again every 500 ms (menu_hold). l1cid.txt overrides the cid (28 = old way). */
     LmgrShow f = lmgr_show_fn();
     if (f) { int cids[1] = {l1_cid()}; int rc = f(cids, 1, 0); alog_val("L1 show list cid", cids[0]); alog_val("L1 show list rc", rc); }
-    /* car 2026-12-13: asserting the list every 500 ms made the layer manager rewrite L1 each
-       time (34 re-asserts in 32 s): only the old fallback (alpha not reachable) repeats it */
-    if (g_menu_idx < 0) g_menu_hold_on = 1;
+    aal1_take();                     /* L1 ours (from the first DSP picture on) */
+    aal1_assert();
+    g_menu_hold_on = 1;              /* menu_hold: our list again after each of HmiMain's */
 }
+/* As the CarPlay port: our list is shown again only when HmiMain has shown one of its own since
+   (the hook counts them); blindly re-showing blanks L1 each time. */
 static void menu_hold(long now) {
-    if (g_cam_view || !g_menu_hidden || !g_menu_hold_on || !g_lmgr_show || now - g_menu_last < 500) return;
-    g_menu_last = now; int cids[1] = {l1_cid()}; g_lmgr_show(cids, 1, 0); g_menu_reasserts++;
+    static unsigned long seen = 0;
+    unsigned long n = aal1_hmi_shows();
+    (void)now;
+    if (g_cam_view || !g_menu_hidden || !g_menu_hold_on || !g_lmgr_show || n == seen) return;
+    seen = n; int cids[1] = {l1_cid()}; g_lmgr_show(cids, 1, 0); aal1_assert(); g_menu_reasserts++;
 }
 static void menu_restore() {
     if (!g_menu_hidden) return;
     g_menu_hidden = 0;
+    aal1_handback("menu back");
     if (g_menu_idx >= 0 && g_iba_mgr) {
         unsigned long* vt = *(unsigned long**)g_iba_mgr;
         typedef void (*SetAlpha)(void*, unsigned, unsigned);
@@ -833,6 +844,7 @@ static void cam_tick() {
     if (cur > 0 && cur != 8 && !g_cam_view) {
         g_cam_view = 1; g_cam_gone_ms = 0;
         { int f = open(AAP_CAM_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }   /* step B: cicaalive gives L1 back */
+        aal1_handback("camera");
         alog_val("camera guard: view on screen, sink source", cur);
         menu_restore();
         if (g_iba_layer && g_iba_mgr) ((SetAlpha)(*(unsigned long**)g_iba_mgr)[14])(g_iba_mgr, 26, g_iba_alpha);
@@ -843,7 +855,7 @@ static void cam_tick() {
         if (cur == 8 && g_iba_layer) {
             geo_reset();                                     /* our rectangles again, fade-in again */
             if (g_iba_mgr) ((SetAlpha)(*(unsigned long**)g_iba_mgr)[14])(g_iba_mgr, 26, 0);
-            if (screen_mode() != MODE_NORMAL) menu_hide_for_video();
+            menu_hide_for_video();
         } else if (g_live_disp) {
             alog("camera guard: video source not given back -> display closed and started again");
             g_live_user = 0; g_cam_resume = 1;
@@ -890,7 +902,7 @@ static void park_tick(bmw::PluginApp* app) {
         unlink(AAP_PARK_FLAG);
         ((Enable)iba_a(kLayerHelper))(1);
         ((SetAlpha)vt[14])(g_iba_mgr, 26, 255);
-        if (screen_mode() != MODE_NORMAL) menu_hide_for_video();
+        menu_hide_for_video();
         g_parked = 0; g_live_disp = 1; g_live_disp_ms = mono_ms();
         alog("fast switch: AA shown again");
         app->triggerEvent(EVENT_OPEN_AA);
@@ -955,7 +967,7 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
         ((SetAlpha)vt[14])(g_iba_mgr, 26, 0);
         typedef void (*Enable)(int); ((Enable)iba_a(kLayerHelper))(1); g_iba_layer = 1;
         g_iba.ack(op, 0, 1);
-        if (screen_mode() != MODE_NORMAL) menu_hide_for_video();   /* Normal keeps the CIC menu visible */
+        menu_hide_for_video();   /* L1 route: always (the picture is only on L1) */
         return;
     }
     if (g_iba.stopping && !live_reap()) return;
@@ -1365,6 +1377,7 @@ static void auto_tick(bmw::PluginApp* app) {
         g_auto_player.tick(b, now);
     }
     cam_tick();
+    aal1_tick();
     menu_hold(mono_ms());
     park_tick(app);
     geometry_hold(app);
@@ -1638,11 +1651,11 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
 }
 static bool onLogs(void* obj, const bmw::Parcel&) {
     bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
-    if (g_logs) { unlink(AAP_LOGS_ON); g_logs = 0; }
+    if (g_logs) { unlink(AAP_LOGS_ON); g_logs = 0; aal1_logs = 0; }
     else {
         mkdir(AAP_LOGDIR, 0755);
         int f = open(AAP_LOGS_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (f >= 0) { close(f); g_logs = 1; alog("=== logs ON, AAPlugin " AAP_VERSION " ==="); }
+        if (f >= 0) { close(f); g_logs = 1; aal1_logs = 1; alog("=== logs ON, AAPlugin " AAP_VERSION " ==="); }
     }
     status_line(app);
     return true;
@@ -1961,7 +1974,7 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
     if (!name || !*name) return 0;
     bmw::PluginApp* app = new bmw::PluginApp(dispatcher, bmw::BasicString<char>(name), dependencies, parameters);
     if (!app) return 0;
-    g_logs = file_exists(AAP_LOGS_ON);
+    g_logs = file_exists(AAP_LOGS_ON); aal1_logs = g_logs;
     add(app, ACTION_CONNECT, &onConnect);
     add(app, ACTION_DISCONNECT, &onDisconnectButton);
     add(app, ACTION_ZOOM, &onZoom);

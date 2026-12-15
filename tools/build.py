@@ -309,6 +309,13 @@ def build_plugin(t, b):
     t.run('ntosh-g++-3.3.5', ['-m4', '-ml', '-fPIC', '-Os', '-Wall', '-fno-exceptions', '-fno-rtti', '-fcheck-new',
                               '-I' + str(SRC / 'plugin'), '-I' + str(SRC / 'common'),
                               '-c', SRC / 'plugin/AAPlugin.cpp', '-o', o])
+    objs = [o]
+    for name in ('l1_layer', 'aa_l1'):   # L1 route (the CarPlay port's l1_layer.c) inside HmiMain
+        lo = b / (name + '.o')
+        t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-fPIC', '-Os', '-Wall', '-std=gnu99', '-D_QNX_SOURCE',
+                                  '-I' + str(SRC / 'plugin/l1'), '-I' + str(SRC / 'common'),
+                                  '-c', SRC / 'plugin/l1' / (name + '.c'), '-o', lo])
+        objs.append(lo)
     libs = []
     for p in json.loads((ROOT / 'tools/link_providers.json').read_text()):
         if p['soname'] == 'libc.so.2':
@@ -317,7 +324,7 @@ def build_plugin(t, b):
     libs += [t.target / 'shle/lib/libc.so.2',
              t.host / 'usr/lib/gcc-lib/sh-unknown-nto-qnx6.3.0/3.3.5/pic/libgcc.a']
     out = b / 'AAPlugin.so'
-    t.run('ntosh-ld', ['-EL', '-shared', '-soname', 'AAPlugin.so', '-z', 'defs', '-o', out, o] + libs)
+    t.run('ntosh-ld', ['-EL', '-shared', '-soname', 'AAPlugin.so', '-z', 'defs', '-o', out] + objs + libs)
     return out
 
 

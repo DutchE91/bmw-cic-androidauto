@@ -179,18 +179,18 @@ static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *av
     if (cpr_mailbox()) return 0;
     h = cpr.mbx;
     do cpr.session = (uint32_t)now_us() * 0x19660du + 0x3c6ef35fu; while (!cpr.session);
-    for (i = 0; i < 3; i++) b[i] = (uint32_t)(cm.vram_bus + cm.off[i < cm.nbuf ? i : 0]);
+    for (i = 0; i < 3; i++) b[i] = cm.bus[i < cm.nbuf ? i : 0];
     h[3] = 0;                                    /* enable 0 while written */
     for (i = 16; i < 32; i++) h[i] = 0;          /* DSP block */
     cpr.cfg_seq++; if (!cpr.cfg_seq) cpr.cfg_seq = 1;
     cpr.ack = 0; cpr.have_base = 0;
     h[0] = CPR_HOST_MAGIC; h[1] = CPR_VERSION; h[2] = cpr.cfg_seq;
-    h[4] = CPR_FMT_UYVY; h[5] = CM_W; h[6] = CM_H; h[7] = cm.si[0].stride;
+    h[4] = CPR_FMT_UYVY; h[5] = CM_W; h[6] = CM_H; h[7] = cm.stride;
     h[8] = b[0]; h[9] = b[1]; h[14] = b[2];
     h[10] = 0; h[11] = cpr.session; h[12] = 0; h[13] = 0;
     h[3] = 1;
     lg("CPR host block: version %u cfg_seq %u session %08X fmt 0x%x %ux%u stride %u buf_bus %08x %08x %08x, mailbox bus %08X",
-       CPR_VERSION, (unsigned)cpr.cfg_seq, (unsigned)cpr.session, CPR_FMT_UYVY, CM_W, CM_H, (unsigned)cm.si[0].stride,
+       CPR_VERSION, (unsigned)cpr.cfg_seq, (unsigned)cpr.session, CPR_FMT_UYVY, CM_W, CM_H, (unsigned)cm.stride,
        (unsigned)b[0], (unsigned)b[1], (unsigned)b[2], (unsigned)cpr.bus);
     /* SEI NAL with a 4-byte length (the stream to the DSP is AVC) */
     sei[p++] = 0x06; sei[p++] = 0x05; sei[p++] = 41;
