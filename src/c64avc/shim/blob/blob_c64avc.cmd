@@ -10,6 +10,9 @@
  *   - .ipchook sits at 0x81b00000 within B reach (+-4 MiB) of IPC call sites.
  */
 -c
+/* This is a loadable blob with a data header, not a C startup executable.
+ * tools/build.py checks the entry address and AVCB magic for each image. */
+--diag_suppress=10063
 -e _blob_header
 #ifndef BLOB_ORG
 #define BLOB_ORG 0x819f30e0
@@ -31,9 +34,9 @@ MEMORY
 }
 SECTIONS
 {
-    GROUP BLOB_ORG :
+    .blobhdr BLOB_ORG : {}
+    GROUP :
     {
-        .blobhdr
         /* CABAC remains callable from SDRAM. Keep the shared MB state update in L2. */
         .cabac_cold
         {
@@ -64,7 +67,7 @@ SECTIONS
         .cinit
         .bss  : START(_blob_bss_start)
         .far  : END(_blob_bss_end)
-    }
+    } > BLOB
     /* Code-only persistent L2HOT2 (0x13c00..0x15aff) */
     .c64avc_hot2 : load > R2LOAD2, run = L2HOT2,
                    LOAD_START(_c64hot2_load), RUN_START(_c64hot2_run), SIZE(_c64hot2_size)

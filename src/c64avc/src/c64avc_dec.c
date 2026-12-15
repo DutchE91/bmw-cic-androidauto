@@ -149,12 +149,14 @@ C64_INLINE void dec_fill32_w(uint8_t *C64_RESTRICT dst, uint32_t w)
 #endif
 }
 
+#ifndef _TMS320C6X
 C64_INLINE int dec_clip3(int x, int lo, int hi)
 {
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
 }
+#endif
 
 const char *c64avc_version(void)
 {

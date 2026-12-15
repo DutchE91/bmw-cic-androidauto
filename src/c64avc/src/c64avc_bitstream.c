@@ -479,7 +479,8 @@ int c64avc_parse_sps(c64avc_dec_t *dec, const uint8_t *rbsp, uint32_t rbsp_len)
 
         if (tmp.seq_scaling_matrix_present) {
             parse_scaling_matrices(&bs, tmp.scaling_list_4x4, tmp.scaling_list_8x8,
-                                   tmp.scaling_list_4x4, tmp.scaling_list_8x8,
+                                   (const uint8_t (*)[16])tmp.scaling_list_4x4,
+                                   (const uint8_t (*)[64])tmp.scaling_list_8x8,
                                    0, 1);
             if (bs.err)
                 return C64AVC_ERR_BITSTREAM;
