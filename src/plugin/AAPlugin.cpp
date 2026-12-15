@@ -818,6 +818,7 @@ static void menu_restore() {
  *  - view gone, source left at 0: the display is closed normally and started again. */
 static int g_parked = 0;
 static volatile int g_park_drop = 0;     /* display being stopped while hidden: forget, never re-show */
+static void tui_keys_release(const char* why);
 static void cam_tick() {
     long now = mono_ms();
     static int last_v = -1;
@@ -828,6 +829,7 @@ static void cam_tick() {
     if (view && !g_cam_view) {
         g_cam_view = 1; g_cam_gone_ms = 0;
         { int f = open(AAP_CAM_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }
+        tui_keys_release("camera view");
         menu_restore();                  /* L1 back, HmiMain's own list (cid 28 kept) */
     } else if (view) {
         aal1_handback("camera");          /* also if our list came up while the view was not known yet */
@@ -1776,6 +1778,135 @@ static void ptt_install(void* self) {
     if (ok) { g_ptt_orig = fn; g_ptt_valid = valid; g_ptt_dec = dec; g_ptt_slot = slot; *slot = (unsigned long)&ptt_hook; }
     alog_val("keys voice button hook", ok);
 }
+
+/* ---- TerminalUI hardkeys, as the CarPlay port's (cpl_hmi.cpp + tui_key_scan.h, with its author's agreement):
+ *      MENU -> AA Home, OPTION -> CIC main menu, NAV -> AA Maps, CD/MEDIA -> AA media, TEL -> AA phone ----
+ * Resolved at run time with no per-build address table: _ZTV23CTerminalUIInputHandler word 5 is
+ * CTerminalUIInputHandler::handleKeyCode(this, key, pressed, long, steps), checked by its code shape;
+ * CHmiApplicationManager::getInstance() is found in CHmiMainMenuL6::controllerEvent. If the handler check fails
+ * nothing is hooked; without the application manager MENU and OPTION stay stock (never stranded without a CIC
+ * Home). Only while AA is on screen and no camera view: otherwise every key goes to HmiMain. RADIO stays stock. */
+#include "tui_key_scan.h"
+static const char kTuiKeyVtable[] = "_ZTV23CTerminalUIInputHandler";
+static const char kMainMenuCtrlEv[] = "_ZN14CHmiMainMenuL615controllerEventEPK9CHmiEvent";
+static const char kAppMgrVtable[] = "_ZTV22CHmiApplicationManager";
+enum { CIC_KEY_MENU = 1, CIC_KEY_OPTION = 3, CIC_KEY_MEDIA = 4, CIC_KEY_TEL = 6, CIC_KEY_NAV = 7, CIC_APP_MAINMENU = 15 };
+enum { AA_KEY_HOME = 3, AA_KEY_CALL = 5, AA_KEY_MEDIA = 65537, AA_KEY_NAVIGATION = 65538 };
+typedef int (*HkKeyFn)(void*, unsigned, int, int, int*);
+static unsigned long g_tk_orig = 0, * g_tk_slot = 0, g_tk_get_appmgr = 0, g_tk_appmgr_vptr = 0;
+static int g_tk_appmgr_ok = 0, g_home_held = 0, g_menu_swallowed = 0, g_opt_held = 0;
+static unsigned g_ui_key_held = 0;       /* held: 1 NAV, 2 MEDIA, 4 TEL */
+static int tui_code_ptr(unsigned long a) {
+#ifdef __SH__
+    if (a & 1UL) return 0;
+#endif
+    return a >= 0x08000000UL && a < 0x0a000000UL;
+}
+static int aa_key(int code, int down) {
+    if (!g_aa_input || !g_aa_busy || !g_aa_busy()) return -1;
+    return g_aa_input(CICAA_IN_KEY, code, down);
+}
+static void tui_keys_release(const char* why) {
+    if (g_home_held) { g_home_held = 0; aa_key(AA_KEY_HOME, 0); alog(why); }
+    if (g_ui_key_held & 1u) aa_key(AA_KEY_NAVIGATION, 0);
+    if (g_ui_key_held & 2u) aa_key(AA_KEY_MEDIA, 0);
+    if (g_ui_key_held & 4u) aa_key(AA_KEY_CALL, 0);
+    g_menu_swallowed = 0; g_opt_held = 0; g_ui_key_held = 0;
+}
+static int tui_go_cic_home() {
+    if (!g_tk_appmgr_ok || !g_tk_get_appmgr || !g_tk_appmgr_vptr) return 0;
+    typedef void* (*GetAppMgr)(); typedef void (*SetActiveApp)(void*, int);
+    void* mgr = ((GetAppMgr)g_tk_get_appmgr)();
+    if (!mgr || *(unsigned long*)mgr != g_tk_appmgr_vptr) { alog("KEY option: CIC Home aborted (appmgr vptr)"); return 0; }
+    unsigned long fn = ((const unsigned long*)g_tk_appmgr_vptr)[5];
+    if (!tui_code_ptr(fn)) { alog("KEY option: CIC Home aborted (setActiveApp slot)"); return 0; }
+    tui_keys_release("KEY option");
+    g_live_user = 0; g_focus_left = 1;
+    alog("KEY option -> CIC Home (setActiveApp 15)");
+    ((SetActiveApp)fn)(mgr, CIC_APP_MAINMENU);
+    return 1;
+}
+static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
+    unsigned k = key & 0xffffu;
+    int active = g_live_disp && !g_cam_view;
+    if (k == CIC_KEY_MENU && g_tk_appmgr_ok) {
+        if (pressed) {
+            if (active) {
+                g_menu_swallowed = 1;
+                if (!g_home_held) {
+                    int rc = aa_key(AA_KEY_HOME, 1);
+                    if (rc == 0) { g_home_held = 1; alog("KEY menu -> AA Home down"); } else alog_val("KEY menu down not taken, rc", rc);
+                }
+                return 1;
+            }
+        } else if (g_home_held || g_menu_swallowed) {
+            int was = g_home_held;
+            g_home_held = 0; g_menu_swallowed = 0;
+            if (was) alog_val("KEY menu -> AA Home up, rc", aa_key(AA_KEY_HOME, 0));
+            return 1;
+        }
+    } else if (k == CIC_KEY_OPTION && g_tk_appmgr_ok) {
+        if (pressed) {
+            if (active) { if (!g_opt_held) { g_opt_held = 1; alog("KEY option down (CIC Home on release)"); } return 1; }
+        } else if (g_opt_held) {
+            g_opt_held = 0;
+            tui_go_cic_home();
+            return 1;
+        }
+    } else if (k == CIC_KEY_NAV || k == CIC_KEY_MEDIA || k == CIC_KEY_TEL) {
+        unsigned bit = k == CIC_KEY_NAV ? 1u : k == CIC_KEY_MEDIA ? 2u : 4u;
+        int code = k == CIC_KEY_NAV ? AA_KEY_NAVIGATION : k == CIC_KEY_MEDIA ? AA_KEY_MEDIA : AA_KEY_CALL;
+        if (pressed) {
+            if (active) {
+                if (!(g_ui_key_held & bit)) {
+                    g_ui_key_held |= bit;
+                    alog_val(k == CIC_KEY_NAV ? "KEY nav -> AA Maps, rc" : k == CIC_KEY_MEDIA ? "KEY media -> AA media, rc" : "KEY tel -> AA phone, rc",
+                             aa_key(code, 1));
+                }
+                return 1;
+            }
+        } else if (g_ui_key_held & bit) {
+            g_ui_key_held &= ~bit;
+            aa_key(code, 0);
+            return 1;
+        }
+    }
+    return ((HkKeyFn)g_tk_orig)(self, key, pressed, is_long, steps);
+}
+static void tui_key_install(void* self) {
+    if (g_tk_slot) return;
+    unsigned long* vt = self ? (unsigned long*)dlsym(self, kTuiKeyVtable) : 0;
+    unsigned long* slot = vt ? vt + 5 : 0;                 /* _ZTV23CTerminalUIInputHandler + 0x14 */
+    unsigned long h = slot ? *slot : 0;
+    if (!tui_code_ptr(h)) { alog("tui key hook disabled: no handler"); return; }
+    int hrc = tui_key_check_handler((const unsigned char*)h, TUI_HANDLER_SCAN_BYTES);
+    if (hrc != TUI_SCAN_OK) { alog_val("tui key hook disabled: handler check rc", hrc); return; }
+    unsigned long get_inst = 0, appmgr_vptr = 0; int appmgr_ok = 0;
+    void* ctrl_ev = dlsym(self, kMainMenuCtrlEv);
+    unsigned long* appvt = (unsigned long*)dlsym(self, kAppMgrVtable);
+    unsigned long ce = (unsigned long)ctrl_ev;
+    if (tui_code_ptr(ce) && appvt && !((unsigned long)appvt & 3UL)) {
+        int arc = tui_key_scan_appmgr((const unsigned char*)ce, TUI_APPMGR_SCAN_BYTES, ce, &get_inst);
+        if (arc == TUI_SCAN_OK && tui_code_ptr(get_inst)) {
+            typedef void* (*GetAppMgr)();
+            void* mgr = ((GetAppMgr)get_inst)();
+            appmgr_vptr = (unsigned long)(appvt + 2);
+            unsigned long set_fn = mgr && *(unsigned long*)mgr == appmgr_vptr ? appvt[7] : 0;
+            if (tui_code_ptr(set_fn)) appmgr_ok = 1;
+            else alog("tui key hook: MENU/OPTION stay stock (application manager not verified)");
+        } else alog_val("tui key hook: MENU/OPTION stay stock, appmgr scan rc", arc);
+    } else alog("tui key hook: MENU/OPTION stay stock (no controllerEvent / appmgr vtable)");
+    g_tk_orig = h; g_tk_get_appmgr = get_inst; g_tk_appmgr_vptr = appmgr_vptr; g_tk_appmgr_ok = appmgr_ok;
+    g_tk_slot = slot; *slot = (unsigned long)&hk_key_hook;   /* one aligned store */
+    alog_val("tui key hook installed, menu/option", appmgr_ok);
+}
+static void tui_key_restore() {
+    if (g_tk_slot) {
+        if (*g_tk_slot == (unsigned long)&hk_key_hook) *g_tk_slot = g_tk_orig;
+        g_tk_slot = 0;
+    }
+    tui_keys_release("session end");
+}
 static void keys_install() {
     if (g_keys_tried) return;
     g_keys_tried = 1;
@@ -1792,10 +1923,12 @@ static void keys_install() {
         alog_val(k ? "keys panel hook" : "keys mfl hook", ok ? 1 : slot ? (int)*slot : 0);
     }
     ptt_install(self);
+    tui_key_install(self);
 }
 static void keys_restore() {
     for (int k = 0; k < 2; ++k) if (g_kh[k].slot) { *g_kh[k].slot = g_kh[k].orig; g_kh[k].slot = 0; }
     if (g_ptt_slot) { *g_ptt_slot = g_ptt_orig; g_ptt_slot = 0; }
+    tui_key_restore();
 }
 
 /* bmw::PluginApp::addHandlerWithMap exists from the 2011 framework on (E9x 9283417A, E60,
