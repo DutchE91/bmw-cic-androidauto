@@ -28,7 +28,7 @@ extern "C" {
 #define C64AVC_PIC_B            2
 #define C64AVC_PIC_IDR          3
 
-/* Decoder-only 720p build for offline validation. Does not enable HD output. */
+/* Opt-in 720p decoder. The display surface remains 1280x480. */
 #define C64AVC_MAX_WIDTH        1280u
 #ifdef C64AVC_TEST_720P
 #define C64AVC_MAX_HEIGHT       720u

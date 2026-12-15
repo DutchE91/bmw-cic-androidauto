@@ -1208,7 +1208,9 @@ static int32_t h264_get_picture(shim_inst_t *s, XDM_BufDesc *out, uint32_t *oa)
     h = s->pend.o.y_ht;
     /* vdd's frame (tvoAllocVidBuffers): Y w*H, then C1, C2 w*H/4 each, H = 480 or 576; pitch = w.
      * The pitch is taken from the Y size so a pool of another width still gets its own layout. */
-    H = h <= 480u ? 480u : (h <= 576u ? 576u : h);
+    /* HD uses the top 480 lines even on the fallback path. Keep pend.o intact. */
+    if (h > 576u) h = 480u;
+    H = h <= 480u ? 480u : 576u;
     sz0 = out->bufSizes ? (uint32_t)out->bufSizes[0] : w * H;
     sz1 = out->bufSizes ? (uint32_t)out->bufSizes[1] : w * H / 4u;
     sz2 = out->bufSizes ? (uint32_t)out->bufSizes[2] : w * H / 4u;

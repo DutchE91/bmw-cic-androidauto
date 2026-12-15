@@ -1463,6 +1463,9 @@ void rgbout_rows(const rgbout_rows_t *a)
         if (a->y_start != RW.next_y || ((a->y_start | a->n_top | a->n_cur) & 3u) || a->y_start >= RGBOUT_MAX_ROWS ||
             n > RGBOUT_MAX_ROWS - a->y_start) {
             rows_drop();                /* rows out of order (not the decoder's way) */
+        } else if (a->y_start >= RW.ht) {
+            /* The DPB still needs these rows. Only poll the bus below. */
+            RW.next_y += n;
         } else {
             y1 = a->y_start + n < RW.ht ? a->y_start + n : RW.ht;
             n = y1 > a->y_start ? y1 - a->y_start : 0u;     /* (ht is even: whole strips) */
