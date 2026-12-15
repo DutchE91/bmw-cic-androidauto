@@ -357,14 +357,12 @@ static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
     /* MENU / leaving our page while AA is shown -> back to the car UI (AA keeps running).
        Applied 1.5 s later by cam_tick(), unless the camera view shows up meanwhile. */
     if (g_live_disp) {
-        /* Car 2026-12-13: held 1.5 s, then applied by an HMI tick queued behind HmiMain's own
-           menu transition: 6.8 s from MENU to the menu. Hiding (fast switch) is cheap and
-           undone by "focus back", so it is done here at once (this handler runs on the HMI
-           thread, as park_tick does). Reverse camera: cam_tick() still takes over. */
+        /* As the CarPlay port: only flags here, the hide follows from auto_tick (park_tick). Hiding inside the
+           focus event (old "fast switch at once", 2026-12-13) ran within OPTION's setActiveApp and the HMI's
+           show list was refused (rc 4): black screen (car 2026-12-15). */
         if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) {
             g_live_user = 0; g_focus_left = 1; g_park_want = 1;
-            alog("focus lost -> AA hidden at once");
-            park_tick(0);              /* park branch does not use app */
+            alog("focus lost -> AA hidden at the next tick");
         }
         return;
     }
