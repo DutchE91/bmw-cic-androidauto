@@ -118,6 +118,26 @@ uint32_t c64avc_cavlc_bitpos(const c64avc_dec_t *dec, const uint8_t *b)
     return (uint32_t)(c->ptr - b) * 8u - (uint32_t)c->bits_left;
 }
 
+#if defined(_TMS320C6X)
+/* the CAVLC tables stay in SDRAM (blob_c64avc.cmd): c64avc_cabac.obj's .const is L2CONST, which is full */
+#pragma DATA_SECTION(cv_ct_len, ".cavlc_const")
+#pragma DATA_SECTION(cv_ct_bits, ".cavlc_const")
+#pragma DATA_SECTION(cv_ctdc_len, ".cavlc_const")
+#pragma DATA_SECTION(cv_ctdc_bits, ".cavlc_const")
+#pragma DATA_SECTION(cv_tz_len, ".cavlc_const")
+#pragma DATA_SECTION(cv_tz_bits, ".cavlc_const")
+#pragma DATA_SECTION(cv_tzdc_len, ".cavlc_const")
+#pragma DATA_SECTION(cv_tzdc_bits, ".cavlc_const")
+#pragma DATA_SECTION(cv_rb_len, ".cavlc_const")
+#pragma DATA_SECTION(cv_rb_bits, ".cavlc_const")
+#pragma DATA_SECTION(cv_cbp_intra, ".cavlc_const")
+#pragma DATA_SECTION(cv_cbp_inter, ".cavlc_const")
+#pragma DATA_SECTION(cv_ident16, ".cavlc_const")
+#pragma DATA_SECTION(cv_z2r, ".cavlc_const")
+#pragma DATA_SECTION(cv_ptype, ".cavlc_const")
+#pragma DATA_SECTION(cv_ipos, ".cavlc_const")
+#endif
+
 /* ---------------- VLC tables (Tables 9-5, 9-7, 9-8, 9-9, 9-10) ---------------- */
 /* coeff_token: index 4 * TotalCoeff + TrailingOnes; [nC class: 0..1, 2..3, 4..7, >= 8] */
 static const uint8_t cv_ct_len[4][68] = {
@@ -302,6 +322,64 @@ static const uint8_t cv_ident16[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
 /* luma 4x4 blocks in z-scan (blkIdx) order -> raster */
 static const uint8_t cv_z2r[16] = { 0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15 };
 
+static const uint8_t cv_ptype[5] = { MB_P_16x16, MB_P_16x8, MB_P_8x16, MB_P_8x8, MB_P_8x8ref0 };
+/* I_NxN: grid cell of each 4x4 in decoding order (as c64avc_parse_mb_rest) */
+static const uint8_t cv_ipos[16] = { 7, 8, 13, 14, 9, 10, 15, 16, 19, 20, 25, 26, 21, 22, 27, 28 };
+
+/* Partition fills and the P_Skip MV, as fill_ref / fill_mv / mvp_pskip in c64avc_cabac.c (plain loops): those are
+ * in the full L2 hot region on the DSP and unused there by the CABAC assembly, so the CAVLC path keeps its own. */
+static void cv_fill_ref(c64avc_mb_t *mb, int r0, int w4, int h4, int ref, int slot)
+{
+    int x, y;
+    for (y = 0; y < h4; y++) {
+        for (x = 0; x < w4; x++) {
+            mb->ref_l0[r0 + 4 * y + x] = (int8_t)ref;
+            mb->dpb_slot[r0 + 4 * y + x] = (int8_t)slot;
+        }
+    }
+}
+
+static void cv_fill_mv(c64avc_mb_t *mb, int r0, int w4, int h4, int mvx, int mvy)
+{
+    int x, y;
+    for (y = 0; y < h4; y++) {
+        for (x = 0; x < w4; x++) {
+            mb->mv_l0[r0 + 4 * y + x][0] = (int16_t)mvx;
+            mb->mv_l0[r0 + 4 * y + x][1] = (int16_t)mvy;
+        }
+    }
+}
+
+static uint32_t cv_mvp_pskip(const c64avc_dec_t *dec, uint32_t mb_x, const c64avc_mb_nb_t *na, const c64avc_mb_nb_t *nb)
+{
+    const uint16_t sid = dec->cur_slice_id;
+    const c64avc_mb_nb_t *nc;
+    int ra, rb, rc;
+    uint32_t ma, mb, mc;
+    if (!na || !nb) {
+        return 0u;
+    }
+    ra = na->ref_l0[0];
+    rb = nb->ref_l0[0];
+    ma = (ra >= 0) ? LD_MV(na->mv_l0[0]) : 0u;
+    mb = (rb >= 0) ? LD_MV(nb->mv_l0[0]) : 0u;
+    if ((ra == 0 && ma == 0u) || (rb == 0 && mb == 0u)) {
+        return 0u;
+    }
+    rc = MVP_NA;
+    mc = 0u;
+    if (mb_x + 1u < (uint32_t)dec->cur_mb_w && dec->top_mb[mb_x + 1u].slice_id == sid) {
+        nc = &dec->top_mb[mb_x + 1u];
+        rc = nc->ref_l0[0];
+        mc = (rc >= 0) ? LD_MV(nc->mv_l0[0]) : 0u;
+    } else if (mb_x > 0u && dec->top_mb[mb_x - 1u].slice_id == sid) {
+        nc = &dec->top_mb[mb_x - 1u];
+        rc = nc->ref_l0[3];
+        mc = (rc >= 0) ? LD_MV(nc->mv_l0[3]) : 0u;
+    }
+    return mvp_predict(ra, rb, rc, ma, mb, mc, 0);
+}
+
 #define CV_NB_TC(n, i, j) ((n)->mvd_abs[(i)][(j)])
 
 /* nC of luma 4x4 r (raster) */
@@ -484,9 +562,9 @@ static int cv_pskip(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t *na
     uint32_t mv;
     mb->mb_type = MB_P_SKIP;
     mb->flags = MBF_SKIP;
-    fill_ref(mb, 0, 4, 4, 0, dec->dpb.ref_list_l0[0]);
-    mv = mvp_pskip(dec, mb_x, na, nb);
-    fill_mv(mb, 0, 4, 4, (int16_t)mv, (int16_t)(mv >> 16), 0, 0);
+    cv_fill_ref(mb, 0, 4, 4, 0, dec->dpb.ref_list_l0[0]);
+    mv = cv_mvp_pskip(dec, mb_x, na, nb);
+    cv_fill_mv(mb, 0, 4, 4, (int16_t)mv, (int16_t)(mv >> 16));
     MB_QP_FROM_CUR(mb, dec);
     cv_zero_tc(mb, 0);
     return C64AVC_OK;
@@ -510,8 +588,7 @@ static int cv_mb_layer(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t 
         }
         itype = (int)t;
     } else if (t < 5u) {
-        static const uint8_t ptype[5] = { MB_P_16x16, MB_P_16x8, MB_P_8x16, MB_P_8x8, MB_P_8x8ref0 };
-        mb->mb_type = ptype[t];
+        mb->mb_type = cv_ptype[t];
     } else {
         if (t > 30u) {
             return C64AVC_ERR_BITSTREAM;
@@ -522,7 +599,7 @@ static int cv_mb_layer(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t 
         return cv_pcm(dec, mb, pps, mb_x);
     }
     if (itype == 0) {
-        static const uint8_t ipos[16] = { 7, 8, 13, 14, 9, 10, 15, 16, 19, 20, 25, 26, 21, 22, 27, 28 };
+        const uint8_t *const ipos = cv_ipos;
         int8_t mg[36];
         const uint32_t wl = intra_mode_nb4(na, dec->cur_cip), wt = intra_mode_nb4(nb, dec->cur_cip);
         int k;
@@ -592,12 +669,12 @@ static int cv_mb_layer(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t 
                 const int mvdx = cv_se(c), mvdy = cv_se(c);
                 uint32_t pmv;
                 int16_t mvx, mvy;
-                fill_ref(mb, rr, w4, h4, ref[p], dec->dpb.ref_list_l0[ref[p]]);
+                cv_fill_ref(mb, rr, w4, h4, ref[p], dec->dpb.ref_list_l0[ref[p]]);
                 pmv = mvp_partition(&g, mb->mb_type, rr, w4, ref[p]);
                 mvx = (int16_t)((int16_t)pmv + mvdx);
                 mvy = (int16_t)((int16_t)(pmv >> 16) + mvdy);
                 mvp_fill(&g, rr, w4, h4, ref[p], (uint32_t)(uint16_t)mvx | ((uint32_t)(uint16_t)mvy << 16));
-                fill_mv(mb, rr, w4, h4, mvx, mvy, 0, 0);
+                cv_fill_mv(mb, rr, w4, h4, mvx, mvy);
             }
         }
     }

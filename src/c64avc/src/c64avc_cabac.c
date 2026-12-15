@@ -1310,8 +1310,14 @@ static uint32_t mvp_predict(int ra, int rb, int rc, uint32_t ma, uint32_t mb, ui
     return mvp_median(ma, mb, mc);
 }
 
-#if !defined(MV_ASM)
-HOT_STATIC uint32_t mvp_partition(const mvp_grid_t *g, int mb_type, int r0, int bw4, int ref)
+/* (also on the DSP: the CAVLC parser uses them; the CABAC one has them in c64avc_cabac_mv.asm, so there they stay
+ * out of the full L2 hot region) */
+#if defined(MV_ASM)
+#define MVC_FN static
+#else
+#define MVC_FN HOT_STATIC
+#endif
+MVC_FN uint32_t mvp_partition(const mvp_grid_t *g, int mb_type, int r0, int bw4, int ref)
 {
     const int bx = r0 & 3, by = r0 >> 2;
     const int ia = MVP_CELL(bx - 1, by), ib = MVP_CELL(bx, by - 1);
@@ -1344,7 +1350,7 @@ HOT_STATIC uint32_t mvp_partition(const mvp_grid_t *g, int mb_type, int r0, int 
 
 /* Fill the partition's cells after its MV is known, making them available to the later partitions. A grid row
  * is w4 bytes of ref and w4 words of mv; rows are unrolled and predicated on h4 as in fill_mv(). */
-HOT_STATIC void mvp_fill(mvp_grid_t *g, int r0, int w4, int h4, int ref, uint32_t mv)
+MVC_FN void mvp_fill(mvp_grid_t *g, int r0, int w4, int h4, int ref, uint32_t mv)
 {
     const int c0 = MVP_CELL(r0 & 3, r0 >> 2);
     const uint32_t rw = (uint32_t)(uint8_t)ref * 0x01010101u;
@@ -1376,7 +1382,7 @@ HOT_STATIC void mvp_fill(mvp_grid_t *g, int r0, int w4, int h4, int ref, uint32_
         }
     }
 }
-#endif
+/* (was #endif of !MV_ASM) */
 
 /* 8.4.1.1: P_Skip mvL0 (refIdxL0 0, 16x16); na / nb as in c64avc_parse_mb_cabac() */
 HOT_STATIC uint32_t mvp_pskip(const c64avc_dec_t *dec, uint32_t mb_x,

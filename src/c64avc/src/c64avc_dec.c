@@ -1069,12 +1069,16 @@ extern C64_HOT int c64avc_dec_decode_slice_data_c64x(c64avc_dec_t *dec,
                                                      const c64avc_sps_t *sps,
                                                      const c64avc_pps_t *pps,
                                                      dec_bs_stream_t *bs);
-#define dec_decode_slice_data c64avc_dec_decode_slice_data_c64x
-#else
-static C64_HOT int dec_decode_slice_data(c64avc_dec_t *dec,
-                                         const c64avc_sps_t *sps,
-                                         const c64avc_pps_t *pps,
-                                         dec_bs_stream_t *bs)
+/* the C loop below on the DSP: CAVLC slices only (the assembly loop is CABAC's); the helpers by their DSP names */
+#define dec_bs_refill(bs, c, t)        c64avc_dec_bs_refill((bs), (c), (t))
+#define dec_finish_mb_row(d, s, y)     c64avc_dec_finish_mb_row((d), (s), (y))
+#define dec_bs_advance_base(bs, n)     c64avc_dec_bs_advance_base((bs), (n))
+#endif
+/* The C slice loop: every slice on the PC, CAVLC slices on the DSP (cic-aa-plugin) */
+static int dec_decode_slice_data_c(c64avc_dec_t *dec,
+                                   const c64avc_sps_t *sps,
+                                   const c64avc_pps_t *pps,
+                                   dec_bs_stream_t *bs)
 {
     uint32_t mb_w = (uint32_t)sps->mb_w;
     uint32_t mb_h = (uint32_t)sps->mb_h;
@@ -1215,7 +1219,6 @@ static C64_HOT int dec_decode_slice_data(c64avc_dec_t *dec,
 
     return C64AVC_OK;
 }
-#endif /* !_TMS320C6X */
 
 int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
                       uint32_t ts, c64avc_frame_t *out)
@@ -1407,7 +1410,12 @@ int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
                               (int)dec->sh.cabac_init_idc);
         }
 
-        rc = dec_decode_slice_data(dec, sps, pps, &bs);
+#ifdef _TMS320C6X
+        rc = pps->cabac ? c64avc_dec_decode_slice_data_c64x(dec, sps, pps, &bs)
+                        : dec_decode_slice_data_c(dec, sps, pps, &bs);
+#else
+        rc = dec_decode_slice_data_c(dec, sps, pps, &bs);
+#endif
         if (rc < 0) {
             dec->pic_active = 0u;
             dec->mbs_decoded = 0u;

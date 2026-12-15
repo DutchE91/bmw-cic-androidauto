@@ -3,7 +3,7 @@ decode with c64avc (host build) and FFmpeg, compare the I420 output byte for byt
 usage: python tools/c64avc_host/check_c64avc.py [--only cavlc|cabac] (FFMPEG env var: ffmpeg.exe)'''
 import os, subprocess as sp, sys, tempfile, pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-SRC = ROOT / 'src' / 'c64avc'
+SRC = ROOT / 'src' / 'c64avc' / 'src'
 ffmpeg = os.environ.get('FFMPEG', 'ffmpeg')
 CASES = [
     # name, size, x264 params, extra ffmpeg args
