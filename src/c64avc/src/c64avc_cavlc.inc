@@ -174,7 +174,7 @@ static const uint8_t cv_cbp_inter[48] = {
  * residual_block_cavlc (7.3.5.3.2, 9.2): nC (-1 for chroma DC), maxNumCoeff, startIdx (1 for AC blocks), the
  * coefficients at raster positions scan[startIdx + k] of dst (cleared first when coded). Returns TotalCoeff or < 0.
  */
-static int cv_block(c64avc_cabac_t *c, int nc, int max, int start, const uint8_t *scan, int16_t *dst, int nzero)
+static int cv_block_c(c64avc_cabac_t *c, int nc, int max, int start, const uint8_t *scan, int16_t *dst, int nzero)
 {
     int tc, t1, i, k, zeros_left, suffix, coeff;
     int level[16], run[16];
@@ -267,6 +267,25 @@ static int cv_block(c64avc_cabac_t *c, int nc, int max, int start, const uint8_t
     }
     return c->overflow ? C64AVC_ERR_BITSTREAM : tc;
 }
+
+#if (defined(_TMS320C6X) && !defined(C64AVC_C_ONLY)) || defined(C64AVC_TEST_ASM)
+/* The linear assembler commits the reader only on success. On fallback
+ * cv_block_c starts at exactly the same bit and rewrites any coded dst. */
+extern int cv_block_c64x(c64avc_cabac_t *, int, int, const uint8_t *, int16_t *,
+                         int *, const uint16_t *, const uint8_t *, const uint8_t *);
+
+static int cv_block(c64avc_cabac_t *c, int nc, int max, int start,
+                    const uint8_t *scan, int16_t *dst, int nzero)
+{
+    int levels[16];
+    int n = cv_block_c64x(c, nc, max, scan + start, dst, levels,
+                          cv_token[0], cv_total[0], cv_run[0]);
+    if (n >= 0) return n;
+    return cv_block_c(c, nc, max, start, scan, dst, nzero);
+}
+#else
+#define cv_block cv_block_c
+#endif
 
 static const uint8_t cv_ident16[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
 /* luma 4x4 blocks in z-scan (blkIdx) order -> raster */
