@@ -1101,6 +1101,50 @@ static int dec_cavlc_more(const c64avc_dec_t *dec, const dec_bs_stream_t *bs)
     return c64avc_cavlc_bitpos(dec, bs->buf) < stop;
 }
 
+/* A zero-MV P_Skip supplies ref0 + MV(0,0) as neighbour A for the
+ * next MB. Thus the remainder of the same skip run, up to the row edge,
+ * has identical prediction, QPs, neighbour state and deblock metadata.
+ * Transfer packed Y and UV because DPB and L2 row strides differ.
+ * The two reference banks are idle at batch entry and until the wait. */
+#if defined(_TMS320C6X) && !defined(C64AVC_C_ONLY)
+#define CV_STRIP_ASM
+extern void cv_skip_edges_c64x(c64avc_mb_nb_t *top, c64avc_row_dbk_mb_t *dbk, unsigned count);
+extern void cv_copy_skip_c64x(uint8_t *dst, const uint8_t *src, unsigned wide);
+typedef char cv_skip_layout_check[
+    (offsetof(c64avc_l2scr_t, row_uv) == 16u * 1280u &&
+     C64AVC_MAX_WIDTH == 1280u && sizeof(((c64avc_l2scr_t *)0)->ref_buf) >= 24u * 128u) ? 1 : -1];
+#endif
+
+static C64_HOT void dec_skip_strip(c64avc_dec_t *dec, uint32_t x, uint32_t y, uint32_t n, unsigned slot)
+{
+    c64avc_l2scr_t *scr = dec->scr;
+    const c64avc_dpb_pic_t *ref = &dec->dpb.pics[slot];
+    uint8_t *buf = (uint8_t *)(void *)&scr->ref_buf;
+    unsigned px = x * 16u, width = n * 16u;
+#ifndef CV_STRIP_ASM
+    unsigned i;
+#endif
+    c64avc_qdma_copy_2d(buf, width, ref->y + y * 16u * C64AVC_DPB_STRIDE_Y + px,
+                        C64AVC_DPB_STRIDE_Y, width, 16u);
+    c64avc_qdma_copy_2d(buf + 16u * width, width, ref->uv + y * 8u * C64AVC_DPB_STRIDE_UV + px,
+                        C64AVC_DPB_STRIDE_UV, width, 8u);
+#ifdef CV_STRIP_ASM
+    cv_skip_edges_c64x(&scr->next_top[x], &scr->row_dbk[x], n - 1u);
+#else
+    for (i = 1; i < n; ++i) {
+        scr->next_top[x+i] = scr->next_top[x];
+        scr->row_dbk[x+i] = scr->row_dbk[x];
+    }
+#endif
+    c64avc_qdma_wait(scr);
+#ifdef CV_STRIP_ASM
+    cv_copy_skip_c64x(&scr->row_y[0][px], buf, n == 8u);
+#else
+    for (i = 0; i < 16; ++i) memcpy(&scr->row_y[i][px], buf + i * width, width);
+    for (i = 0; i < 8; ++i) memcpy(&scr->row_uv[i][px], buf + (16u + i) * width, width);
+#endif
+}
+
 /* Decode all MBs in one slice (hot loop) */
 #ifdef _TMS320C6X
 extern C64_HOT int c64avc_dec_decode_slice_data_c64x(c64avc_dec_t *dec,
@@ -1140,7 +1184,7 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
     while (mb_idx < total_mbs) {
         uint32_t batch_x0 = mb_x;
         uint32_t n = 0u;
-        int has_pref0 = 0;
+        int has_pref0 = 0, strip = 0;
         c64avc_mc_job_t pref0_job;
         int eos = 0, cv_run_end = 0;
 
@@ -1159,7 +1203,7 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
             row_dirty = 0;
         }
 
-        /* Phase 1: CABAC-parse up to C64AVC_MB_BATCH MBs consecutively (keeps CABAC hot in 16 KB L1P) */
+        /* Phase 1: parse a batch or identify a uniform CAVLC strip. */
         while (n < C64AVC_MB_BATCH) {
             c64avc_mb_t *mb = &dec->scr->mb[n];
             uint32_t cx = batch_x0 + n;
@@ -1203,7 +1247,8 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
             }
 
             dec_update_mb_state(dec, mb, pps, cx);
-            if (!pps->cabac) {
+            if (!pps->cabac && mb->mb_type != MB_P_SKIP) {
+                /* The P_Skip state update already clears both nC edges. */
                 c64avc_cavlc_store_nc(dec, mb, cx);
             }
             dec->mbs_decoded++;
@@ -1216,6 +1261,25 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
                 /* after a coded MB, or after the last MB of a skip run: more_rbsp_data(); inside a run: go on */
                 eos = (mb->mb_type != MB_P_SKIP || cv_run_end) ? !dec_cavlc_more(dec, bs) : 0;
             }
+
+#ifndef C64AVC_NO_SKIP_STRIPS
+            if (n == 1u && !pps->cabac && mb->mb_type == MB_P_SKIP && !dec->sh.wp_active &&
+                mb->mv_l0[0][0] == 0 && mb->mv_l0[0][1] == 0 && mb->dpb_slot[0] >= 0 &&
+                (unsigned)mb->dpb_slot[0] < C64AVC_MAX_DPB) {
+                int32_t left = CV_SKIP_STATE(&dec->cabac);
+                if (left >= 3 && mb_w - cx >= 4u &&
+                    dec->dpb.pics[(unsigned)mb->dpb_slot[0]].y != NULL &&
+                    dec->dpb.pics[(unsigned)mb->dpb_slot[0]].uv != NULL) {
+                    strip = 1;
+                    n = left >= 7 && mb_w - cx >= 8u ? 8u : 4u;
+                    CV_SKIP_STATE(&dec->cabac) = left - (int32_t)(n - 1u);
+                    dec->mbs_decoded += n - 1u;
+                    mb_idx += n - 1u;
+                    eos = (left == (int32_t)(n - 1u)) && !dec_cavlc_more(dec, bs);
+                    break;
+                }
+            }
+#endif
 
             /* Pre-submit MB 0's QDMA right away so it overlaps MBs 1..3 CABAC parsing! */
             if (n == 1u && eos == 0 && cx + 1u < mb_w &&
@@ -1233,7 +1297,10 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
         {
             PROF_TIMER(t0);
             PROF_BEGIN(t0);
-            c64avc_reconstruct_mb_batch(dec, batch_x0, mb_y, n, has_pref0, &pref0_job);
+            if (strip)
+                dec_skip_strip(dec, batch_x0, mb_y, n, (unsigned)dec->scr->mb[0].dpb_slot[0]);
+            else
+                c64avc_reconstruct_mb_batch(dec, batch_x0, mb_y, n, has_pref0, &pref0_job);
             PROF_END(t0, recon);
         }
 

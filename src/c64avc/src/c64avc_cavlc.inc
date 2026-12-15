@@ -16,7 +16,6 @@
  */
 
 /* ---------------- bit reader ---------------- */
-#define CV_SKIP_STATE(c) (*(int32_t *)(void *)&(c)->ctx[0])   /* mb_skip_run state, see c64avc_cavlc_mb() */
 
 static void cv_fill(c64avc_cabac_t *c)
 {

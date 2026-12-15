@@ -409,6 +409,7 @@ void c64avc_dpb_pad_rows(c64avc_dpb_pic_t *pic, uint32_t width, uint32_t height,
 /* ---------------- CABAC & MB Syntax (c64avc_cabac.c / .asm) ---------------- */
 
 /* CAVLC (c64avc_cavlc.inc, in c64avc_cabac.c) */
+#define CV_SKIP_STATE(c) (*(int32_t *)(void *)&(c)->ctx[0])   /* mb_skip_run state, see c64avc_cavlc_mb() */
 void c64avc_cavlc_init(c64avc_dec_t *dec, const c64avc_pps_t *pps, const uint8_t *p, const uint8_t *end, int bit_off);
 uint32_t c64avc_cavlc_bitpos(const c64avc_dec_t *dec, const uint8_t *b);
 int c64avc_cavlc_mb(c64avc_dec_t *dec, c64avc_mb_t *mb, uint32_t mb_x, uint32_t mb_y, int *run_end);
