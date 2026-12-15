@@ -270,6 +270,11 @@ void aal1_tick(void)
         l1_tick();
 }
 
+int aal1_state(void)
+{
+    return g_started > 0 ? l1_state() : 0;
+}
+
 unsigned long aal1_flips(void)
 {
     return g_flips;

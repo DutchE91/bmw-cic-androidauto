@@ -12,6 +12,7 @@ void aal1_take(void);                 /* the plugin showed its list {29}: L1 is 
 void aal1_assert(void);               /* right after a show list of the plugin's own */
 void aal1_handback(const char *why);  /* the screen goes back (menu, camera, end); idempotent */
 void aal1_tick(void);                 /* HMI thread, every auto tick */
+int aal1_state(void);                  /* L1ST_* (l1_layer.h): 3 = blocked by HmiMain's cid 28 */
 unsigned long aal1_flips(void);       /* pictures flipped onto L1 so far */
 unsigned long aal1_hmi_shows(void);   /* HmiMain's show lists on display 0 so far (the hook) */
 #ifdef __cplusplus

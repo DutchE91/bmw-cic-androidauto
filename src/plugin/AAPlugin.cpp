@@ -422,7 +422,6 @@ static int g_iba_sig_bad = 0;
 static void *g_iba_cm = 0, *g_iba_aux = 0, *g_iba_vcm = 0, *g_iba_sink = 0;
 static void* g_iba_mgr = 0;
 static unsigned g_iba_sequence = 0;
-static unsigned char g_iba_alpha = 0;
 static int g_iba_layer = 0, g_iba_source_changed = 0, g_iba_previous_source = 0;
 static int g_iba_suspended = 0;
 static short g_iba_rect[2][4];
@@ -431,7 +430,6 @@ static const char* const kIbaNames[] = {"check", "request audio C4", "select fil
  "connect video 8->1", "start video", "show layer", "stop video",
  "disconnect video", "release audio", "waiting for ACK", "video running", "finished", "failed"};
 /* HmiMain LayerToolkit helper (enable layer 26), as the factory USB player uses it. */
-static const unsigned long kLayerHelper = 0x08add9d4UL;
 static void* iba_off(void* p, unsigned n) { return (char*)p + n; }
 static int iba_before(const char* tag) {
     if (g_logs) { char b[112]; unsigned n = put_str(b, 0, "BEFORE "); n = put_str(b, n, tag); b[n] = 0; alog(b); }
@@ -562,43 +560,6 @@ static int g_dsp_attempted = 0;
 static void put_file(const char* path, const char* text) {
     int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (f >= 0) { unsigned n = 0; while (text[n]) ++n; write(f, text, n); close(f); }
-}
-static void geom_load(short* g) {
-    static const short def[8] = AAP_GEOM_NORMAL;
-    for (int i = 0; i < 8; ++i) g[i] = def[i];
-    /* geom.txt (optional, e.g. with video.txt on an E60) replaces the built-in geometry */
-    int f = open(AAP_GEOM_TXT, 0);
-    if (f < 0) return;
-    char b[80]; int n = read(f, b, sizeof b - 1); close(f);
-    if (n <= 0) return;
-    b[n] = 0; int k = 0, v = 0, neg = 0, in = 0; short t[8];
-    for (int i = 0; i <= n && k < 8; ++i) {
-        char c = b[i];
-        if (c >= '0' && c <= '9') { v = v * 10 + (c - '0'); in = 1; }
-        else if (c == '-' && !in) neg = 1;
-        else if (in) { t[k++] = (short)(neg ? -v : v); v = 0; neg = 0; in = 0; }
-    }
-    if (k == 8) for (int i = 0; i < 8; ++i) g[i] = t[i];
-}
-static int iba_apply_geometry(bmw::PluginApp*) {
-    /* The BMW DVD service never publishes norm/format here (we feed the DSP ourselves):
-     * native PAL geometry is the fallback if the scaler refuses the AA rectangle. */
-    typedef void* (*Factory)(); typedef int (*Geometry)(void*, short, short, short, short*);
-    if (!iba_before("geometry")) return 0;
-    void* defs = ((Factory)iba_a(0x08938a00UL))(); if (!defs) return 0;
-    short native[2][4];
-    int ok = ((Geometry)iba_a(0x08938b60UL))(defs, 1, 0, 0, native[0]) && ((Geometry)iba_a(0x08938b60UL))(defs, 2, 0, 0, native[1]);
-    short g[8]; geom_load(g);
-    typedef int (*Rect)(void*, short, short, short, short);
-    int okin = ((Rect)iba_a(0x08ce4408UL))(iba_off(g_iba_sink, 0xb78), g[0], g[1], g[2], g[3]);
-    int okout = okin && ((Rect)iba_a(0x08ce464cUL))(iba_off(g_iba_sink, 0xbfc), g[4], g[5], g[6], g[7]);
-    if (!okout) {
-        alog("AA geometry refused -> native DVD window");
-        if (!ok) return 0;
-        if (!((Rect)iba_a(0x08ce4408UL))(iba_off(g_iba_sink, 0xb78), native[0][0], native[0][1], native[0][2], native[0][3])) return 0;
-        if (!((Rect)iba_a(0x08ce464cUL))(iba_off(g_iba_sink, 0xbfc), native[1][0], native[1][1], native[1][2], native[1][3])) return 0;
-    }
-    return 1;
 }
 static int iba_route_ours(bmw::PluginApp* app) {
     typedef int (*Valid)(void*); typedef int (*Get)(void*, int*); typedef int (*Table)(void*, int, int*);
@@ -750,10 +711,91 @@ static void menu_hold(long now) {
     if (n == seen) return;
     seen = n; int cids[1] = {l1_cid()}; g_lmgr_show(cids, 1, 0); aal1_assert(); g_menu_reasserts++;
 }
+/* ---- camera / PDC guard, as the CarPlay port's (cpl_hmi.cpp, with its author's agreement) ----
+ * A view is on screen when HmiMain blocks L1 (it showed cid 28: camera / video) or the active application is 11..13
+ * (parking / PDC / rear / top view, side view, night vision). Then: L1 handed back, the menu alpha back, and HmiMain
+ * re-applies its OWN list (commit), never {256} alone, which would drop the camera's cid 28. The addresses per
+ * HmiMain build are theirs; a build without a row, or with failed checks, gets {256} and L1-blocked detection only. */
+struct CamBuild { const char* profile; unsigned long appmgr, app_vptr, commit, commit_sig0, commit_sig1, draw_begin, draw_end; int need_tuiv; };
+static CamBuild kCamBuilds[] = {
+    {"B1107-501-1121A (E60 LCI)", 0x092dff88UL, 0x091e01b4UL, 0x08aec5ecUL, 0x4f222fe6UL, 0x88015041UL, 0x08aee7a0UL, 0x08aeb724UL, 0},
+    {"B1009-500-1019C (US E9x, Build 91)", 0x08ffc438UL, 0x08f1a65cUL, 0x08a0724cUL, 0x4f222fe6UL, 0x88015041UL, 0x08a09400UL, 0x08a06384UL, 1},
+    {"9283417A (E9x)", 0x092e1100UL, 0x091e1320UL, 0x08aed47cUL, 0x4f222fe6UL, 0x88015041UL, 0x08aef630UL, 0x08aec5b4UL, 0},
+    {"B1107-501-1123S (F30 Rev 76617)", 0x092e1918UL, 0x091e1afcUL, 0x08aed884UL, 0x4f222fe6UL, 0x88015041UL, 0x08aefa38UL, 0x08aec9bcUL, 0},
+    {"B1203-490-1135A (9278067A, China)", 0x092f2634UL, 0x091f1e0cUL, 0x08af81e0UL, 0x4f222fe6UL, 0x88015041UL, 0x08afa394UL, 0x08af7318UL, 0},
+    {"B1203-490-1143A (E89 China)", 0x092f3f84UL, 0x091f3750UL, 0x08af8ca4UL, 0x4f222fe6UL, 0x88015041UL, 0x08afae58UL, 0x08af7ddcUL, 0},
+    {"B1107-501-1123C (F-series Japan)", 0x092e0668UL, 0x091e0894UL, 0x08aeccd0UL, 0x4f222fe6UL, 0x88015041UL, 0x08aeee84UL, 0x08aebe08UL, 0},
+    {"B1203-490-1215A (F-series China)", 0x092f5b34UL, 0x091f4ffcUL, 0x08af931cUL, 0x4f222fe6UL, 0x88015041UL, 0x08afb4d0UL, 0x08af8454UL, 0},
+    {"L5 B1107-501-1121A (Rolls-Royce)", 0x092ddbc8UL, 0x091ddee0UL, 0x08ae61f4UL, 0x4f222fe6UL, 0x88015041UL, 0x08ae83a8UL, 0x08ae532cUL, 0},
+    {"L5 B1203-490-1207A (Rolls-Royce China)", 0x092f28e4UL, 0x091f2164UL, 0x08af2d48UL, 0x4f222fe6UL, 0x88015041UL, 0x08af4efcUL, 0x08af1e80UL, 0},
+    {"B1103-500-1048A (E9x LCI, C16A)", 0x0929c044UL, 0x091a1790UL, 0x08ac8d24UL, 0x4f222fe6UL, 0x88015041UL, 0x08acaed8UL, 0x08ac7e5cUL, 0},
+    {"B1009-500-1023BJ (Build 106)", 0x08ffc020UL, 0x08f1a244UL, 0x08a06e84UL, 0x4f222fe6UL, 0x88015041UL, 0x08a09038UL, 0x08a05fbcUL, 1},
+    {"B1009-500-1023C (Build 107)", 0x08ffb2b0UL, 0x08f19574UL, 0x08a06304UL, 0x4f222fe6UL, 0x88015041UL, 0x08a084b8UL, 0x08a0543cUL, 1},
+    {"B1103-500-1049A (Build 44)", 0x0929c104UL, 0x091a1850UL, 0x08ac8df0UL, 0x4f222fe6UL, 0x88015041UL, 0x08acafa4UL, 0x08ac7f28UL, 0},
+    {"B1009-500-1023AJ (Build 100)", 0x08ffc040UL, 0x08f1a264UL, 0x08a06e88UL, 0x4f222fe6UL, 0x88015041UL, 0x08a0903cUL, 0x08a05fc0UL, 1},
+    {"B1009-500-1023B (Build 103)", 0x08ffb2b0UL, 0x08f19574UL, 0x08a06308UL, 0x4f222fe6UL, 0x88015041UL, 0x08a084bcUL, 0x08a05440UL, 1},
+    {"B1107-501-1123I (Build 23)", 0x092e0850UL, 0x091e0a78UL, 0x08aecebcUL, 0x4f222fe6UL, 0x88015041UL, 0x08aef070UL, 0x08aebff4UL, 0},
+};
+static const CamBuild* g_cam_b = 0;
+static int g_cam_armed = 0;
+static void cam_arm() {
+    if (g_cam_armed || !g_iba_mgr || !g_iba_profile) return;
+    g_cam_armed = 1;
+    const CamBuild* b = 0;
+    for (unsigned i = 0; i < IBA_N(kCamBuilds); ++i)
+        if (str_eq(kCamBuilds[i].profile, g_iba_profile->name)) b = &kCamBuilds[i];
+    if (!b) { alog("camera guard: no row for this HmiMain build"); return; }
+    typedef void* (*Draw)(); void* draw = ((Draw)iba_a(0x08ae34e4UL))();
+    void* self = dlopen(0, 2);
+    unsigned long* appvt = self ? (unsigned long*)dlsym(self, "_ZTV22CHmiApplicationManager") : 0;
+    unsigned long* mvt = *(unsigned long**)g_iba_mgr;
+    unsigned long* dvt = draw ? *(unsigned long**)draw : 0;
+    int ok = appvt && (unsigned long)appvt + 8 == b->app_vptr && *(unsigned long*)b->appmgr == b->app_vptr &&
+             mvt && mvt[18] == b->commit && *(const unsigned long*)b->commit == b->commit_sig0 &&
+             *(const unsigned long*)(b->commit + 4) == b->commit_sig1 &&
+             dvt && dvt[11] == b->draw_begin && dvt[9] == b->draw_end;
+    alog_val("camera guard armed (CarPlay port's checks)", ok);
+    if (ok) g_cam_b = b;
+}
+/* the active application (word 15 of the application manager), -1 unknown */
+static int cam_app() {
+    if (!g_cam_b || *(unsigned long*)g_cam_b->appmgr != g_cam_b->app_vptr) return -1;
+    return (int)((unsigned long*)g_cam_b->appmgr)[15];
+}
+/* HmiMain re-applies its own list: menu alpha back, dirty flag (mgr + 4), commit. */
+static void cam_give_back() {
+    typedef void* (*Draw)(); void* draw = ((Draw)iba_a(0x08ae34e4UL))();
+    if (!g_iba_mgr || !draw) return;
+    unsigned long* vt = *(unsigned long**)g_iba_mgr; unsigned long* dvt = *(unsigned long**)draw;
+    typedef int (*Begin)(void*); typedef void (*End)(void*); typedef void (*Commit)(void*);
+    typedef int (*GetAlpha)(void*, unsigned, unsigned char*); typedef void (*SetAlpha)(void*, unsigned, unsigned);
+    int d = ((Begin)dvt[11])(draw);
+    int i = menu_find_layer(); if (i < 0) i = g_menu_idx;
+    if (i >= 0) {
+        unsigned char a = 0;
+        if (((GetAlpha)vt[15])(g_iba_mgr, (unsigned)i, &a) && a == 0)
+            ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)i, g_menu_saved ? g_menu_saved : 255);
+    }
+    unsigned long* dirty = (unsigned long*)g_iba_mgr + 1;
+    if (*dirty != 1) *dirty = 1;
+    ((Commit)vt[18])(g_iba_mgr);
+    if (d == 1) ((End)dvt[9])(draw);
+    if (*dirty == 1) {   /* not applied: at least menu and camera */
+        LmgrShow f = lmgr_show_fn(); int cids[2] = {256, 28}; int rc = f ? f(cids, 2, 0) : -1;
+        alog_val("camera guard: HmiMain did not re-apply, list {256, 28} rc", rc);
+    }
+    g_menu_idx = -1; g_menu_saved = 255;
+}
 static void menu_restore() {
+    aal1_handback("menu back");          /* every way back to the HMI hands L1 back first (idempotent) */
     if (!g_menu_hidden) return;
     g_menu_hidden = 0;
-    aal1_handback("menu back");
+    if (g_cam_b) {                       /* HmiMain's own list: keeps a camera's cid 28 */
+        cam_give_back();
+        alog_val("HmiMain's own list re-applied, re-asserts", g_menu_reasserts);
+        g_menu_reasserts = 0; g_menu_last = 0; g_menu_hold_on = 0; g_l1_listed = 0;
+        return;
+    }
     if (g_menu_idx >= 0 && g_iba_mgr) {
         unsigned long* vt = *(unsigned long**)g_iba_mgr;
         typedef void (*SetAlpha)(void*, unsigned, unsigned);
@@ -774,37 +816,26 @@ static void menu_restore() {
  *    no IBA step on the sink (iba_do waits), focus events held back;
  *  - view gone, source 8 again: our geometry and the fade-in are applied again (AA picture back);
  *  - view gone, source left at 0: the display is closed normally and started again. */
-static void geo_reset();
+static int g_parked = 0;
+static volatile int g_park_drop = 0;     /* display being stopped while hidden: forget, never re-show */
 static void cam_tick() {
     long now = mono_ms();
-    int cur = -1;
-    if ((g_iba_layer || g_iba_source_changed) && g_iba_sink) {
-        typedef int (*Valid)(void*); typedef int (*Get)(void*, int*);
-        void* src = iba_off(g_iba_sink, 0xc80);
-        if (!((Valid)iba_a(0x08d1ae64UL))(src) || !((Get)iba_a(0x08ce4890UL))(src, &cur)) cur = -1;
-    }
-    static int last = -2;
-    if (cur != last) { last = cur; alog_val("camera guard: sink source", cur); }   /* car test: which source the camera uses */
-    typedef void (*SetAlpha)(void*, unsigned, unsigned);
-    if (cur > 0 && cur != 8 && !g_cam_view) {
+    static int last_v = -1;
+    cam_arm();
+    int app = cam_app();
+    int view = (app >= 11 && app <= 13) || aal1_state() == 3;   /* PDC / camera app, or L1 blocked by cid 28 */
+    if (view != last_v) { last_v = view; alog_val("camera guard: view on screen", view); alog_val("  active application", app); }
+    if (view && !g_cam_view) {
         g_cam_view = 1; g_cam_gone_ms = 0;
-        { int f = open(AAP_CAM_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }   /* step B: cicaalive gives L1 back */
-        aal1_handback("camera");
-        alog_val("camera guard: view on screen, sink source", cur);
-        menu_restore();
-        if (g_iba_layer && g_iba_mgr) ((SetAlpha)(*(unsigned long**)g_iba_mgr)[14])(g_iba_mgr, 26, g_iba_alpha);
-    } else if (g_cam_view && cur >= 0 && (cur == 0 || cur == 8)) {
+        { int f = open(AAP_CAM_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }
+        menu_restore();                  /* L1 back, HmiMain's own list (cid 28 kept) */
+    } else if (view) {
+        aal1_handback("camera");          /* also if our list came up while the view was not known yet */
+    } else if (g_cam_view) {
         g_cam_view = 0; g_cam_gone_ms = now;
         unlink(AAP_CAM_FLAG);
-        alog_val("camera guard: view gone, sink source", cur);
-        if (cur == 8 && g_iba_layer) {
-            geo_reset();                                     /* our rectangles again, fade-in again */
-            if (g_iba_mgr) ((SetAlpha)(*(unsigned long**)g_iba_mgr)[14])(g_iba_mgr, 26, 0);
-            menu_hide_for_video();
-        } else if (g_live_disp) {
-            alog("camera guard: video source not given back -> display closed and started again");
-            g_live_user = 0; g_cam_resume = 1;
-        }
+        alog("camera guard: view gone");
+        if (g_iba_layer && !g_parked) menu_hide_for_video();   /* L1 again: our list once a picture is on it */
     }
     /* g_cam_resume: aa_poll_thread starts the display again once the close has finished */
 }
@@ -814,63 +845,24 @@ static void cam_tick() {
  * a moment, then the small PAL window"). So the rectangles are compared with what we saw
  * last time and our geometry is applied again whenever someone changed them. The layer
  * is made visible after 4 ticks without a correction, at the latest after 12 ticks. */
-static short g_geo_seen[2][4];
-static int g_geo_stable = 0, g_geo_ticks = 0, g_geo_visible = 0;
-static void geo_reset() {
-    for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j) g_geo_seen[i][j] = 0;
-    g_geo_stable = g_geo_ticks = g_geo_visible = 0;
-}
-static void geo_read(short r[2][4]) {
-    for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j)
-        r[i][j] = ((short*)iba_off(g_iba_sink, (i ? 0xbfc : 0xb78) + 124))[j];
-}
-/* Fast switch (fastswitch.on): leaving AA only hides layer 26 and gives Carmine L1 back
- * (AAP_PARK_FLAG, cicaalive); IBA, cicaalive, the DSP session and the decoder keep running,
- * so coming back is immediate (no IBA start, no new DSP session, no IDR wait). */
+/* Fast switch (fastswitch.on): leaving AA only gives Carmine L1 back (AAP_PARK_FLAG, cicaalive); IBA, cicaalive, the
+ * DSP session and the decoder keep running, so coming back is immediate (no IBA start, no new DSP session, no IDR). */
 /* g_park_want: defined above (key_dispatch hides AA at once) */
-static int g_parked = 0;
-static volatile int g_park_drop = 0;     /* display being stopped while hidden: forget, never re-show */
+/* (g_parked, g_park_drop: above cam_tick) */
 static void park_tick(bmw::PluginApp* app) {
     if (g_park_drop) { g_park_drop = 0; g_parked = 0; g_park_want = 0; unlink(AAP_PARK_FLAG); return; }
     if (g_park_want == g_parked || !g_iba_mgr) return;
-    unsigned long* vt = *(unsigned long**)g_iba_mgr;
-    typedef void (*SetAlpha)(void*, unsigned, unsigned);
-    typedef void (*Enable)(int);
     if (g_park_want) {
         if (!g_iba_layer) return;
         int fd = open(AAP_PARK_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (fd >= 0) close(fd);
         menu_restore();
-        ((SetAlpha)vt[14])(g_iba_mgr, 26, g_iba_alpha);
-        ((Enable)iba_a(kLayerHelper))(0);
         g_parked = 1; g_live_disp = 0; alog("fast switch: AA hidden, decoder keeps running");
     } else {
         unlink(AAP_PARK_FLAG);
-        ((Enable)iba_a(kLayerHelper))(1);
-        ((SetAlpha)vt[14])(g_iba_mgr, 26, 255);
         menu_hide_for_video();
         g_parked = 0; g_live_disp = 1; g_live_disp_ms = mono_ms();
         alog("fast switch: AA shown again");
         app->triggerEvent(EVENT_OPEN_AA);
-    }
-}
-static void geometry_hold(bmw::PluginApp* app) {
-    if (g_parked) return;                /* fast switch: layer hidden on purpose */
-    if (!g_iba_layer || !g_iba_sink || !g_iba_mgr) {
-        for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j) g_geo_seen[i][j] = 0;
-        g_geo_stable = g_geo_ticks = g_geo_visible = 0;
-        return;
-    }
-    if (g_cam_view) return;              /* the camera's own rectangles: never "corrected" (issue 47) */
-    short cur[2][4]; geo_read(cur);
-    int changed = 0;
-    for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j) if (cur[i][j] != g_geo_seen[i][j]) changed = 1;
-    if (changed) { g_geo_stable = 0; iba_apply_geometry(app); geo_read(g_geo_seen); }
-    ++g_geo_ticks; ++g_geo_stable;
-    if (!g_geo_visible && (g_geo_stable >= 4 || g_geo_ticks >= 12)) {
-        unsigned long* vt = *(unsigned long**)g_iba_mgr;
-        typedef void (*SetAlpha)(void*, unsigned, unsigned);
-        ((SetAlpha)vt[14])(g_iba_mgr, 26, 255);
-        g_geo_visible = 1; alog("video layer visible");
     }
 }
 /* One step of the native flow (HMI thread only). */
@@ -890,11 +882,8 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
         if (!iba_snapshot_rect()) return;
     }
     if (op == IBA_SHOW) {
-        if (*(unsigned long*)iba_a(0x091fda28UL) != 0) { g_iba.failed = 1; iba_ui(app, "Video layer busy with another client"); return; }
-        if (!iba_route_ours(app)) return;
         if (!live_prepare(app)) return;
-        if (!iba_apply_geometry(app)) return;
-        if (!iba_before("show layer26")) return;
+        if (!iba_before("show (L1)")) return;
         typedef void* (*Draw)(); void* draw = ((Draw)iba_a(0x08ae34e4UL))();
         if (!draw) { g_iba.failed = 1; return; }
         unsigned long* vt = *(unsigned long**)draw;
@@ -904,45 +893,24 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
         vt = *(unsigned long**)g_iba_mgr;
         if (vt[14] != iba_a(0x08af0210UL) || vt[15] != iba_a(0x08af0278UL)) { g_iba.failed = 1; return; }
         typedef int (*GetAlpha)(void*, unsigned, unsigned char*);
-        if (!((GetAlpha)vt[15])(g_iba_mgr, 26, &g_iba_alpha)) { g_iba.failed = 1; return; }
         g_iba.issue(op, 0, mono_ms());
-        typedef void (*SetAlpha)(void*, unsigned, unsigned);
-        /* Layer 26 starts transparent; geometry_hold() makes it visible once the CIC has
-           stopped changing the rectangles (no flash of a wrong-sized picture). */
-        ((SetAlpha)vt[14])(g_iba_mgr, 26, 0);
-        typedef void (*Enable)(int); ((Enable)iba_a(kLayerHelper))(1); g_iba_layer = 1;
+        g_iba_layer = 1;                 /* "display shown": the picture is on L1 only, layer 26 is not used */
         g_iba.ack(op, 0, 1);
-        menu_hide_for_video();   /* L1 route: always (the picture is only on L1) */
+        menu_hide_for_video();
         return;
     }
-    if (g_iba.stopping && !live_reap()) return;
-    if (op == IBA_STOP && !iba_route_ours(app)) return;
-    if (op == IBA_STOP && g_iba_layer) {
-        if (!iba_before("hide layer26")) return;
+    if (g_iba.stopping && g_iba_layer) {   /* screen back to the HMI first */
         menu_restore();
-        typedef void (*Enable)(int); ((Enable)iba_a(kLayerHelper))(0); g_iba_layer = 0;
-        unsigned long* vt = *(unsigned long**)g_iba_mgr;
-        typedef void (*SetAlpha)(void*, unsigned, unsigned);
-        ((SetAlpha)vt[14])(g_iba_mgr, 26, g_iba_alpha);
+        g_iba_layer = 0;
     }
-    if (op == IBA_START && (!iba_idle_sink() || !iba_snapshot_rect())) return;
+    if (g_iba.stopping && !live_reap()) return;
     if (!iba_before(kIbaNames[op])) return;
     unsigned h = iba_handle();
     if (!g_iba.issue(op, h, mono_ms())) return;
     int rc = 0;
     typedef int (*Connection)(void*, unsigned short, unsigned short);
-    typedef int (*VideoConnection)(void*, unsigned short, int, int);
-    typedef int (*SinkRun)(void*, unsigned short);
     if (op == IBA_AUDIO) rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), (unsigned short)h, 0xc4);
     else if (op == IBA_RELEASE) rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), (unsigned short)h, 0xc4);
-    else if (op == IBA_CONNECT) rc = ((VideoConnection)iba_a(0x08ce111cUL))(iba_off(g_iba_vcm, 0x6c8), (unsigned short)h, 8, 1);
-    else if (op == IBA_DISCONNECT) rc = ((VideoConnection)iba_a(0x08ce135cUL))(iba_off(g_iba_vcm, 0x760), (unsigned short)h, 8, 1);
-    else if (op == IBA_START) {
-        typedef int (*SetSource)(void*, int, unsigned char);
-        g_iba_source_changed = 1;
-        rc = ((SetSource)iba_a(0x08ce48e0UL))(iba_off(g_iba_sink, 0xc80), 8, 0);
-        if (rc) rc = ((SinkRun)iba_a(0x08ce40e4UL))(iba_off(g_iba_sink, 0xa48), (unsigned short)h);
-    } else if (op == IBA_STOP) rc = ((SinkRun)iba_a(0x08ce42c0UL))(iba_off(g_iba_sink, 0xae0), (unsigned short)h);
     alog_val(kIbaNames[op], rc);
     if (!rc) g_iba.ack(op, h, 0);
 }
@@ -1325,7 +1293,6 @@ static void auto_tick(bmw::PluginApp* app) {
     aal1_tick();
     menu_hold(mono_ms());
     park_tick(app);
-    geometry_hold(app);
     pthread_mutex_lock(g_auto_mtx);
     /* Also keep ticking while the camera view is on (cam_tick() watches it) and while a
        park / unpark is pending. MENU parks in the focus handler itself (key_dispatch). */

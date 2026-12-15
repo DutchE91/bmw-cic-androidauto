@@ -61,8 +61,7 @@ struct IbaState {
    if(!sent[IBA_FILE])return IBA_FILE;
    if(!deck_ready)return IBA_WAIT;
   }
-  if(!sent[IBA_CONNECT])return IBA_CONNECT;
-  if(!sent[IBA_START])return IBA_START;
+  /* L1 route (as the CarPlay port): no video connection 8->1 and no DVD sink start; the picture is only on L1 */
   if(!sent[IBA_SHOW])return IBA_SHOW;
   /* BT Audio: give C4 back right after the start (the request itself is kept: the
      start sequence was only ever tested with it; it interrupts the CIC source for
