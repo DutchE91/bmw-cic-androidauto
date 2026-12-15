@@ -44,7 +44,75 @@ static uint64_t g_vid_gap_us;
 static int g_flowctl = 1;             /* "flowctl": wait while the DSP has >= FC_LIMIT pictures pending */
 #define FC_LIMIT   2u
 #define FC_WAIT_US 250000u         /* longer: catch up (resync) instead of waiting more */
-static unsigned long g_fc_waits, g_fc_wait_max_us, g_fc_catchups, g_fc_sent;
+static unsigned long g_fc_waits, g_fc_sent;
+/* Video flow control as the CarPlay port (cpl/src/dsp/cicaalive/live.inc vflow/vpics): a picture is done once the
+ * DSP decoded it (mailbox +0x70) or once shown (clock block disp_pts), whichever comes first. The next picture waits
+ * in the host ring while VF_PICS pictures or VF_KB are on the way; without progress for VF_SLOW_US the byte cap
+ * relaxes, after VF_STUCK_US flow control is off until a picture completes again. Nothing is ever dropped here. */
+#define VF_N 256u
+#define VF_PICS 4u
+#define VF_KB 600u
+#define VF_FULL_KB 940u
+#define VF_SLOW_US 1500000u
+#define VF_STUCK_US 3000000u
+#define CU_ASK_US 700000u            /* LAG: an IDR asked at most this often (pictures keep going meanwhile) */
+static struct { uint32_t pts[VF_N]; uint64_t end[VF_N]; unsigned w, r; uint64_t sent, done, last_pop; uint32_t disp, dsess, ddec;
+                int dok, off; unsigned long pops, holds, offs; uint64_t hold_max; } g_vf;
+static void vf_reset(uint64_t now) { memset(&g_vf, 0, sizeof g_vf); g_vf.last_pop = now; }
+static void vf_sent(uint32_t pts_us, uint32_t bytes, uint64_t now)
+{
+    g_vf.sent += bytes;
+    if (g_vf.w - g_vf.r >= VF_N) { g_vf.done = g_vf.end[g_vf.r % VF_N]; g_vf.r++; }
+    if (g_vf.w == g_vf.r) g_vf.last_pop = now;
+    g_vf.pts[g_vf.w % VF_N] = (uint32_t)((uint64_t)pts_us * 45u / 1000u); g_vf.end[g_vf.w % VF_N] = g_vf.sent; g_vf.w++;
+}
+static void vf_done(unsigned r, uint64_t now)
+{
+    g_vf.done = g_vf.end[(r - 1) % VF_N]; g_vf.r = r; g_vf.last_pop = now; g_vf.pops++;
+    if (g_vf.off) { g_vf.off = 0; lg("VFLOW on again: the DSP completes pictures"); }
+}
+static void vf_poll(uint64_t now)
+{
+    uint32_t dec, q;
+    if (cm.ready && !cpr_decoded(&dec)) {
+        if (!g_vf.dok || g_vf.dsess != cpr.session) { g_vf.dok = 1; g_vf.dsess = cpr.session; g_vf.ddec = dec; }
+        else {
+            uint32_t nd = dec - g_vf.ddec;
+            if (nd && nd <= 2u * VF_N) { q = g_vf.w - g_vf.r; if (q) vf_done(g_vf.r + (nd < q ? nd : q), now); }
+            g_vf.ddec = dec;
+        }
+    }
+    if (cpr.mbx) {   /* clock block disp_pts (45 kHz): that picture and all before it are shown */
+        volatile uint32_t *k = cpr.mbx + 0xa0 / 4;
+        uint32_t disp = k[11];
+        if (k[0] == 0x44435043u && k[14] == cpr.session && disp != 0xffffffffu && disp != g_vf.disp) {
+            unsigned i;
+            g_vf.disp = disp;
+            for (i = g_vf.w; i != g_vf.r; ) {
+                int32_t df = (int32_t)(g_vf.pts[--i % VF_N] - disp);
+                if (df < -1 || df > 1) continue;
+                vf_done(i + 1, now);
+                break;
+            }
+        }
+    }
+}
+/* 1: the next picture (len bytes) waits */
+static int vf_wait(uint32_t len, uint64_t now)
+{
+    unsigned np = g_vf.w - g_vf.r; uint64_t fl, lim = VF_KB;
+    vf_poll(now);
+    np = g_vf.w - g_vf.r; fl = g_vf.sent - g_vf.done;
+    if (g_vf.off || !g_vf.pops || !np) return 0;
+    if (now - g_vf.last_pop > VF_SLOW_US) lim = VF_FULL_KB;
+    if ((np >= VF_PICS && now - g_vf.last_pop <= VF_SLOW_US) || fl + len > lim * 1024u) {
+        if (now - g_vf.last_pop <= VF_STUCK_US) return 1;
+        g_vf.off = 1; g_vf.offs++;
+        lg("VFLOW off: nothing decoded or shown for %u ms with %u pictures / %u KB on the way",
+           (unsigned)((now - g_vf.last_pop) / 1000u), np, (unsigned)(fl / 1024u));
+    }
+    return 0;
+}
 static uint32_t g_slew_last_pts; static uint64_t g_slew_last_host; static unsigned long g_slews;
 static uint64_t g_apts;            /* next audio PTS (us, DSP timeline) */
 static unsigned long g_aframes, g_amix_media, g_amix_voice, g_aunder;
@@ -277,7 +345,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
     d.h = d.dbg = d.cmd = d.strm = 0; d.have_mem = 0;
     d.buf_back = d.started = d.stopped = d.errors = d.fatal = 0; d.mra = 0;
     g_vonly_idr_us = 0;
-    g_vid_gap_us = 33333u; g_vid_last_us = 0; fc.have = 0;
+    g_vid_gap_us = 33333u; g_vid_last_us = 0; fc.have = 0; vf_reset(now_us());
     g_clk = 0; g_afull = 0; g_resync = 0; g_apts = 0; g_aframes = 0; g_drain_since = 0;
     memset(g_ac, 0, sizeof g_ac);
     if (g_ar) { int c; for (c = 0; c < 3; c++) { g_ac[c].rpos = g_ar->wpos[c]; g_ac[c].gen = g_ar->gen[c]; } }
@@ -336,7 +404,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (n <= RING_CFGMAX) {
                 memcpy(cfg, r->cfg, n); cfg_gen = g;
                 if (send_header(cfg, n, r->width ? r->width : 800, r->height ? r->height : 480) || pkt_flush()) { rc = 1; break; }
-                fc_first = (uint32_t)g_fc_sent; fc.have = 0;
+                fc_first = (uint32_t)g_fc_sent; fc.have = 0; vf_reset(now_us());
                 have_hdr = 1; waiting_idr = 1;
             }
         }
@@ -376,11 +444,13 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                        (unsigned)((now - h.pts_us) / 1000u), (unsigned)skip, g_lag_jumps, g_lag_jump_pics);
                 continue;
             }
-            if (!h.idr && (!last_idr_req || now - last_idr_req >= IDR_RETRY_US)) {
-                waiting_idr = 1; g_lag_drops++;
+            if (!h.idr && (!last_idr_req || now - last_idr_req >= CU_ASK_US)) {
+                /* as the CarPlay port: ask for a key frame and keep feeding (no freeze); the jump above drops the
+                   backlog once the IDR is queued */
+                g_lag_drops++;
                 r->want_idr = 1; last_idr_req = now;
                 if (g_lag_drops <= 10 || !(g_lag_drops % 50u))
-                    lg("LAG picture %u ms old -> skip to the next IDR (%lu)", (unsigned)((now - h.pts_us) / 1000u), g_lag_drops);
+                    lg("LAG picture %u ms old -> key frame asked (%lu)", (unsigned)((now - h.pts_us) / 1000u), g_lag_drops);
             }
         }
         if (!have_hdr || (waiting_idr && !h.idr)) skipped++;
@@ -419,32 +489,14 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                 cm_sei_us = now;
                 cpr_prefix = 1;
             }
-            if (g_flowctl && frames) {     /* keep the DSP queue short */
-                uint64_t w0 = now_us(); int inf, waited = 0;
-                while ((inf = cm_inflight(g_fc_sent)) >= (int)FC_LIMIT && !stop_requested() && !d.fatal) {
-                    if (now_us() - w0 > FC_WAIT_US) break;
-                    usleep(2000); waited = 1;
-                }
-                if (waited) {
+            if (g_flowctl && frames) {     /* vflow/vpics as the CarPlay port: wait, never drop */
+                uint64_t w0 = now_us();
+                while (vf_wait(h.len, now_us()) && !stop_requested() && !d.fatal) usleep(2000);
+                {
                     uint64_t wu = now_us() - w0;
-                    g_fc_waits++; if (wu > g_fc_wait_max_us) g_fc_wait_max_us = (unsigned long)wu;
-                    if (inf >= (int)FC_LIMIT && !g_drain_since) {
-                        g_fc_catchups++;
-                        if (cm.ready) {
-                            /* no BMW "shown" messages to drain on: skip to a fresh IDR now and ask for it at
-                               once (this frame still goes) */
-                            /* as the CarPlay port: no skip, no IDR here. The DSP does not count identical ("same")
-                               pictures, so a still screen looks "pending" (car 2026-12-15: an IDR every 250 ms, DSP
-                               at 2 %); rebase and keep feeding. Real lag is handled by LAG (picture age, 400 ms). */
-                            fc.base_sent = g_fc_sent;
-                            if (g_fc_catchups <= 3u || g_fc_catchups % 100u == 0)
-                                lg("FLOWCTL %d pictures not counted after %u ms -> rebase (%lu)", inf, (unsigned)(wu / 1000u), g_fc_catchups);
-                        } else {
-                            g_resync = 1;
-                            lg("FLOWCTL %d pictures pending after %u ms -> catch up (resync %lu)", inf, (unsigned)(wu / 1000u), g_fc_catchups);
-                        }
-                    }
-                    if (g_fc_waits % 500u == 1u) lg("FLOWCTL waits %lu max %lu ms catchups %lu", g_fc_waits, g_fc_wait_max_us / 1000u, g_fc_catchups);
+                    if (wu > 2000u) { g_fc_waits++; if (wu > g_vf.hold_max) g_vf.hold_max = wu; }
+                    if (g_fc_waits && g_fc_waits % 500u == 1u && wu > 2000u)
+                        lg("VFLOW waits %lu, longest %u ms, off %lu", g_fc_waits, (unsigned)(g_vf.hold_max / 1000u), g_vf.offs);
                 }
             }
             if (cpr_prefix) {
@@ -460,6 +512,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
 sent:
             g_fc_sent++;
+            vf_sent(frames ? pts : 0, h.len, now_us());
             cpr.sent_us[cpr.sent++ & 63u] = now_us();
             if (waiting_idr) lg("FIRST IDR sent len=%u", (unsigned)h.len);
             if (g_vonly && !g_vonly_idr_us) {
