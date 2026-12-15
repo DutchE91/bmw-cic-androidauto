@@ -425,10 +425,8 @@ static int g_iba_sig_bad = 0;
 static void *g_iba_cm = 0, *g_iba_aux = 0, *g_iba_vcm = 0, *g_iba_sink = 0;
 static void* g_iba_mgr = 0;
 static unsigned g_iba_sequence = 0;
-static int g_iba_layer = 0, g_iba_source_changed = 0, g_iba_previous_source = 0;
+static int g_l1_shown = 0;          /* the AA picture is on L1 (the plugin owns L1 in HmiMain) */
 static int g_iba_suspended = 0;
-static short g_iba_rect[2][4];
-static int g_iba_restore_sent = 0, g_iba_restore_failed = 0;
 static const char* const kIbaNames[] = {"check", "request audio C4", "select file",
  "connect video 8->1", "start video", "show layer", "stop video",
  "disconnect video", "release audio", "waiting for ACK", "video running", "finished", "failed"};
@@ -526,47 +524,11 @@ static unsigned iba_handle() {
     unsigned h = ((((Role)iba_a(0x08d6ebbcUL))() & 0xffffU) << 4) | 0xf000U;
     return (h + (g_iba_sequence++ & 15U)) & 0xffffU;
 }
-static int iba_rect_valid(unsigned offset) {
-    typedef int (*Valid)(void*);
-    return ((Valid)iba_a(0x08d1ae64UL))(iba_off(g_iba_sink, offset)) != 0;
-}
 static int g_dsp_pid = 0;
 static int g_dsp_attempted = 0;
 static void put_file(const char* path, const char* text) {
     int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (f >= 0) { unsigned n = 0; while (text[n]) ++n; write(f, text, n); close(f); }
-}
-static int iba_route_ours(bmw::PluginApp* app) {
-    typedef int (*Valid)(void*); typedef int (*Get)(void*, int*); typedef int (*Table)(void*, int, int*);
-    void* src = iba_off(g_iba_sink, 0xc80); void* table = iba_off(g_iba_vcm, 0x7f8);
-    if (!((Valid)iba_a(0x08d1ae64UL))(src) || !((Valid)iba_a(0x08d1ae64UL))(table)) { iba_ui(app, "Waiting for video route"); return 0; }
-    int current = -1, connection = -1;
-    if (!((Get)iba_a(0x08ce4890UL))(src, &current) || !((Table)iba_a(0x08ce160cUL))(table, 1, &connection)) return 0;
-    int own_table_lag = connection == 0 && g_iba.result[IBA_CONNECT] == 1;
-    if ((current != 0 && current != 8) || (connection != 8 && !own_table_lag)) { iba_ui(app, "Video route changed by another client"); return 0; }
-    return 1;
-}
-static int iba_restore_sink(bmw::PluginApp* app) {
-    if (!g_iba_source_changed) return 1;
-    if (g_iba_restore_failed) { iba_ui(app, "Video restore failed; restart the CIC"); return 0; }
-    typedef int (*SetSource)(void*, int, unsigned char);
-    typedef int (*Rect)(void*, short, short, short, short);
-    if (!g_iba_restore_sent) {
-        if (!iba_route_ours(app)) return 0;
-        if (!iba_before("restore sink")) return 0;
-        g_iba_restore_sent = 1;
-        for (unsigned i = 0; i < 2; ++i) {
-            short* r = g_iba_rect[i];
-            if (!((Rect)(i ? iba_a(0x08ce464cUL) : iba_a(0x08ce4408UL)))(iba_off(g_iba_sink, i ? 0xbfc : 0xb78), r[0], r[1], r[2], r[3])) { g_iba_restore_failed = 1; return 0; }
-        }
-        if (!((SetSource)iba_a(0x08ce48e0UL))(iba_off(g_iba_sink, 0xc80), g_iba_previous_source, 0)) { g_iba_restore_failed = 1; return 0; }
-    }
-    typedef int (*Get)(void*, int*); int source = -1;
-    int rc = ((Get)iba_a(0x08ce4890UL))(iba_off(g_iba_sink, 0xc80), &source);
-    if (!rc || source != g_iba_previous_source || !iba_rect_valid(0xb78) || !iba_rect_valid(0xbfc)) return 0;
-    for (unsigned i = 0; i < 2; ++i) for (unsigned j = 0; j < 4; ++j)
-        if (g_iba_rect[i][j] != ((short*)iba_off(g_iba_sink, (i ? 0xbfc : 0xb78) + 124))[j]) return 0;
-    g_iba_source_changed = 0; alog("sink restored"); return 1;
 }
 /* cicaalive feeds the DM642 from its own process (never decoded in HmiMain). */
 static int live_spawn() {
@@ -831,7 +793,7 @@ static void cam_tick() {
         g_cam_view = 0; g_cam_gone_ms = now;
         unlink(AAP_CAM_FLAG);
         alog("camera guard: view gone");
-        if (g_iba_layer && !g_parked) menu_hide_for_video();   /* L1 again: our list once a picture is on it */
+        if (g_l1_shown && !g_parked) menu_hide_for_video();   /* L1 again: our list once a picture is on it */
     }
     /* g_cam_resume: aa_poll_thread starts the display again once the close has finished */
 }
@@ -849,7 +811,7 @@ static void park_tick(bmw::PluginApp* app) {
     if (g_park_drop) { g_park_drop = 0; g_parked = 0; g_park_want = 0; unlink(AAP_PARK_FLAG); return; }
     if (g_park_want == g_parked || !g_iba_mgr) return;
     if (g_park_want) {
-        if (!g_iba_layer) return;
+        if (!g_l1_shown) return;
         int fd = open(AAP_PARK_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (fd >= 0) close(fd);
         menu_restore();
         g_parked = 1; g_live_disp = 0; alog("fast switch: AA hidden, decoder keeps running");
@@ -870,11 +832,10 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
     g_iba.expire(mono_ms());
     if (stopping) g_iba.stopping = 1;
     IbaOp op = g_iba.next();
-    if (g_iba.stopping && (op == IBA_DISCONNECT || op == IBA_RELEASE || op == IBA_DONE) && !iba_restore_sink(app)) return;
     /* Stop (as the CarPlay port): screen back to the HMI first, then cicaalive reaped. No IBA connection of ours is
        left to release (audio C4 and video 8->1 are gone). */
     if (g_iba.stopping) {
-        if (g_iba_layer) { menu_restore(); g_iba_layer = 0; }
+        if (g_l1_shown) { menu_restore(); g_l1_shown = 0; }
         if (!live_reap()) return;
     }
     if (op >= IBA_WAIT) return;
@@ -892,16 +853,16 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
         if (vt[14] != iba_a(0x08af0210UL) || vt[15] != iba_a(0x08af0278UL)) { g_iba.failed = 1; return; }
         typedef int (*GetAlpha)(void*, unsigned, unsigned char*);
         g_iba.issue(op, 0, mono_ms());
-        g_iba_layer = 1;                 /* "display shown": the picture is on L1 only, layer 26 is not used */
+        g_l1_shown = 1;
         g_iba.ack(op, 0, 1);
         menu_hide_for_video();
         return;
     }
 }
 static void iba_restart() {
-    if (g_dsp_pid || g_iba_layer || g_iba_source_changed || g_iba_restore_failed || g_iba_suspended) return;
+    if (g_dsp_pid || g_l1_shown || g_iba_suspended) return;
     if (!g_iba.restart()) return;
-    g_iba_restore_sent = 0; g_iba_previous_source = 0; g_dsp_attempted = 0;
+    g_dsp_attempted = 0;
 }
 
 /* HmiMain services are per thread: every native step is queued to the HMI ProcUnit
@@ -1169,7 +1130,7 @@ static int aux_queue() {
  * status line every 2 s), not after Disconnect, and only when enabled in the menu. */
 static int connect_ready() {
     return !g_aa_polling && !g_user_off && !g_live_disp && file_exists(AAP_LIB) &&
-           !auto_busy_control() && !g_iba.owns_resources() && !g_iba_layer && !g_iba_source_changed;
+           !auto_busy_control() && !g_l1_shown;
 }
 static int autoconnect_ready() { return file_exists(AAP_AUTO_ON) && connect_ready(); }
 static int recover_ready() { return g_recover_n > 0 && connect_ready(); }
@@ -1235,8 +1196,8 @@ struct NativeBackend {
     bmw::PluginApp* app;
     explicit NativeBackend(bmw::PluginApp* a) : app(a) {}
     IbaState& state() { return g_iba; }
-    bool held() { return g_dsp_pid || g_iba_layer || g_iba_source_changed || g_iba.owns_resources() || g_iba.pending(); }
-    bool busy() { return held() || g_iba_restore_failed || g_iba_suspended; }
+    bool held() { return g_dsp_pid || g_l1_shown; }
+    bool busy() { return held() || g_iba_suspended; }
     bool unlimited() { return true; }
     bool preflight(int) { if (!file_exists(AAP_LIVE)) { message("cicaalive not installed."); return false; } return true; }
     void select(int) {}
@@ -1408,7 +1369,7 @@ static void aa_poll_body() {
         if (g_poll_quit) break;
         status_show(app, snap(g_aa_status(), st, sizeof st));
         int proj = g_aa_proj ? g_aa_proj() : 1;
-        if (g_cam_resume && !live_req && !g_live_disp && !g_iba_layer && !g_iba_source_changed && !g_iba.owns_resources()) {
+        if (g_cam_resume && !live_req && !g_live_disp && !g_l1_shown) {
             g_cam_resume = 0; g_live_user = 1; g_focus_left = 0; alog("camera guard: AA display started again");
         }
         int want = g_live_user && proj;
@@ -1454,7 +1415,7 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
         if (!g_live_disp && live_video_ready()) auto_request(1);
         return true;
     }
-    if (auto_busy_control() || g_iba.owns_resources() || g_iba_layer || g_iba_source_changed) {
+    if (auto_busy_control() || g_l1_shown) {
         ui(app, MODEL_STATUS, "Closing previous video, wait a few seconds");
         return true;
     }

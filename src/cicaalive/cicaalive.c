@@ -92,7 +92,7 @@ static struct {
 static struct { unsigned n, size; unsigned char b[MQ_SZ]; } mq[MQ_N];
 static volatile unsigned mq_w, mq_r, mq_lost, strm_msgs;
 static pthread_mutex_t mqmu = PTHREAD_MUTEX_INITIALIZER;
-static volatile int g_quit, g_resync;
+static volatile int g_quit;
 static int on_cmd(void *ch, unsigned size, const unsigned char *m, void *user)
 {
     (void)ch;
@@ -127,70 +127,7 @@ static int on_buf(void *ch, unsigned x, void *u)
  * PTS = arrival - clock_start + 150 ms so they show right after arrival. */
 static volatile int g_clk, g_afull;
 static volatile uint64_t g_clk_us;
-/* ---------------- display delay control (logger thread) ----------------
- * Car finding: the DSP shows frames strictly in its own clock and the phone delivers
- * slightly faster, so the queue between arrival and display grows (~+1 ms per second,
- * from ~190 ms after a fresh start up to >1 s while scrolling). Shifting timestamps
- * does not help (tested). What helps is to let the DSP play out what it has, skip new
- * frames until a fresh IDR and start again with an empty queue ("resync").
- *  - fresh start: once, 2.5 s after the DSP clock started (the start-up backlog is
- *    the biggest one). A second fresh start at 5 s caused a visible double flicker.
- *  - watchdog: if the delay stays above 350 ms for 2 s (not in the first 6 s, at most
- *    every 30 s) -> resync. Result: ~190-350 ms instead of growing without limit, with
- *    one short flicker when it triggers.
- * Delay = time since clock start - PTS of the frame the DSP just shows. The DSP time
- * update message (0xe7, type 1) carries that PTS at offset 20 in 45 kHz ticks.
- * Resync itself (main loop, live.inc): skip frames until an IDR (no new header, so the
- * decoder keeps the last picture instead of going black), but the IDR is only
- * requested once all frames sent before the resync have been shown (g_drain_since),
- * otherwise the new IDR queues up behind the old backlog. Fallback after 2.7/2.8 s.
- * NOTE: with logs OFF the DSP debug level drops to 1 after 1 s (see live.inc). The
- * fresh start does not depend on DSP messages; whether the type 1 messages (and thus
- * the watchdog/drain) still arrive at level 1 was not verified in the car. */
 static ring_hdr *g_ring;                  /* set in live() */
-static volatile uint32_t g_drain_since;   /* now_us() low 32 bits at resync, 0 = no drain pending */
-static int g_fresh;
-static volatile int g_libavc_route;     /* set by carmine.inc: our decoder (c64avc) on the DSP, not BMW's */
-static uint32_t g_last_shown, g_over_since, g_last_trigger;
-static void fresh_start_check(void)
-{
-    if (!g_clk) { g_fresh = 0; return; }
-    if (g_fresh >= 1 || now_us() - g_clk_us < 2500000u) return;
-    /* our DSP decoder (step B): no BMW time-update messages, so no drain can complete; in car
-       runs 6 and 7 the DSP stopped returning buffers right after this resync. Off there. */
-    if (g_libavc_route) return;
-    g_fresh++; g_resync = 1;
-    lg("FRESH START %d", g_fresh);
-}
-static void backlog_watch(const unsigned char *b, unsigned n)
-{
-    uint32_t now, elapsed, shown45, shown, since; int32_t delay;
-    if (!g_clk || n < 24) return;
-    now = (uint32_t)now_us(); elapsed = now - (uint32_t)g_clk_us;
-    memcpy(&shown45, b + 20, 4);
-    if (!shown45 || shown45 == g_last_shown) return;          /* only when a new frame is shown */
-    g_last_shown = shown45;
-    shown = (uint32_t)((uint64_t)shown45 * 1000u / 45u);       /* 45 kHz -> us */
-    if (shown > elapsed + 1000000u) return;                     /* implausible */
-    delay = (int32_t)(elapsed - shown);
-    since = g_drain_since;
-    if (since) {                                                /* resync pending */
-        if (now - since >= 2700000u) { g_drain_since = 0; lg("DRAIN %d (timeout)", (int)delay); return; }
-        if ((int32_t)shown >= (int32_t)(since - (uint32_t)g_clk_us) - 100000) {
-            if (g_ring) g_ring->want_idr = 1;                   /* backlog shown -> fresh IDR now */
-            g_drain_since = 0; lg("DRAIN %d", (int)delay);
-        }
-        return;
-    }
-    if (elapsed < 6000000u) return;
-    return;   /* car 2026-12-15 run 7: BACKLOG (log-line delay vs a slow DSP clock) -> drain + IDR every 30 s = the
-                 reloads; the c64avc route has its own flow control (vflow, LAG) */
-    if (delay <= 350000) { g_over_since = 0; return; }
-    if (!g_over_since) { g_over_since = now; return; }
-    if (now - g_over_since < 2000000u || now - g_last_trigger < 30000000u) return;
-    g_last_trigger = now; g_over_since = 0; g_resync = 1;
-    lg("BACKLOG %d us", (int)delay);
-}
 
 /* Decode-error watch (issue 26: "melting" picture until a full-screen change). AA sends
  * only P frames after its first IDR. When the DSP decoder hits a broken or missing
@@ -210,7 +147,7 @@ static void decode_error_watch(const char *txt)
     if (!strstr(txt, "Video Decode Error=") && !strstr(txt, "Video Decoding Error") && !strstr(txt, "avSync: Skip frame (") && !strstr(txt, "Discard ") &&
         !strstr(txt, "Frame Build skipped") && !strstr(txt, "Stream Error Nal")) return;
     now = (uint32_t)now_us();
-    if (!g_clk || !g_ring || g_drain_since || (g_err_idr && now - g_err_idr_at < 1500000u)) return;
+    if (!g_clk || !g_ring || (g_err_idr && now - g_err_idr_at < 1500000u)) return;
     g_err_idr_at = now; g_err_idr++;
     g_ring->want_idr = 1;
     lg("DECODE ERROR -> IDR request %lu", g_err_idr);
@@ -240,7 +177,6 @@ static void mq_drain(void)
         }
         if (!g_afull && strstr(txt, "Audio Pipe ES buffer is Full")) { g_afull = 1; lg("AUDIO PIPE FULL seen"); }
         decode_error_watch(txt);
-        if (n > 6 && b[6] == 0xe7 && type == 1) backlog_watch(b, n);
         if (n > 6 && b[6] == 0xe7 && type == 3) lg("DSP AVP_EVENT_ERROR code=%u", (unsigned)code);
         else if (n > 6 && b[6] == 0xe7 && type == 4) lg("DSP AVP_EVENT_STARTED");
         else if (n > 6 && b[6] == 0xe7 && type == 5) lg("DSP AVP_EVENT_STOPPED");
@@ -250,7 +186,7 @@ static void mq_drain(void)
     }
     if (mq_lost) { lg("DSP msgs lost=%u", (unsigned)mq_lost); mq_lost = 0; }
 }
-static void *logger(void *u) { (void)u; while (!g_quit) { mq_drain(); fresh_start_check(); usleep(50000); } mq_drain(); return 0; }
+static void *logger(void *u) { (void)u; while (!g_quit) { mq_drain(); usleep(50000); } mq_drain(); return 0; }
 /* SIGSEGV/SIGBUS: async-safe line with fault address, then exit 139. */
 static int g_logfd = -1;
 static void hexw(char *o, unsigned v) { int i; for (i = 7; i >= 0; i--) { o[i] = "0123456789abcdef"[v & 15]; v >>= 4; } }

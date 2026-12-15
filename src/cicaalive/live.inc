@@ -12,8 +12,6 @@ static const char *fmt_name(int f) { return f == FMT_PCMA ? "PCMA" : f == FMT_DV
 static int g_fmt = FMT_AAC;
 static int g_vmode;                /* 0 PTS+vlead, 1 no PTS, 2 PTS -1 (experimental) */
 static unsigned long g_pts_clamped;   /* pictures whose PTS was pulled back to the DSP clock */
-static int g_dspclk = 0;               /* "dspclk": video PTS from the DSP clock block. Off (car 2026-12-15: clkpub jumps -1..-6 s held pictures, DSP idle); host arrival + lead as the CarPlay port */
-static unsigned long g_dspclk_used, g_dspclk_fallback;
 static int g_vonly = 1;                /* "vonly": no audio track; the DSP clock starts on video alone */
 static uint64_t g_vonly_idr_us;    /* first IDR of this DSP session (0 = not yet) */
 #define VONLY_WAIT_US 3000000u     /* no clock by then: silent audio track as before (fallback) */
@@ -114,7 +112,6 @@ static int vf_wait(uint32_t len, uint64_t now)
     }
     return 0;
 }
-static uint32_t g_slew_last_pts; static uint64_t g_slew_last_host; static unsigned long g_slews;
 static uint64_t g_apts;            /* next audio PTS (us, DSP timeline) */
 static unsigned long g_aframes, g_amix_media, g_amix_voice, g_aunder;
 static aring_hdr *g_ar;
@@ -347,7 +344,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
     d.buf_back = d.started = d.stopped = d.errors = d.fatal = 0; d.mra = 0;
     g_vonly_idr_us = 0;
     g_vid_gap_us = 33333u; g_vid_last_us = 0; fc.have = 0; vf_reset(now_us());
-    g_clk = 0; g_afull = 0; g_resync = 0; g_apts = 0; g_aframes = 0; g_drain_since = 0;
+    g_clk = 0; g_afull = 0; g_apts = 0; g_aframes = 0;
     memset(g_ac, 0, sizeof g_ac);
     if (g_ar) { int c; for (c = 0; c < 3; c++) { g_ac[c].rpos = g_ar->wpos[c]; g_ac[c].gen = g_ar->gen[c]; } }
     r->rpos = r->wpos; r->want_idr = 1;
@@ -358,21 +355,6 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         uint32_t rp, wp; ring_rec h; uint64_t now;
         if (getppid() != parent) { lg("parent gone -> exit"); break; }
         rp = r->rpos; wp = r->wpos; now = now_us();
-        if (g_resync) {                    /* fresh start / backlog watchdog (cicaalive.c) */
-            /* Skip frames until an IDR, but do NOT ask for the IDR yet: backlog_watch()
-               requests it once the DSP has shown everything sent before now, so the IDR
-               does not queue up behind the old backlog. Fallback: the periodic re-request
-               below fires 2.8 s from now.
-               The header is NOT sent again: a new header makes the DSP configure its
-               decoder again ("processProperty: Video FourCC"), and the screen goes black
-               until the IDR (issue 45 log: 3.6 s). Without it the decoder stays, the last
-               picture stays on screen while frames are skipped, and the IDR continues
-               from there. A real SPS/PPS change still sends the header (cfg_gen). */
-            g_resync = 0; waiting_idr = 1;
-            last_idr_req = now - 200000u;
-            g_drain_since = (uint32_t)now ? (uint32_t)now : 1u;
-            lg("RESYNC: drain backlog, IDR request delayed");
-        }
         /* 1.0.1: debug level 10 is only needed to see the clock start (~11 msgs/s cost
            DSP cycles). 1 s after the clock runs, drop it to 1 (events/errors still arrive
            as 0xe7 messages). Each new session re-opens the DSP at level 10.
@@ -407,7 +389,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             }
             /* Car 2026-12-15: every key frame asked by LAG came with the same SPS/PPS; the header made the
                DSP set its decoder up again ("processProperty: Video FourCC") = the odd IDRs. Same avcC: keep
-               the decoder, the IDR continues from the last picture (issue 45 idea; RESYNC itself is off on c64avc). */
+               the decoder, the IDR continues from the last picture (issue 45). */
             if (n <= RING_CFGMAX && have_hdr && n == last_cfg_n && !memcmp(cfg, last_cfg, n)) {
                 lg("HEADER same avcC (gen %u): decoder kept", (unsigned)g);
             } else if (n <= RING_CFGMAX) {
@@ -474,26 +456,6 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                     uint32_t dnow = (uint32_t)((uint64_t)k[5] * 1000u / 45u) + vlead;
                     if ((int32_t)(pts - dnow) > 0) { pts = dnow; g_pts_clamped++; }
                 }
-            }
-            if (g_dspclk && frames) {      /* DSP clock at the frame's arrival + lead */
-                uint64_t dus;
-                if (ck_dsp_us(h.pts_us, &dus)) {
-                    pts = (uint32_t)dus + vlead;
-                    /* slew: after a clock rebase the estimate can jump; move at most 5 ms
-                       per frame from (last PTS + host time since) instead of jumping */
-                    if (g_dspclk_used) {
-                        uint32_t want = g_slew_last_pts + (uint32_t)(h.pts_us - g_slew_last_host);
-                        int32_t dj = (int32_t)(pts - want);
-                        if (dj > 5000 || dj < -5000) {
-                            if (dj > 1000000 || dj < -1000000) lg("DSPCLK jump %+d ms taken at once", (int)(dj / 1000));
-                            else { pts = want + (dj > 0 ? 5000u : (uint32_t)-5000); if (!g_slews++ || g_slews % 100u == 0) lg("DSPCLK slew %+d ms (%lu)", (int)(dj / 1000), g_slews); }
-                        }
-                    }
-                    g_slew_last_pts = pts; g_slew_last_host = h.pts_us;
-                    if (!g_dspclk_used++) lg("DSPCLK first video PTS from the DSP clock: %u ms (log-line way: %u ms)",
-                                             (unsigned)(pts / 1000u), (unsigned)(g_clk && h.pts_us > g_clk_us ? (uint32_t)(h.pts_us - g_clk_us + vlead) / 1000u : 0));
-                } else if (!g_dspclk_fallback++ || g_dspclk_fallback % 300u == 0)
-                    lg("DSPCLK no valid DSP clock: log-line PTS (%lu times)", g_dspclk_fallback);
             }
             if (frames == 0) { if (prop(121, 3, 0) || prop(9, 0, 0x8fa5) || prop(14, 0, 0)) { rc = 1; break; } }
             else if (g_vmode == 1 && g_clk) { if (prop(121, 3, 0)) { rc = 1; break; } }          /* free-run: no PTS */
@@ -627,11 +589,9 @@ static int live(int secs_unused)
               else if (sscanf(w, "%u", &v) == 1 && v >= 50 && v <= 2000) lg("vlead_ms.txt: %u ms ignored, %u ms used", v, (unsigned)(vlead / 1000u));
               while (fscanf(fp, "%15s", w2) == 1) {          /* optional words, any order */
                   if (!strcmp(w2, "dbg100")) g_dbglvl = 100;
-                  else if (!strcmp(w2, "dspclk")) lg("vlead_ms.txt: dspclk ignored (car 2026-12-15: its clock jumps held the pictures)");
                   else if (!strcmp(w2, "flowctl")) g_flowctl = 1;
                   else if (!strcmp(w2, "vonly")) g_vonly = 1;
               }
-              if (!strcmp(w, "dspclk")) lg("vlead_ms.txt: dspclk ignored");
               if (!strcmp(w, "flowctl")) g_flowctl = 1;
               if (!strcmp(w, "vonly")) g_vonly = 1;
           }
@@ -642,8 +602,8 @@ static int live(int secs_unused)
      * seen, the prefill falls back to "assume started now" seconds late and every video
      * PTS is off -> black screen (car 2026-11-27). */
     if (g_dsp_c13 && g_dbglvl < 60) g_dbglvl = 60;
-    lg("video lead %u ms dsp_dbg=%u mode=%s%s%s%s", (unsigned)(vlead / 1000), g_dbglvl, g_vmode == 1 ? "nopts" : g_vmode == 2 ? "pts-1" : "pts",
-       g_dspclk ? " +dspclk" : "", g_flowctl ? " +flowctl" : "", g_vonly ? " +vonly" : "");
+    lg("video lead %u ms dsp_dbg=%u mode=%s%s%s", (unsigned)(vlead / 1000), g_dbglvl, g_vmode == 1 ? "nopts" : g_vmode == 2 ? "pts-1" : "pts",
+       g_flowctl ? " +flowctl" : "", g_vonly ? " +vonly" : "");
     r = ring_open(); if (!r) { lg("ring open failed errno=%d", errno); return 1; }
     r->reader_pid = (uint32_t)getpid();
     g_ring = r;

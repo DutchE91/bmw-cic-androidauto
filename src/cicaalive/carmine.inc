@@ -67,7 +67,7 @@ static struct {
     uint64_t last_host;                    /* host time of the last valid snapshot */
 } ck;
 
-/* Step 2 (switch "dspclk" in vlead_ms.txt): the DSP clock in us at host time h. A snapshot
+/* The DSP clock (clkpub) in us at host time h. A snapshot
  * reaches the host late by the poll interval and the PCI path, never early, so the largest
  * (ref - host) of the last 32 snapshots is the least delayed one. 0: no valid clock (not
  * started, rebased, or no snapshot for 500 ms). */
@@ -296,7 +296,6 @@ static void cm_session(unsigned w, unsigned h, const uint8_t *avcc, uint32_t avc
         tried = 1;
         cm.on = 1;
         lg("CARMINE step B on, c64avc on the DSP (CPR mailbox contract)");
-        g_libavc_route = 1;
         if (cm_init()) { lg("CARMINE init failed: no picture"); cm.on = 0; return; }
         memset(cm.si[3].vaddr, 0, 256);   /* status block: 40 words */
         cm.ready = 1;
