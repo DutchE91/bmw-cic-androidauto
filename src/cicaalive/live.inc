@@ -339,7 +339,7 @@ static void perf_log(void)
 /* one DSP session with format g_fmt. 0 normal end, 1 error, 2 audio format refused (try next) */
 static int live_once(ring_hdr *r, uint32_t vlead)
 {
-    uint32_t cfg_gen = 0; int have_hdr = 0, waiting_idr = 1, rc = 0, prefilled = 0, dbg_low = 0, fc_skip = 0, vid_only = 0, cpr_prefix = 0;
+    uint32_t cfg_gen = 0, last_cfg_n = 0; uint8_t last_cfg[RING_CFGMAX]; int have_hdr = 0, waiting_idr = 1, rc = 0, prefilled = 0, dbg_low = 0, fc_skip = 0, vid_only = 0, cpr_prefix = 0;
     uint64_t alead = 300000u, last_idr_req = 0, last_stat = 0; unsigned long frames = 0, bytes = 0, skipped = 0;
     unsigned char *rbuf = (unsigned char *)(r + 1);
     pid_t parent = getppid();
@@ -404,6 +404,14 @@ static int live_once(ring_hdr *r, uint32_t vlead)
             uint8_t cfg[RING_CFGMAX]; uint32_t n = r->cfg_len, g = r->cfg_gen;
             if (n <= RING_CFGMAX) {
                 memcpy(cfg, r->cfg, n); cfg_gen = g;
+            }
+            /* Car 2026-12-15: every key frame asked by LAG came with the same SPS/PPS; the header made the
+               DSP set its decoder up again ("processProperty: Video FourCC") = the odd IDRs. Same avcC: keep
+               the decoder, the IDR continues from the last picture (issue 45 idea; RESYNC itself is off on c64avc). */
+            if (n <= RING_CFGMAX && have_hdr && n == last_cfg_n && !memcmp(cfg, last_cfg, n)) {
+                lg("HEADER same avcC (gen %u): decoder kept", (unsigned)g);
+            } else if (n <= RING_CFGMAX) {
+                memcpy(last_cfg, cfg, n); last_cfg_n = n;
                 if (send_header(cfg, n, r->width ? r->width : 800, r->height ? r->height : 480) || pkt_flush()) { rc = 1; break; }
                 fc_first = (uint32_t)g_fc_sent; fc.have = 0; vf_reset(now_us());
                 have_hdr = 1; waiting_idr = 1;

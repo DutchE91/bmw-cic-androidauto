@@ -179,6 +179,25 @@ static int words_file(const char *path)
     return 0;
 }
 
+/* "hdwords FILE" (C1A, 720p opt-in): vddSetupDecoder also checks the height against 576
+ * ("mvk 0x240,b6" right after the width check at 0x81f147e4). Car 2026-12-15: every 1280x720
+ * session ended in "vddSetupDecoder: Unsupported picture size (1280 x 720)". 576 -> 720. */
+static int hdwords_file(const char *path)
+{
+    static const struct Word hw = { 0x094524L, 0x0301202au, 0x0301682au };
+    unsigned char b[4]; unsigned w; int fd = open(path, O_RDWR);
+    if (fd < 0) { printf("HDWORDS open %s err=%d\n", path, errno); return 1; }
+    if (lseek(fd, hw.off, SEEK_SET) != hw.off || read_full(fd, b, 4) != 4) { printf("HDWORDS read failed\n"); close(fd); return 1; }
+    w = be32(b);
+    if (w == hw.new_w) { printf("HDWORDS_OK height 720 (already)\n"); close(fd); return 0; }
+    if (w != hw.old_w) { printf("HDWORDS unknown word at 0x%lx: %08x\n", hw.off, w); close(fd); return 1; }
+    put_be32(b, hw.new_w);
+    if (lseek(fd, hw.off, SEEK_SET) != hw.off || write_full(fd, b, 4) != 4) { printf("HDWORDS write failed err=%d\n", errno); close(fd); return 1; }
+    fsync(fd); close(fd);
+    printf("HDWORDS_OK height 576 -> 720\n");
+    return 0;
+}
+
 static int linked(const char *img)
 {
     char b[256]; int n = readlink(ORIG, b, sizeof b - 1);
@@ -194,6 +213,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(mode, "verify") && argc > 3) return same(argv[2], argv[3]);
     if (!strcmp(mode, "words") && argc > 2) return words_file(argv[2]);
+    if (!strcmp(mode, "hdwords") && argc > 2) return hdwords_file(argv[2]);
     if (!strcmp(mode, "linked") && argc > 2) return linked(argv[2]);
     if (!strcmp(mode, "on") && argc > 2) {
         struct stat a, b;

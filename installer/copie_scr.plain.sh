@@ -161,6 +161,10 @@ if [ -f "$CPLD/dspload" ] && cp "$CPLD/dspload" "$CV" && chmod 755 "$CV"; then
   "$CV" patch /tmp/aap_dsp.bin; RC=$?
   # their image keeps the BMW size limits (720 px, 46 MBs): AA is 800 wide -> our word patches
   [ "$RC" = 0 ] && { "$V" words /tmp/aap_dsp.bin || RC=7; }
+  # 720p opt-in (C1A): vddSetupDecoder's height limit 576 -> 720; on failure stay SD
+  if [ "$RC" = 0 ] && [ "$SB" = "$CPLD/h264blob_2363004.bin" ] && [ -f "$CPLD/hd.on" ]; then
+   "$V" hdwords /tmp/aap_dsp.bin || { echo "HD_WORDS_FAILED: SD only"; HDOFF=1; }
+  fi
   if [ "$RC" = 0 ]; then DSPP=cpr; : > "$DIR/cpr.on"; echo "CPR_DSP_PATCHED"
   # The user wants the CarPlay port's decoder: no silent fallback to libavc (it hid rc 7 for
   # two days). Stop with an error on the splash; nothing of the DSP side changes.
@@ -176,7 +180,7 @@ fi
 inst /tmp/aap_dsp.bin "$DIR/dvd_dm642_aa.bin" 644 || { flush; exit 83; }
 rm -f /tmp/aap_dsp.bin
 rm -f "$DIR/hd.on"
-if [ "$SB" = "$CPLD/h264blob_2363004.bin" ] && [ -f "$CPLD/hd.on" ]; then
+if [ "$SB" = "$CPLD/h264blob_2363004.bin" ] && [ -f "$CPLD/hd.on" ] && [ -z "$HDOFF" ]; then
  : > "$DIR/hd.on"
 fi
 
