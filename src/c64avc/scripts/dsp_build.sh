@@ -53,6 +53,8 @@ CF=(-mv6400 -O3 --gcc --abi=coffabi --mem_model:data=far --mem_model:const=far
     --gen_func_subsections=on --interrupt_threshold=${INT_THRESHOLD:-2000}
     -I"$ROOT/src" -I"$ROOT/shim/c64x" -I"$ROOT/shim"
     --obj_directory="$O/obj" --asm_directory="$O/obj" -k ${EXTRA_CFLAGS:-})
+# Sample one picture in N (0 disables timing).
+if [ "${PROFILE_N:-30}" != 0 ]; then CF+=("-DC64AVC_PROFILE=${PROFILE_N:-30}"); fi
 SRCS=("$ROOT/src/c64avc_tables.c" "$ROOT/src/c64avc_bitstream.c" "$ROOT/src/c64avc_dpb.c"
       "$ROOT/src/c64avc_qdma.c" "$ROOT/src/c64avc_cabac.c" "$ROOT/src/c64avc_intra.c"
       "$ROOT/src/c64avc_mc.c" "$ROOT/src/c64avc_itrans.c" "$ROOT/src/c64avc_deblk.c"

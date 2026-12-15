@@ -381,6 +381,10 @@ struct c64avc_dec {
     uint8_t         cur_mb_y_done;
     uint8_t         pad2;
     uint32_t        pic_serial;      /* c64avc_pic_serial(): counts started pictures, never 0 once one started */
+#ifdef C64AVC_PROFILE
+    uint32_t profile_parse, profile_recon, profile_dbk, profile_slice;
+    int profile_active;
+#endif
 };
 
 /* ---------------- Bitstream / Header Parser (c64avc_bitstream.c) ---------------- */

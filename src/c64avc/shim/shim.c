@@ -296,6 +296,14 @@ static void cache_wb_all(uint8_t *a, uint32_t n)
 
 /* htime counts -> microseconds (62.5 counts per us, inferred) */
 static uint32_t ht_us(uint32_t t) { return t / 125u * 2u + (t % 125u) * 2u / 125u; }
+#ifdef C64AVC_PROFILE
+void shim_log_cavlc(uint32_t frame, uint32_t parse, uint32_t recon, uint32_t dbk, uint32_t slice)
+{
+    LOG((L, "avc: cavlc %d us parse %d recon %d dbk %d slice %d", frame,
+         ht_us(parse), ht_us(recon), ht_us(dbk), ht_us(slice)));
+}
+#endif
+
 
 void shim_ensure_init(void)
 {

@@ -9,6 +9,37 @@
 #endif
 #include "c64avc_internal.h"
 
+/* Sample complete pictures, including all slices. Raw wall times include
+ * preemption and timer overhead. Row output and yields count only in slice. */
+#ifdef C64AVC_PROFILE
+#ifdef _TMS320C6X
+#include "shim_image.h"
+#define prof_now() (((uint32_t (*)(void))IMG_HTIME)())
+extern void shim_log_cavlc(uint32_t frame, uint32_t parse, uint32_t recon, uint32_t dbk, uint32_t slice);
+#else
+#include <stdio.h>
+#include <time.h>
+static uint32_t prof_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)ts.tv_sec * 1000000000u + (uint32_t)ts.tv_nsec;
+}
+#define shim_log_cavlc(f,p,r,d,s) fprintf(stderr, "cv_ns %u %u %u %u %u\n", f,p,r,d,s)
+#endif
+/* BIOS tick and timer reads can race at rollover. */
+#define PROF_BEGIN(t) do { if (dec->profile_active) t = prof_now(); } while (0)
+#define PROF_END(t,field) do { if (dec->profile_active) { \
+    uint32_t delta = prof_now() - (t); \
+    if (delta < 0x80000000u) dec->profile_##field += delta; \
+} } while (0)
+#define PROF_TIMER(t) uint32_t t = 0
+#else
+#define PROF_BEGIN(t) ((void)0)
+#define PROF_END(t,field) ((void)0)
+#define PROF_TIMER(t)
+#endif
+
 #define C64AVC_MAGIC     0x43363441u /* 'C64A' */
 #define DBK_FLAG_INTRA   0x01u
 #define DBK_FLAG_8X8DCT  0x02u
@@ -923,7 +954,12 @@ static int dec_finish_mb_row(c64avc_dec_t *dec, const c64avc_sps_t *sps, uint32_
     dec_copy_l2_aligned16(dec->intra_top_uv, scr->row_uv[7], width_px);
 
     /* 2. Deblock MB row mb_y in-place in L2 SRAM (reads row mb_y - 1 metadata from dec->top_mb) */
-    c64avc_deblock_mb_row(dec, mb_y);
+    {
+        PROF_TIMER(t0);
+        PROF_BEGIN(t0);
+        c64avc_deblock_mb_row(dec, mb_y);
+        PROF_END(t0, dbk);
+    }
 
     /* 3. Optional direct-from-L2 finalized-row callback */
     if (dec->row_cb != NULL) {
@@ -1129,7 +1165,12 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
             if (pps->cabac) {
                 rc = c64avc_parse_mb_cabac(dec, mb, cx, mb_y);
             } else {
-                rc = c64avc_cavlc_mb(dec, mb, cx, mb_y, &cv_run_end);
+                {
+                    PROF_TIMER(t0);
+                    PROF_BEGIN(t0);
+                    rc = c64avc_cavlc_mb(dec, mb, cx, mb_y, &cv_run_end);
+                    PROF_END(t0, parse);
+                }
             }
             if (rc < 0) {
                 if (has_pref0) {
@@ -1182,7 +1223,12 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
         }
 
         /* Phase 2: Reconstruct all n MBs consecutively (L1P hot + inter-MB QDMA ping-pong + coalescing) */
-        c64avc_reconstruct_mb_batch(dec, batch_x0, mb_y, n, has_pref0, &pref0_job);
+        {
+            PROF_TIMER(t0);
+            PROF_BEGIN(t0);
+            c64avc_reconstruct_mb_batch(dec, batch_x0, mb_y, n, has_pref0, &pref0_job);
+            PROF_END(t0, recon);
+        }
 
         if (batch_x0 + n == mb_w) {
             int yielded;
@@ -1225,6 +1271,7 @@ int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
 {
     uint8_t nal_ref_idc;
     uint8_t nal_type;
+    PROF_TIMER(slice_start);
     uint32_t rbsp_len;
     int rc;
 
@@ -1410,6 +1457,13 @@ int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
                               (int)dec->sh.cabac_init_idc);
         }
 
+#ifdef C64AVC_PROFILE
+        if (!sh.first_mb_in_slice) {
+            dec->profile_active = !pps->cabac && dec->frames_decoded % C64AVC_PROFILE == 0;
+            dec->profile_parse = dec->profile_recon = dec->profile_dbk = dec->profile_slice = 0;
+        }
+        PROF_BEGIN(slice_start);
+#endif
 #ifdef _TMS320C6X
         rc = pps->cabac ? c64avc_dec_decode_slice_data_c64x(dec, sps, pps, &bs)
                         : dec_decode_slice_data_c(dec, sps, pps, &bs);
@@ -1423,11 +1477,17 @@ int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
             return rc;
         }
 
+        PROF_END(slice_start, slice);
         if ((uint32_t)dec->mbs_decoded == total_mbs) {
             c64avc_dpb_pic_t *pic = &dec->dpb.pics[dec->dpb.cur_slot];
             c64avc_dpb_finish_pic(dec, &dec->sh);
             dec->pic_active = 0u;
             dec->frames_decoded++;
+#ifdef C64AVC_PROFILE
+            if (dec->profile_active)
+                shim_log_cavlc(dec->frames_decoded, dec->profile_parse, dec->profile_recon,
+                               dec->profile_dbk, dec->profile_slice);
+#endif
 
             if (out != NULL) {
                 uint32_t full_w = (uint32_t)sps->mb_w * 16u;
