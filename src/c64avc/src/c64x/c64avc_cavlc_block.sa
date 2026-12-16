@@ -13,6 +13,7 @@ _cv_block_c64x: .cproc state, nc, limit, scan, dst, levels, tokens, totals, runs
         .reg ptr, last, pos, addr, word, off, tmp, pred, test, z, key, val
         .reg cls, idx, tc, ones, i, suffix, adjust, prefix, size, code
         .reg sign, mag, level, threshold, zeros, coeff, run, result, bits
+        .reg original, used
         .reg k32, k15, k14, zero, byteidx, shift
 
         ldw *state[3], ptr
@@ -42,6 +43,7 @@ _cv_block_c64x: .cproc state, nc, limit, scan, dst, levels, tokens, totals, runs
         swap2 word, word
         and pos, 7, off
         shl word, off, word
+        mv word, original
 ; Fixed six-bit coeff_token for nC >= 8. 2 and 7 are reserved.
         cmpgt nc, 7, pred
   [!pred] b cv_variable
@@ -90,13 +92,10 @@ cv_counts:
         zero i
         cmpeq ones, 0, pred
   [pred] b cv_suffix
-        shr pos, 3, byteidx
-        add ptr, byteidx, addr
-        ldnw *addr, word
-        swap4 word, word
-        swap2 word, word
-        and pos, 7, off
-        shl word, off, word
+; pos started at -bits. Even the longest token plus 3 signs fits
+; in the 25 valid bits of the original unaligned load.
+        add pos, bits, used
+        shl original, used, word
         add pos, ones, pos
 cv_sign:
         shr word, 31, sign
@@ -108,7 +107,10 @@ cv_sign:
   [pred] b cv_sign
 cv_suffix:
         cmpeq i, tc, pred
-  [pred] b cv_total
+; Only trailing ones: after the sign loop word already points at
+; total_zeros. These short tokens leave at least nine valid bits.
+; tc == ones <= 3, below every block limit (4, 15, 16).
+  [pred] b cv_total_key
         cmplt ones, 3, adjust
         cmpgt tc, 10, tmp
         and tmp, adjust, suffix
@@ -158,7 +160,6 @@ cv_level:
         cmplt i, tc, pred
   [pred] b cv_level
 
-cv_total:
         zero zeros
         cmpeq tc, limit, pred
   [pred] b cv_scatter
@@ -169,6 +170,7 @@ cv_total:
         swap2 word, word
         and pos, 7, off
         shl word, off, word
+cv_total_key:
         sub tc, 1, idx
         cmplt nc, 0, pred
   [pred] add idx, k15, idx

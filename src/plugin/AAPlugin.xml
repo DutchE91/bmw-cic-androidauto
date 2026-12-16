@@ -12,7 +12,8 @@
       <raAction id="191" />
     </actions>
     <models>
-      <raDataModel id="182" />
+      <raBoolModel id="246" value="FALSE" />
+      <raBoolModel id="247" value="FALSE" />
       <raDataModel id="186" />
       <raDataModel id="240" />
       <raDataModel id="241" />
@@ -27,8 +28,8 @@
         <components>
           <button id="11" action="181" text="Connect" model="240" />
           <button id="15" action="187" text="Disconnect" model="241" />
-          <button id="16" action="189" text="Switch Audio" model="243" />
-          <button id="14" action="204" text="Logging" model="244" />
+          <radiobutton id="16" action="189" text="AA Audio" model="246" textModel="243" />
+          <radiobutton id="14" action="204" text="Logging" model="247" textModel="244" />
           <button id="17" action="191" text="Autoconnect" model="245" />
           <label id="13" text="" model="186" />
         </components>

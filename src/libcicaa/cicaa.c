@@ -95,7 +95,7 @@ static unsigned char *slurp(const char *path, size_t *n)
 /* The session thread (USB read, TLS decrypt, video and audio to the rings) as the CarPlay port's
  * screen receive thread (bmw-cic-mmi cicplay.c): at a flat high priority, decrypting heavy video can
  * starve HmiMain's priority-9 executor (watchdog resets); at a flat low one it stalls behind busy
- * tasks. SCHED_SPORADIC: priority 11 for 20 ms per 100 ms (20 % of the CPU), 8 beyond that;
+ * tasks. SCHED_SPORADIC: priority 11 for 10 ms per 50 ms (20 % of the CPU), 8 beyond that;
  * round-robin at 8 if the kernel refuses it. */
 #ifdef __QNXNTO__
 static void session_prio(void)
@@ -105,8 +105,8 @@ static void session_prio(void)
     sp.sched_priority = 11;
     sp.sched_ss_low_priority = 8;
     sp.sched_ss_max_repl = 32;              /* many short reads per frame: replenishments last a key frame */
-    sp.sched_ss_repl_period.tv_sec = 0; sp.sched_ss_repl_period.tv_nsec = 100 * 1000000L;
-    sp.sched_ss_init_budget.tv_sec = 0; sp.sched_ss_init_budget.tv_nsec = 20 * 1000000L;
+    sp.sched_ss_repl_period.tv_sec = 0; sp.sched_ss_repl_period.tv_nsec = 50 * 1000000L;
+    sp.sched_ss_init_budget.tv_sec = 0; sp.sched_ss_init_budget.tv_nsec = 10 * 1000000L;
     rc = pthread_setschedparam(pthread_self(), SCHED_SPORADIC, &sp);
     if (rc) {
         memset(&sp, 0, sizeof sp); sp.sched_priority = 8;
@@ -114,7 +114,7 @@ static void session_prio(void)
            pthread_setschedparam(pthread_self(), SCHED_RR, &sp));
     }
     pthread_getschedparam(pthread_self(), &pol, &sp);
-    lg("session thread priority %d policy %d%s", sp.sched_priority, pol, pol == SCHED_SPORADIC ? " (sporadic 11/8, 20 ms per 100 ms)" : "");
+    lg("session thread priority %d policy %d%s", sp.sched_priority, pol, pol == SCHED_SPORADIC ? " (sporadic 11/8, 10 ms per 50 ms)" : "");
 }
 #else
 static void session_prio(void) {}

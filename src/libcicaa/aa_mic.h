@@ -59,7 +59,7 @@ static int pcm_wait(int fd, int capture, int ms)
     return select(fd + 1, capture ? &set : NULL, capture ? NULL : &set, NULL, &tv) > 0;
 }
 /* all n bytes, or -1 when the device takes nothing for 1 s or fails */
-static int pcm_write_all(snd_pcm_t *h, int fd, const unsigned char *p, int n, int *xruns)
+static int pcm_write_all(snd_pcm_t *h, int fd, const unsigned char *p, int n, int *xruns, int *ready)
 {
     int waited = 0, prepared = 0;
     while (n > 0) {
@@ -69,7 +69,7 @@ static int pcm_write_all(snd_pcm_t *h, int fd, const unsigned char *p, int n, in
         if (w > 0) { p += w; n -= w; continue; }
         st = pcm_status(h, SND_PCM_CHANNEL_PLAYBACK);
         if (st == SND_PCM_STATUS_UNDERRUN || st == SND_PCM_STATUS_READY) {   /* ran dry or stopped: start again */
-            (*xruns)++;
+            if (st == SND_PCM_STATUS_UNDERRUN) (*xruns)++; else (*ready)++;
             if (prepared++ > 2 || snd_pcm_plugin_prepare(h, SND_PCM_CHANNEL_PLAYBACK) < 0) return -1;
             continue;
         }
@@ -132,7 +132,8 @@ static volatile unsigned g_voice_route_ms;
 static void *voice_thread(void *arg)
 {
     snd_pcm_t *pcm = 0; snd_pcm_channel_params_t pp; snd_pcm_channel_setup_t su;
-    static unsigned char buf[4096]; unsigned rpos = g_play_rpos, played = 0; int frag, errs = 0, xruns = 0, fd;
+    static unsigned char buf[4096]; unsigned rpos = g_play_rpos, played = 0; int frag, errs = 0, xruns = 0, ready = 0, fd;
+    unsigned max_pause = 0, last_write = 0;
     (void)arg;
     if (!g_aring || snd_pcm_open(&pcm, 0, VOICE_DEV, SND_PCM_OPEN_PLAYBACK) < 0) {
         if (g_mic_lg) g_mic_lg("voice: playback device %d not available", VOICE_DEV);
@@ -178,7 +179,7 @@ static void *voice_thread(void *arg)
                 unsigned k = w - rpos;
                 for (i = 0; i < (unsigned)frag; i++) buf[i] = i < k ? d[(rpos + i) & (ARING_CH - 1)] : 0;
                 rpos = w; g_play_rpos = rpos;
-                if (pcm_write_all(pcm, fd, buf, frag, &xruns)) errs++;
+                if (pcm_write_all(pcm, fd, buf, frag, &xruns, &ready)) errs++;
                 g_last_play_ms = mic_ms(); played += k;
             }
             if (w == rpos && mic_ms() - g_last_play_ms > 700) { g_play_prefill = 1; g_play_prefill_ms = mic_ms(); }
@@ -186,7 +187,7 @@ static void *voice_thread(void *arg)
         }
         for (i = 0; i < (unsigned)frag; i++) buf[i] = d[(rpos + i) & (ARING_CH - 1)];
         rpos += frag; g_play_rpos = rpos;
-        if (pcm_write_all(pcm, fd, buf, frag, &xruns)) {               /* 1 s without taking data */
+        if (pcm_write_all(pcm, fd, buf, frag, &xruns, &ready)) {               /* 1 s without taking data */
             errs++;
             if (errs <= 3 || errs % 50 == 0)
                 if (g_mic_lg) g_mic_lg("voice: device takes no data for 1 s (status %d, error %d)",
@@ -194,9 +195,11 @@ static void *voice_thread(void *arg)
             snd_pcm_plugin_flush(pcm, SND_PCM_CHANNEL_PLAYBACK); snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_PLAYBACK);
         }
         g_last_play_ms = mic_ms(); played += frag;
+        if (last_write && g_last_play_ms - last_write > max_pause) max_pause = g_last_play_ms - last_write;
+        last_write = g_last_play_ms;
     }
     pcm_drain_close(pcm);
-    if (g_mic_lg) g_mic_lg("voice: stopped, %u bytes played, %d write errors, %d underruns", played, errs, xruns);
+    if (g_mic_lg) g_mic_lg("voice: stopped, %u bytes played, %d write errors, %d underruns, ready=%d write_gap_ms=%u", played, errs, xruns, ready, max_pause);
     g_play_alive = 0;
     return 0;
 }

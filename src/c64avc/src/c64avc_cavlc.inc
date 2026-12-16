@@ -70,7 +70,9 @@ static uint32_t cv_u(c64avc_cabac_t *c, int n)          /* n 0..25 */
 
 /* Consume a unary prefix. A full reservoir has at least 25 valid bits.
  * Never call clz(0) or shift a 32-bit word by 32 on long/invalid input. */
-static int cv_zeros(c64avc_cabac_t *c)
+/* Only the C fallback needs this loop on DM642. Keep it outside the
+ * linker's _cv_* L2 group to leave space for the common motion path. */
+static int cavlc_unary_fallback(c64avc_cabac_t *c)
 {
     int z;
     if (c->bits_left < 16) cv_fill(c);
@@ -95,14 +97,33 @@ static int cv_zeros(c64avc_cabac_t *c)
 extern int cv_ue_c64x(c64avc_cabac_t *);
 #endif
 
+/* Keep complete short Exp-Golomb codes in the existing reservoir.
+ * The sentinel keeps clz defined. Only prefixes up to 12 zeros fit.
+ * Never consume padded tail bits or shift a 32-bit word by 32. */
+#ifdef _TMS320C6X
+#pragma FUNC_ALWAYS_INLINE(cv_ue_cached)
+#endif
+static inline int cv_ue_cached(c64avc_cabac_t *c)
+{
+    uint32_t w = c->low;
+    int z = cv_clz(w | 1u);
+    int len = 2 * z + 1;
+    if (len > 25 || len > c->bits_left || c->ptr > c->end || c->overflow)
+        return -1;
+    c->low = w << len;
+    c->bits_left -= len;
+    return (int)(w >> (32 - len)) - 1;
+}
+
 static uint32_t cv_ue(c64avc_cabac_t *c)
 {
-    int z;
+    int z, fast = cv_ue_cached(c);
+    if (fast >= 0) return (uint32_t)fast;
 #ifdef CV_LINEAR_ASM
-    int fast = cv_ue_c64x(c);
+    fast = cv_ue_c64x(c);
     if (fast >= 0) return (uint32_t)fast;
 #endif
-    z = cv_zeros(c);
+    z = cavlc_unary_fallback(c);
     if (z == 32) return 0u;
     if (z > 16) {
         uint32_t hi = cv_u(c, z - 16);
@@ -140,6 +161,7 @@ uint32_t c64avc_cavlc_bitpos(const c64avc_dec_t *dec, const uint8_t *b)
 
 #if defined(_TMS320C6X)
 /* Separate the AA tables from CABAC constants for L2 placement. */
+#pragma DATA_SECTION(cv_short, ".cavlc_const")
 #pragma DATA_SECTION(cv_token, ".cavlc_const")
 #pragma DATA_SECTION(cv_total, ".cavlc_const")
 #pragma DATA_SECTION(cv_run, ".cavlc_const")
@@ -212,7 +234,7 @@ static int cv_block_c(c64avc_cabac_t *c, int nc, int max, int start, const uint8
     }
     suffix = (tc > 10 && t1 < 3) ? 1 : 0;
     for (; i < tc; i++) {
-        const int prefix = cv_zeros(c);
+        const int prefix = cavlc_unary_fallback(c);
         int code, size;
         if (prefix > 31) {
             return C64AVC_ERR_BITSTREAM;
@@ -327,34 +349,52 @@ static void cv_fill_mv(c64avc_mb_t *mb, int r0, int w4, int h4, int mvx, int mvy
     }
 }
 
-static uint32_t cv_mvp_pskip(const c64avc_dec_t *dec, uint32_t mb_x, const c64avc_mb_nb_t *na, const c64avc_mb_nb_t *nb)
+/* mb_reset already cleared all 16 vectors and TotalCoeff bytes. Only
+ * full partitions can use this path: no earlier subpartition to keep. */
+static void cv_set16(c64avc_mb_t *mb, int ref, int slot, uint32_t mv)
+{
+    FILL_BYTES(mb->ref_l0, 16, (uint32_t)(uint8_t)ref * 0x01010101u);
+    FILL_BYTES(mb->dpb_slot, 16, (uint32_t)(uint8_t)slot * 0x01010101u);
+    if (mv) {
+#ifdef _TMS320C6X
+        FILL_BYTES(mb->mv_l0, 64, mv);
+#else
+        cv_fill_mv(mb, 0, 4, 4, (int16_t)mv, (int16_t)(mv >> 16));
+#endif
+    }
+}
+
+/* A full partition uses only A, B and C (or D). The unavailable
+ * neighbour sentinel differs from an available intra neighbour. */
+static uint32_t cv_mvp16(const c64avc_dec_t *dec, uint32_t mb_x, uint32_t mb_y,
+                         const c64avc_mb_nb_t *na, const c64avc_mb_nb_t *nb, int ref, int skip)
 {
     const uint16_t sid = dec->cur_slice_id;
     const c64avc_mb_nb_t *nc;
     int ra, rb, rc;
     uint32_t ma, mb, mc;
-    if (!na || !nb) {
+    if (skip && (!na || !nb)) {
         return 0u;
     }
-    ra = na->ref_l0[0];
-    rb = nb->ref_l0[0];
+    ra = na ? na->ref_l0[0] : MVP_NA;
+    rb = nb ? nb->ref_l0[0] : MVP_NA;
     ma = (ra >= 0) ? LD_MV(na->mv_l0[0]) : 0u;
     mb = (rb >= 0) ? LD_MV(nb->mv_l0[0]) : 0u;
-    if ((ra == 0 && ma == 0u) || (rb == 0 && mb == 0u)) {
+    if (skip && ((ra == 0 && ma == 0u) || (rb == 0 && mb == 0u))) {
         return 0u;
     }
     rc = MVP_NA;
     mc = 0u;
-    if (mb_x + 1u < (uint32_t)dec->cur_mb_w && dec->top_mb[mb_x + 1u].slice_id == sid) {
+    if (mb_y && mb_x + 1u < (uint32_t)dec->cur_mb_w && dec->top_mb[mb_x + 1u].slice_id == sid) {
         nc = &dec->top_mb[mb_x + 1u];
         rc = nc->ref_l0[0];
         mc = (rc >= 0) ? LD_MV(nc->mv_l0[0]) : 0u;
-    } else if (mb_x > 0u && dec->top_mb[mb_x - 1u].slice_id == sid) {
+    } else if (mb_y && mb_x > 0u && dec->top_mb[mb_x - 1u].slice_id == sid) {
         nc = &dec->top_mb[mb_x - 1u];
         rc = nc->ref_l0[3];
         mc = (rc >= 0) ? LD_MV(nc->mv_l0[3]) : 0u;
     }
-    return mvp_predict(ra, rb, rc, ma, mb, mc, 0);
+    return mvp_predict(ra, rb, rc, ma, mb, mc, ref);
 }
 
 #define CV_NB_TC(n, i, j) ((n)->mvd_abs[(i)][(j)])
@@ -401,40 +441,24 @@ static int cv_nc_chroma(const uint8_t *tc, const c64avc_mb_nb_t *na, const c64av
     return (a >= 0) ? a : ((bb >= 0) ? bb : 0);
 }
 
-/* Luma and chroma AC only. Decode the frequent empty and single +/-1
- * blocks directly from the reservoir. No refill, lookahead or pointer
- * change on a miss. The regular reader handles the padded stream tail.
- * Rows nC=0..1, 2..3, 4..7. Values 1..4 skip an empty token,
- * 5/7 and 9/11 are token + sign + total_zeros=0 (four bits). */
-#ifdef _TMS320C6X
-#pragma DATA_SECTION(cv_short, ".cavlc_const")
-#endif
-static const uint8_t cv_short[3][16] = {
-    {0,0,0,0,0,5,0,7,1,1,1,1,1,1,1,1},
-    {0,0,0,0,0,0,0,0,0,9,0,11,2,2,2,2},
-    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4}
-};
-
+/* Luma and chroma AC only. The six-bit prefix includes nC >= 8's
+ * fixed empty token. Short reservoirs are valid only when the complete
+ * code fits: every possible suffix gives the same table entry then. */
 #ifdef _TMS320C6X
 #pragma FUNC_ALWAYS_INLINE(cv_short_block)
 #endif
 static inline int cv_short_block(c64avc_cabac_t *c, int nc, int start, int16_t *dst)
 {
-    unsigned v;
-    int i;
-    if ((unsigned)nc >= 8u || c->bits_left < 4 || c->ptr > c->end || c->overflow)
+    unsigned cls = (nc >= 2) + (nc >= 4) + (nc >= 8);
+    unsigned v = cv_short[cls][c->low >> 26];
+    int len = (int)(v & 7u);
+    if (!len || c->bits_left < len || c->ptr > c->end || c->overflow)
         return -1;
-    v = cv_short[(nc >= 2) + (nc >= 4)][c->low >> 28];
-    if (!v) return -1;
-    if (v <= 4) {
-        c->low <<= v;
-        c->bits_left -= (int)v;
-        return 0;
-    }
-    c->low <<= 4;
-    c->bits_left -= 4;
-    for (i = 0; i < 16; ++i) dst[i] = 0;
-    dst[start] = (v & 2u) ? -1 : 1;
+    c->low <<= len;
+    c->bits_left -= len;
+    if (!(v & 8u)) return 0;
+    ZERO_COEFFS(dst, 16);
+    dst[c64avc_zigzag_4x4[start + (v >> 5)]] = (v & 16u) ? -1 : 1;
     return 1;
 }
 
@@ -583,11 +607,9 @@ static int cv_pskip(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t *na
     uint32_t mv;
     mb->mb_type = MB_P_SKIP;
     mb->flags = MBF_SKIP;
-    cv_fill_ref(mb, 0, 4, 4, 0, dec->dpb.ref_list_l0[0]);
-    mv = cv_mvp_pskip(dec, mb_x, na, nb);
-    cv_fill_mv(mb, 0, 4, 4, (int16_t)mv, (int16_t)(mv >> 16));
+    mv = cv_mvp16(dec, mb_x, mb->mb_y, na, nb, 0, 1);
+    cv_set16(mb, 0, dec->dpb.ref_list_l0[0], mv);
     MB_QP_FROM_CUR(mb, dec);
-    cv_zero_tc(mb, 0);
     return C64AVC_OK;
 }
 
@@ -680,22 +702,38 @@ static int cv_mb_layer(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t 
                 }
             }
         }
-        mvp_grid_init(dec, mb_x, mb_y, na, nb, &g);
-        for (p = 0; p < nref; p++) {
-            const uint8_t (*st)[3] = (nref == 4) ? sub_part_tab[mb->sub_mb_type[p]] : &pt[p];
-            const int n = (nref == 4) ? sub_part_n[mb->sub_mb_type[p]] : 1;
-            const int r0 = (nref == 4) ? pt[p][0] : 0;
-            for (q = 0; q < n; q++) {
-                const int rr = r0 + st[q][0], w4 = st[q][1], h4 = st[q][2];
-                const int mvdx = cv_se(c), mvdy = cv_se(c);
-                uint32_t pmv;
-                int16_t mvx, mvy;
-                cv_fill_ref(mb, rr, w4, h4, ref[p], dec->dpb.ref_list_l0[ref[p]]);
-                pmv = mvp_partition(&g, mb->mb_type, rr, w4, ref[p]);
-                mvx = (int16_t)((int16_t)pmv + mvdx);
-                mvy = (int16_t)((int16_t)(pmv >> 16) + mvdy);
-                mvp_fill(&g, rr, w4, h4, ref[p], (uint32_t)(uint16_t)mvx | ((uint32_t)(uint16_t)mvy << 16));
-                cv_fill_mv(mb, rr, w4, h4, mvx, mvy);
+        if (nref == 1) {
+            /* P_16x16: no later partition can read the grid. A pair of
+             * signed Exp-Golomb zeros is 11, common during uniform pans. */
+            uint32_t mv = cv_mvp16(dec, mb_x, mb_y, na, nb, ref[0], 0);
+            int16_t mx = (int16_t)mv, my = (int16_t)(mv >> 16);
+            if (c->bits_left >= 2 && c->ptr <= c->end && !c->overflow && (c->low >> 30) == 3u) {
+                c->low <<= 2;
+                c->bits_left -= 2;
+            } else {
+                mx = (int16_t)(mx + cv_se(c));
+                my = (int16_t)(my + cv_se(c));
+            }
+            cv_set16(mb, ref[0], dec->dpb.ref_list_l0[ref[0]],
+                     (uint32_t)(uint16_t)mx | ((uint32_t)(uint16_t)my << 16));
+        } else {
+            mvp_grid_init(dec, mb_x, mb_y, na, nb, &g);
+            for (p = 0; p < nref; p++) {
+                const uint8_t (*st)[3] = (nref == 4) ? sub_part_tab[mb->sub_mb_type[p]] : &pt[p];
+                const int n = (nref == 4) ? sub_part_n[mb->sub_mb_type[p]] : 1;
+                const int r0 = (nref == 4) ? pt[p][0] : 0;
+                for (q = 0; q < n; q++) {
+                    const int rr = r0 + st[q][0], w4 = st[q][1], h4 = st[q][2];
+                    const int mvdx = cv_se(c), mvdy = cv_se(c);
+                    uint32_t pmv;
+                    int16_t mvx, mvy;
+                    cv_fill_ref(mb, rr, w4, h4, ref[p], dec->dpb.ref_list_l0[ref[p]]);
+                    pmv = mvp_partition(&g, mb->mb_type, rr, w4, ref[p]);
+                    mvx = (int16_t)((int16_t)pmv + mvdx);
+                    mvy = (int16_t)((int16_t)(pmv >> 16) + mvdy);
+                    mvp_fill(&g, rr, w4, h4, ref[p], (uint32_t)(uint16_t)mvx | ((uint32_t)(uint16_t)mvy << 16));
+                    cv_fill_mv(mb, rr, w4, h4, mvx, mvy);
+                }
             }
         }
     }
@@ -738,7 +776,6 @@ static int cv_mb_layer(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t 
         return cv_residual(dec, mb, na, nb);
     }
     MB_QP_FROM_CUR(mb, dec);
-    cv_zero_tc(mb, 0);
     return c->overflow ? C64AVC_ERR_BITSTREAM : C64AVC_OK;
 }
 

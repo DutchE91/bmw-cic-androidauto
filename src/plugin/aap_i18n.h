@@ -36,6 +36,18 @@ static int aap_lang_from_cic(int e) {
 
 struct AapText { const char* t[AAP_LANGS]; };
 static const AapText kAapTexts[] = {
+ {{"Starting AA 10%", "Arrancando AA 10%", "AA startet 10%", "Démarrage AA 10%", "Avvio AA 10%", "AA starten 10%", "A iniciar AA 10%"}},
+ {{"Waiting for phone 20%", "Esperando móvil 20%", "Warte auf Telefon 20%", "Attente du téléphone 20%", "Attesa telefono 20%", "Wachten op telefoon 20%", "A aguardar telemóvel 20%"}},
+ {{"Connecting phone 30%", "Conectando móvil 30%", "Verbinde Telefon 30%", "Connexion du téléphone 30%", "Connessione telefono 30%", "Telefoon verbinden 30%", "A ligar telemóvel 30%"}},
+ {{"Preparing video 50%", "Preparando vídeo 50%", "Video vorbereiten 50%", "Préparation vidéo 50%", "Preparazione video 50%", "Video voorbereiden 50%", "A preparar vídeo 50%"}},
+ {{"Preparing music 70%", "Preparando música 70%", "Musik vorbereiten 70%", "Préparation musique 70%", "Preparazione musica 70%", "Muziek voorbereiden 70%", "A preparar música 70%"}},
+ {{"Opening AA 90%", "Abriendo AA 90%", "AA öffnen 90%", "Ouverture AA 90%", "Apertura AA 90%", "AA openen 90%", "A abrir AA 90%"}},
+ {{"AA connected 100%", "AA conectado 100%", "AA verbunden 100%", "AA connecté 100%", "AA connesso 100%", "AA verbonden 100%", "AA ligado 100%"}},
+ {{"Reconnecting phone", "Reconectando móvil", "Telefon erneut verbinden", "Reconnexion du téléphone", "Riconnessione telefono", "Telefoon opnieuw verbinden", "A voltar a ligar o telemóvel"}},
+ {{"AA disconnected", "AA desconectado", "AA getrennt", "AA déconnecté", "AA disconnesso", "AA niet verbonden", "AA desligado"}},
+ {{"Check the phone cable", "Revisa el cable del móvil", "Telefonkabel prüfen", "Vérifiez le câble du téléphone", "Controlla il cavo del telefono", "Controleer de telefoonkabel", "Verifique o cabo do telemóvel"}},
+ {{"Unable to start AA", "No se pudo iniciar AA", "AA konnte nicht starten", "Démarrage AA impossible", "Avvio AA non riuscito", "AA starten mislukt", "Não foi possível iniciar AA"}},
+ {{"Unable to show AA", "No se pudo mostrar AA", "AA kann nicht angezeigt werden", "Affichage AA impossible", "Impossibile mostrare AA", "AA weergeven mislukt", "Não foi possível mostrar AA"}},
  {{"Connect the phone via USB...", "Conecta el móvil por USB...", "Telefon per USB verbinden...", "Branchez le téléphone en USB...", "Collega il telefono via USB...", "Sluit de telefoon aan via USB...", "Ligue o telemóvel por USB..."}},
  {{"Closing previous video, wait a few seconds", "Cerrando vídeo anterior, espera unos segundos", "Vorheriges Video wird beendet, bitte warten", "Fermeture de la vidéo précédente, patientez", "Chiusura video precedente, attendi qualche secondo", "Vorige video wordt gesloten, even geduld", "A fechar o vídeo anterior, aguarde"}},
  {{"libcicaa.so missing (install)", "Falta libcicaa.so (instalar)", "libcicaa.so fehlt (installieren)", "libcicaa.so manquant (installer)", "Manca libcicaa.so (installare)", "libcicaa.so ontbreekt (installeren)", "Falta libcicaa.so (instalar)"}},
@@ -126,19 +138,4 @@ static const char* tr(const char* en) {
     return en;
 }
 
-/* "stage N/7: ..." (libcicaa result) -> localised prefix + same tail. */
-static const char* const kAapStage[AAP_LANGS] = {"stage ", "etapa ", "Stufe ", "étape ", "fase ", "fase ", "etapa "};
-static const char* tr_stage(const char* s, char* buf, unsigned cap) {
-    const char* k = "stage ";
-    unsigned i = 0;
-    while (k[i] && s[i] == k[i]) ++i;
-    if (k[i]) return tr(s);
-    int l = g_lang;
-    if (l < 0 || l >= AAP_LANGS) l = AAP_EN;
-    unsigned n = 0;
-    for (const char* p = kAapStage[l]; *p && n + 1 < cap; ++p) buf[n++] = *p;
-    for (const char* p = s + i; *p && n + 1 < cap; ++p) buf[n++] = *p;
-    buf[n] = 0;
-    return buf;
-}
 #endif

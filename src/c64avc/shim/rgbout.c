@@ -144,6 +144,12 @@ static struct {
     uint32_t warned_hooks, warned_l2, warned_block, warned_read, warned_geo, warned_ver, logged_first;
     /* the job in flight (queued, not yet collected); job_stage: the staging frame it reads */
     int job;
+#if RGBOUT_EARLY
+    /* ACK of N observed before the transfer of N+1. Only useful after
+     * that job succeeds, for the buffer following its destination. */
+    int job_ack_valid, host_stable;
+    uint32_t job_ack_time, job_ack_seq, job_ack_bus, w_ack_reused;
+#endif
     uint32_t job_buf, job_bytes, job_rows[SW], job_stage;
     /* staging: frame newest holds every row's last conversion; stale[i]: the strips in which frame i may differ from
      * it (stale[newest] is empty); the picture size the frames' rows are laid out for */
@@ -191,7 +197,7 @@ static struct {
     uint8_t *src_y, *src_uv;
     uint32_t y_strd, uv_strd, w, ht, stride, bus, k, cfg;
     uint32_t serial;           /* nonzero for strips produced by the L2 callback */
-    int acked;                 /* the host's ack was seen in this decode call, first at t_ack */
+    int acked;                 /* t_ack is the earliest confirmed ACK for this target */
     uint32_t t_ack;
     uint32_t next_q, last_mb;  /* first quad not looked at yet; MB rows reported last */
     uint32_t rows[SW];         /* strips sent early */
@@ -311,6 +317,9 @@ static void wait_drop(int counted)
 static void all_dirty(void)
 {
     uint32_t b;
+#if RGBOUT_EARLY
+    R.job_ack_valid = 0;
+#endif
     wait_drop(1);
     for (b = 0; b < RGBOUT_BUFS; b++)
         map_all(R.pend[b]);
@@ -551,6 +560,9 @@ static int job_collect(void)
         R.w_bytes += R.job_bytes;
         return PCIM_OK;
     }
+#if RGBOUT_EARLY
+    R.job_ack_valid = 0;
+#endif
     for (i = 0; i < SW; i++)            /* the buffer holds a mix now: those rows again next time */
         R.pend[R.job_buf][i] |= R.job_rows[i];
     memset(R.span[R.job_buf], 0, sizeof(R.span[0]));
@@ -627,6 +639,7 @@ static int job_stop(void)
 {
     int e;
 #if RGBOUT_EARLY
+    R.job_ack_valid = 0;
     e = early_drop();
     if (e < 0 || !R.job)
         return e;
@@ -720,6 +733,10 @@ static int read_host(uint8_t *io)
         if (i && memcmp(io + IO_HOST, io + IO_HOST2, H_WORDS * 4u) == 0)
             break;
     }
+#if RGBOUT_EARLY
+    R.host_stable = i < 4u;
+    if (!R.host_stable) R.job_ack_valid = 0;
+#endif
     if (i == 4u)
         rgbout_stats.torn_reads++;
     /* the later of two that agree, or the last read; kept outside L2 (R.hb) */
@@ -776,6 +793,8 @@ static void window_log(void)
     LOG((L, "rgb: rows %d | all %d drop %d rd %d wr %d reuse %d", R.w_rpics, rgbout_stats.row_pics,
          rgbout_stats.row_drops, rgbout_stats.row_reads, rgbout_stats.qdma_strips, rgbout_stats.rows_reused));
 #if RGBOUT_EARLY
+    LOG((L, "rgb: prior ack %d guard %d ms", R.w_ack_reused, RGBOUT_EARLY_ACK_MS));
+    R.w_ack_reused = 0;
     /* totals: pictures begun early / queued with early rows / thrown away, early transfers, rows, rows lost */
     LOG((L, "rgb: early %d used %d drop %d jobs %d rows %d lost %d err %d sunk %d", rgbout_stats.e_begun,
          rgbout_stats.e_used, rgbout_stats.e_dropped, rgbout_stats.e_jobs, rgbout_stats.e_rows,
@@ -1800,6 +1819,18 @@ void rgbout_early_rows(const avcd_early_t *a, uint8_t *io, uint32_t io_bytes, ui
         if (!E.acked) {
             E.acked = 1;
             E.t_ack = HTIME();
+            /* Fresh host/config/ACK checks above still apply. The previous
+             * transfer can already have covered part or all of one vsync.
+             * Require ACK progress on two stable snapshots. The mailbox
+             * acknowledges receipt, not the physical display flip. */
+            if (R.job_ack_valid && R.host_stable && h[H_ACK] == R.done_seq &&
+                R.done_seq == R.job_ack_seq + 1u &&
+                buf_bus(h, R.next_buf) == R.job_ack_bus &&
+                E.t_ack - R.job_ack_time < 100u * HT_PER_MS) {
+                E.t_ack = R.job_ack_time;
+                R.w_ack_reused++;
+            }
+            R.job_ack_valid = 0;
         }
         if (ht_since(E.t_ack) < RGBOUT_EARLY_ACK_MS * HT_PER_MS)
             return;                             /* ... or scanned out until the next vsync (not known) */
@@ -2007,12 +2038,23 @@ static int start_job(const uint32_t *h, const uint32_t *have)
 #ifdef PCIM_SEG_TIMING
     segt_begin();
 #endif
+#if RGBOUT_EARLY
+    R.job_ack_valid = 0;
+#endif
     e = pcim_job_start(segs, nseg);
     if (e) {
         wait_drop(0);
         refuse((uint32_t)pci_err(e));
         return e;
     }
+#if RGBOUT_EARLY
+    if (R.host_stable && R.pictures >= 2u && h[H_ACK] == R.done_seq) {
+        R.job_ack_time = HTIME();
+        R.job_ack_seq = R.done_seq;
+        R.job_ack_bus = buf_bus(h, (k + 1u) % RGBOUT_BUFS);
+        R.job_ack_valid = 1;
+    }
+#endif
     R.job = 1;
     R.job_buf = k;
     R.job_stage = R.newest;

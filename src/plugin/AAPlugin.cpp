@@ -1,7 +1,6 @@
 /* AAPlugin: Android Auto for the BMW CIC HIGH (QNX 6.3.2, SH4, HmiMain 9283417A).
  *
- * One HMI page: [Connect] [Disconnect] [Zoom Mode] [Switch Audio] [Logging] + one status
- * line "Screen: ...".
+ * One page with connection controls, audio and logging indicators and startup progress.
  *
  *  Connect  -> dlopen libcicaa.so (AA protocol over USB, TLS, channels) and start it.
  *           -> patched DM642 DSP image is linked in RAM (dspload on) once per boot.
@@ -58,6 +57,7 @@ public:
 };
 class PluginApp {
 public:
+    void updateModel(unsigned, bool);
     void updateModel(unsigned, int);
     PluginApp(IDispatcher&, BasicString<char>, const Bundle& dependencies, const Bundle& parameters);
     void addHandler(unsigned, const Delegate<bool, const Parcel&, void, void, void>&);
@@ -127,10 +127,9 @@ enum {
     ACTION_BACK_MAIN = 3,          /* hmiAction -> page 10 */
     ACTION_CONNECT = 181, ACTION_LOGS = 204, ACTION_DISCONNECT = 187,
     ACTION_AUDIO = 189, ACTION_AUTO = 191,
-    MODEL_STATUS = 182,            /* connection status text (kept, no label on the page) */
-    MODEL_SCREEN = 186,
+    MODEL_STATUS = 186, MODEL_AUDIO_ON = 246, MODEL_LOGS_ON = 247,
     BTN_DISCONNECT = 15,           /* AAPlugin.xml button id of Disconnect */
-    MODEL_BTN_FIRST = 240,         /* 240..245: button labels, same order as kBtnText */            /* "Screen: <mode>[ | Logs ON]" line */
+    MODEL_BTN_FIRST = 240,
     PAGE_MAIN = 10, PAGE_MAIN_FIRST = 11,
     AA_SCREEN = 210, AA_KEYS = 211,
     EVENT_OPEN_AA = 202, EVENT_MAIN = 206
@@ -995,7 +994,19 @@ static unsigned short g_dsess_h = 0;
  * screen) hid the picture and the music stopped with it (car test). As with Bluetooth
  * audio, AA media keeps playing in the car's menus until the session ends. */
 static int dsess_want() { return g_aa_polling && g_dra_mode && g_iba_cm; }
+/* If music was already flowing when AUX was first connected, try the same
+ * fresh handle as after speech once. There is no speaker feedback. Never
+ * interrupt a prompt, or take the route again after leaving AA. */
+#define DRA_SIGNAL_FLAG "/dev/shmem/aadra_signal"
+static volatile unsigned long g_start_route_ms;
+static bool route_due(unsigned long start, unsigned long now) {
+    return start && now - start >= 600UL;
+}
+static bool route_allowed(unsigned long age, bool shown, bool voice, bool writer, int conn) {
+    return age <= 2500UL && shown && !voice && writer && conn == 0x80;
+}
 static int dsess_dirty() {
+    if (route_due(g_start_route_ms, mono_ms())) return 1;
     return dsess_want() ? (!g_dsess_conn || g_dspaux_pid || file_exists(DRA_STALL_FLAG))
                         : (g_dsess_pid || g_dsess_conn || g_dsess_old || g_dspaux_pid || g_dspaux_set);
 }
@@ -1008,6 +1019,7 @@ static void dsess_rebuild(const char* why) {
     typedef int (*Connection)(void*, unsigned short, unsigned short);
     unlink(DRA_STALL_FLAG);
     if (!g_dsess_conn || !g_iba_cm || (last && mono_ms() - last < 3000)) return;
+    g_start_route_ms = 0;
     last = mono_ms();
     int rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), g_dsess_h, (unsigned short)g_dsess_conn);
     alog(why); alog_val("dsp audio: rebuild remove rc", rc);
@@ -1047,6 +1059,7 @@ static void dsess_apply() {
        (dsess_rebuild) cut the music for a moment every time AA came back, also when nothing
        had taken the speakers (car test 2026-12-11). Build alone: no-op while it is still
        ours, takes the speakers back from radio/CD. rc logged to check that in the car. */
+    if (!g_live_disp || g_speech_have || g_dsess_reclaim) g_start_route_ms = 0;
     if (g_dsess_reclaim) {
         g_dsess_reclaim = 0;
         if (dsess_want() && g_dsess_conn && g_iba_cm) {
@@ -1069,6 +1082,7 @@ static void dsess_apply() {
             if (g_dsess_old || (g_dsess_ms && mono_ms() - g_dsess_ms < 3000)) return;   /* old writer still closing / retry pause */
             if (!file_exists(AAP_AADSP)) return;
             mkdir(AAP_LOGDIR, 0755);
+            unlink(DRA_SIGNAL_FLAG);
             g_dsess_pid = spawnl(P_NOWAIT, AAP_AADSP, AAP_AADSP, "ring", g_dsess_path == 1 ? "3" : "1",
                                  g_logs ? AAP_LOGDIR "/aadsp.log" : "", (char*)0);
             if (g_dsess_pid < 0) g_dsess_pid = 0;
@@ -1078,11 +1092,28 @@ static void dsess_apply() {
         if (g_dsess_pid && !g_dsess_conn && mono_ms() - g_dsess_ms >= 1500) {   /* 3) connection */
             g_dsess_h = (unsigned short)iba_handle();
             g_dsess_conn = dsess_conn_id();
+            const bool early_music = file_exists(DRA_SIGNAL_FLAG);
             int rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
+            /* Car 2026-12-16: the first build alone left the music silent until the first
+               remove + build after a navigation prompt. Always refresh once, with or
+               without music yet (a refresh over silence costs nothing). */
+            if (route_allowed(0, g_live_disp, g_speech_have, g_dsess_pid > 0, g_dsess_conn)) {
+                g_start_route_ms = mono_ms();
+                alog(early_music ? "dsp audio: signal before initial AUX connection" : "dsp audio: initial AUX connection, refresh due");
+            }
             alog_val("dsp audio: build conn", g_dsess_conn); alog_val("dsp audio: build rc", rc); alog_val("dsp audio: handle", g_dsess_h);
+        }
+        const unsigned long now = mono_ms();
+        if (route_due(g_start_route_ms, now)) {
+            const unsigned long age = now - g_start_route_ms;
+            g_start_route_ms = 0;
+            const bool voice = g_speech_have || (g_aa_speech_want && g_aa_speech_want());
+            if (route_allowed(age, g_live_disp, voice, g_dsess_pid > 0, g_dsess_conn))
+                dsess_rebuild("dsp audio: startup AUX refresh");
         }
         return;
     }
+    g_start_route_ms = 0;
     if (g_dsess_conn && g_iba_cm) {
         int rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), g_dsess_h, (unsigned short)g_dsess_conn);
         alog_val("dsp audio: remove conn", g_dsess_conn); alog_val("dsp audio: remove rc", rc);
@@ -1351,14 +1382,27 @@ static int live_video_ready() {
     if (g_ring[0] != 0x4c495631u) return 0;
     return g_ring[7] > 0;
 }
-static void status_show(bmw::PluginApp* app, const char* aa) {
-    char line[400], v[160];
-    pthread_mutex_lock(g_auto_mtx); copy_str(v, g_auto_text, sizeof v); pthread_mutex_unlock(g_auto_mtx);
-    char stage[160];
-    unsigned n = put_str(line, 0, aa ? tr_stage(aa, stage, sizeof stage) : "");
-    if (v[0] && !str_eq(v, "Player started.")) { n = put_str(line, n, " | "); n = put_str(line, n, tr(v)); }
-    line[n] = 0;
-    ui(app, MODEL_STATUS, line);
+/* Only show milestones. The technical messages stay in the logs. */
+static const char* volatile g_status_key = "";
+static void show_step(bmw::PluginApp* app, const char* key) {
+    if (str_eq(g_status_key, key)) return;
+    g_status_key = key;
+    ui(app, MODEL_STATUS, key);
+}
+static bool status_prefix(const char* text, const char* prefix) {
+    while (*prefix) if (*text++ != *prefix++) return false;
+    return true;
+}
+static const char* startup_step(const char* aa, bool picture, bool music, bool display) {
+    if (str_eq(aa, "AA: resetting the phone's USB")) return "Reconnecting phone";
+    if (picture) return "AA connected 100%";
+    if (display) return "Opening AA 90%";
+    if (music) return "Preparing music 70%";
+    if (str_eq(aa, "AA: session active") || status_prefix(aa, "AA: video ")) return "Preparing video 50%";
+    if (str_eq(aa, "starting...")) return "Starting AA 10%";
+    if (str_eq(aa, "Waiting for phone on USB...") || status_prefix(aa, "AA: connect the phone ("))
+        return "Waiting for phone 20%";
+    return "Connecting phone 30%";
 }
 static void aa_poll_body();
 static void* aa_poll_thread(void*) {
@@ -1373,11 +1417,19 @@ static void aa_poll_body() {
     g_live_user = 1; keymap_load();
     if (g_recover_n && g_recover_hidden) { g_live_user = 0; g_focus_left = 1; }   /* reconnect in the background */
     alog("=== AA session ===");
-    if (!dsp_patch_ensure()) { ui(app, MODEL_STATUS, "Could not load the patched DSP (reinstall)"); }
+    show_step(app, "Waiting for phone 20%");
+    const unsigned long initial_flips = aal1_flips(); /* cumulative across reconnects */
+    const int patch_ok = dsp_patch_ensure();
+    bool picture = false;
     while (app && !g_poll_quit) {
         sleep(1);
         if (g_poll_quit) break;
-        status_show(app, snap(g_aa_status(), st, sizeof st));
+        if (!g_aa_busy()) break;
+        if (!picture && g_l1_shown && aal1_flips() != initial_flips) picture = true;
+        snap(g_aa_status(), st, sizeof st);
+        if (!picture && (!patch_ok || (live_req && !g_live_disp && !auto_busy_control())))
+            show_step(app, "Unable to show AA");
+        else show_step(app, startup_step(st, picture, live_req && dsess_want(), g_live_disp || (g_dra_mode && g_dsess_conn)));
         int proj = g_aa_proj ? g_aa_proj() : 1;
         if (g_cam_resume && !live_req && !g_live_disp && !g_l1_shown) {
             g_cam_resume = 0; g_live_user = 1; g_focus_left = 0; alog("camera guard: AA display started again");
@@ -1394,7 +1446,6 @@ static void aa_poll_body() {
             alog(proj ? "user left AA -> stop display" : "AA exit -> stop display");
             auto_request(4);
         }
-        if (!g_aa_busy()) break;
     }
     if (g_poll_quit) { g_aa_polling = 0; alog("AA poll thread: plugin unloading, stopped"); return; }   /* no UI: app is going */
     if (live_req) { if (g_park_want) g_park_drop = 1; g_park_want = 0; unlink(AAP_PARK_FLAG); alog("AA ended -> stop display"); auto_request(4); }
@@ -1402,8 +1453,10 @@ static void aa_poll_body() {
         if (!g_recover_n) { g_recover_n = 3; g_recover_hidden = !live_req; }
         alog_val("session broke -> reconnect by itself, attempts left", g_recover_n);
     } else g_recover_n = 0;
-    char rs[160]; snap(g_aa_result(), rs, sizeof rs);
-    status_show(app, rs[0] ? rs : snap(g_aa_status(), st, sizeof st));
+    snap(g_aa_status(), st, sizeof st);
+    show_step(app, g_user_off ? "AA disconnected" : g_recover_n ? "Reconnecting phone" :
+                   str_eq(st, "No phone") ? "Check the phone cable" :
+                   str_eq(st, "Session ended") ? "AA disconnected" : "Unable to start AA");
     g_aa_polling = 0;
     status_line(app);                  /* Disconnect hidden again */
 }
@@ -1426,13 +1479,14 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
         return true;
     }
     if (auto_busy_control() || g_l1_shown) {
-        ui(app, MODEL_STATUS, "Closing previous video, wait a few seconds");
+        show_step(app, "Closing previous video, wait a few seconds");
         return true;
     }
+    show_step(app, "Starting AA 10%");
     if (!g_aa_start) {
-        if (!file_exists(AAP_LIB)) { ui(app, MODEL_STATUS, "libcicaa.so missing (install)"); return true; }
+        if (!file_exists(AAP_LIB)) { show_step(app, "Unable to start AA"); return true; }
         void* h = dlopen(AAP_LIB, 2 /* RTLD_NOW */);
-        if (!h) { ui(app, MODEL_STATUS, "Could not load libcicaa.so"); return true; }
+        if (!h) { show_step(app, "Unable to start AA"); return true; }
         g_aa_start = (fn_int)dlsym(h, "cicaa_start");
         g_aa_busy = (fn_int)dlsym(h, "cicaa_busy");
         g_aa_status = (fn_str)dlsym(h, "cicaa_status");
@@ -1443,46 +1497,34 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
         g_aa_mic_hold = (fn_vint)dlsym(h, "cicaa_mic_hold");          /* optional: microphone */
         g_aa_speech_want = (fn_int)dlsym(h, "cicaa_speech_want");
         g_aa_lost = (fn_int)dlsym(h, "cicaa_lost");
-        if (!(g_aa_start && g_aa_busy && g_aa_status && g_aa_result)) { g_aa_start = 0; ui(app, MODEL_STATUS, "libcicaa.so incompatible"); return true; }
+        if (!(g_aa_start && g_aa_busy && g_aa_status && g_aa_result)) { g_aa_start = 0; show_step(app, "Unable to start AA"); return true; }
     }
     if (g_logs) mkdir(AAP_LOGDIR, 0755);
     int rc = g_aa_start();
-    if (rc != 0) { ui(app, MODEL_STATUS, rc == 1 ? "Already running" : "Error starting AA"); return true; }
+    if (rc != 0) { show_step(app, "Unable to start AA"); return true; }
     g_aa_polling = 1; g_poll_quit = 0; g_poll_alive = 1;
-    if (spawn(&aa_poll_thread) != 0) { g_aa_polling = 0; g_poll_alive = 0; ui(app, MODEL_STATUS, "Error creating thread"); return true; }
-    ui(app, MODEL_STATUS, "Connect the phone via USB...");
+    if (spawn(&aa_poll_thread) != 0) { g_aa_polling = 0; g_poll_alive = 0; show_step(app, "Unable to start AA"); return true; }
     status_line(app);                  /* Disconnect shown */
     return true;
 }
-/* The one status line of the page: "BT Audio" (+ " | Auto", " | Logs ON").
- * Refreshed when the page opens (also via a programmed
- * favourite button), on Connect and after every button press. It also re-reads the
- * audio mode for the next display start. */
 static void status_line(bmw::PluginApp* app) {
     g_dra_mode = file_exists(AAP_AAUDIO_ON);
     g_iba_keep_audio = 0;               /* IBA C4 always released: AA media plays on the music DSP */
-    static const char* const kBtnText[] = {"Connect", "Disconnect", "Switch Audio", "Logging", "Autoconnect"};
-    static const int kBtnModel[] = {MODEL_BTN_FIRST, MODEL_BTN_FIRST + 1, MODEL_BTN_FIRST + 3, MODEL_BTN_FIRST + 4, MODEL_BTN_FIRST + 5};
-    /* Toggle buttons show their state in the label ("Logging: ON"): no need to read the
-       status line to know what a press will change. */
-    const char* state[sizeof kBtnText / sizeof kBtnText[0]] = {0, 0, g_dra_mode ? "AA" : "BT",
-                                                               g_logs ? "ON" : "OFF", file_exists(AAP_AUTO_ON) ? "ON" : "OFF"};
-    for (unsigned i = 0; i < sizeof kBtnText / sizeof kBtnText[0]; ++i) {
-        if (!state[i]) { ui(app, kBtnModel[i], kBtnText[i]); continue; }
-        char l[96]; unsigned k = put_str(l, 0, tr(kBtnText[i]));
-        k = put_str(l, k, ": "); k = put_str(l, k, state[i]); l[k] = 0;
-        ui(app, kBtnModel[i], l);
-    }
+    ui(app, MODEL_BTN_FIRST, "Connect");
+    ui(app, MODEL_BTN_FIRST + 1, "Disconnect");
+    ui(app, MODEL_BTN_FIRST + 3, "AA Audio");
+    ui(app, MODEL_BTN_FIRST + 4, "Logging");
+    char label[96]; unsigned n = put_str(label, 0, tr("Autoconnect"));
+    n = put_str(label, n, file_exists(AAP_AUTO_ON) ? ": ON" : ": OFF"); label[n] = 0;
+    ui(app, MODEL_BTN_FIRST + 5, label);
     {   /* Disconnect only while AA is connected. RHMI component property 3 = visible. */
         UiGuard g;
+        app->updateModel(MODEL_AUDIO_ON, g_dra_mode != 0);
+        app->updateModel(MODEL_LOGS_ON, g_logs != 0);
         bmw::Parcel visible(g_aa_polling != 0);
         app->setProperty(BTN_DISCONNECT, 3, visible);
     }
-    char b[128]; unsigned n = put_str(b, 0, tr(g_dra_mode ? "AA Audio" : "BT Audio"));
-    if (file_exists(AAP_AUTO_ON)) n = put_str(b, n, tr(" | Auto"));
-    if (g_logs) n = put_str(b, n, tr(" | Logs ON"));
-    b[n] = 0;
-    ui(app, MODEL_SCREEN, b);
+    ui(app, MODEL_STATUS, g_status_key);
 }
 static void language_activate(bmw::PluginApp* app);
 static bool onPageFocus(void* obj, const KeyMap&) {
@@ -1519,7 +1561,7 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
 }
 static bool onLogs(void* obj, const bmw::Parcel&) {
     bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
-    if (g_logs) { unlink(AAP_LOGS_ON); g_logs = 0; aal1_logs = 0; }
+    if (g_logs) { unlink(AAP_LOGS_ON); g_logs = file_exists(AAP_LOGS_ON); aal1_logs = g_logs; }
     else {
         mkdir(AAP_LOGDIR, 0755);
         int f = open(AAP_LOGS_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644);

@@ -70,6 +70,8 @@ static void picture_test(unsigned serial, int fail)
         now += 3*HT_PER_MS;
         if (RW.live && !(r % 64))
             rgbout_early_rows(&e, io, sizeof(io), scratch, sizeof(scratch));
+        if (E.started)
+            assert((uint32_t)(now - E.t_ack) >= RGBOUT_EARLY_ACK_MS * HT_PER_MS);
         check_job();
         if (serial == 9 && E.job) {
             pcim_host_job_step(2);
@@ -261,6 +263,8 @@ int main(void)
     host[H_FMT] |= RGBOUT_FMT_LIM;
     picture_test(140, 0);
     assert(rgbout_stats.rows_reused == rows);
+    assert(R.w_ack_reused);
+    printf("prior ACK reused %u times\n", R.w_ack_reused);
     puts("PASS: VRAM matches full conversion, 464/480 then 480/480 lines reused");
     return 0;
 }

@@ -485,13 +485,44 @@ static void vack_poll(aa_t *a)
     vack_send(a);
 }
 
+/* v47: force a fresh IDR by toggling video focus native(2) -> projected(1). */
+static void video_idr_request(aa_t *a, const char *why)
+{
+    pb_t f; memset(&f, 0, sizeof f); pb_u(&f, 1, 2); pb_u(&f, 2, 0);
+    send_msg(a, CH_VIDEO, 0, AV_VIDEO_FOCUS_IND, f.b, f.n);
+    memset(&f, 0, sizeof f); pb_u(&f, 1, 1); pb_u(&f, 2, 0);
+    send_msg(a, CH_VIDEO, 0, AV_VIDEO_FOCUS_IND, f.b, f.n);
+    a->lg("V47 IDR request: video focus toggled for %s", why);
+}
+static unsigned g_vdrop_row, g_vdrop_total;   /* video messages dropped in a row / per process */
+
 static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
 {
     size_t off = (id == AV_MEDIA_TS) ? 8 : 0;   /* u64 timestamp first */
-    if (n < off || av_push(id, p, n)) {
-        a->lg("V13 VIDEO_REJECTED id=%d bytes=%u; no ACK",id,(unsigned)n);
+    int rc = n < off ? -1 : av_push(id, p, n);
+    if (rc == -2 || rc == -3) {
+        /* Car 2026-12-16: one rejected 1.7 KB picture ended the whole session. Drop the
+           message instead, ACK it (the phone sends nothing more without the credit) and,
+           when the decoder lost a picture, ask the phone for an IDR. Only many rejects in
+           a row end the session. */
+        unsigned in_row = ++g_vdrop_row, total = ++g_vdrop_total;
+        if (in_row <= 3 || total % 50 == 0)
+            a->lg("V13 video dropped (%s) id=%d bytes=%u, %u in a row, %u total",
+                  av_reject_reason(), id, (unsigned)n, in_row, total);
+        if (in_row <= 3 && n > off) hexline(a, "V13 dropped", p + off, n - off);
+        if (in_row >= 90) {
+            a->lg("V13 VIDEO_REJECTED %u in a row (%s); giving up", in_row, av_reject_reason());
+            return -1;
+        }
+        if (rc == -2 && g_proj && (in_row == 1 || in_row % 15 == 0)) video_idr_request(a, "dropped picture");
+        if (vack_send(a)) return -1;
+        return 0;
+    }
+    if (rc) {
+        a->lg("V13 VIDEO_REJECTED id=%d bytes=%u (%s); no ACK", id, (unsigned)n, av_reject_reason());
         return -1;
     }
+    g_vdrop_row = 0;
     if (a->vfd >= 0 && a->vbytes < 16UL * 1024 * 1024) {
         write(a->vfd, p + off, n - off);
         a->vbytes += n - off;
@@ -521,13 +552,7 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
     else if (vack_send(a)) return -1;
     /* v47 LIVE1: reader (cicaalive) attached late -> force a fresh IDR by
        toggling video focus native(2) -> projected(1). */
-    if (av_native_want_idr()) {
-        pb_t f; memset(&f, 0, sizeof f); pb_u(&f, 1, 2); pb_u(&f, 2, 0);
-        send_msg(a, CH_VIDEO, 0, AV_VIDEO_FOCUS_IND, f.b, f.n);
-        memset(&f, 0, sizeof f); pb_u(&f, 1, 1); pb_u(&f, 2, 0);
-        send_msg(a, CH_VIDEO, 0, AV_VIDEO_FOCUS_IND, f.b, f.n);
-        a->lg("V47 IDR request: video focus toggled for late reader");
-    }
+    if (av_native_want_idr()) video_idr_request(a, "late reader");
     return 0;
 }
 
@@ -843,7 +868,10 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
     for (i = 0; idle < 12000; ++i) {
         int r;
         if (av_failed()) { snprintf(summary,sn,"V13 video backend failure (see log)"); break; }
+        unsigned long long tick = mono_us();
         input_drain(a);
+        if (mono_us() - tick >= 150000ULL)
+            lg("AA slow input/poll %lu ms", (unsigned long)((mono_us()-tick)/1000ULL));
         if (aa_audio[0].active) {
             unsigned long long start = mono_us();
             unsigned long elapsed;
@@ -869,7 +897,10 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
             break;
         }
         idle = 0;
+        tick = mono_us();
         if (dispatch(a, &stage, summary, sn)) break;
+        if (mono_us() - tick >= 150000ULL)
+            lg("AA slow dispatch ch=%d %lu ms", a->msg_ch, (unsigned long)((mono_us()-tick)/1000ULL));
         if (stage >= 7 && a->vframes % 60 == 0) {
             char m[96];
             snprintf(m, sizeof m, "AA: video %lu frames %lu KB", a->vframes, a->vbytes / 1024);

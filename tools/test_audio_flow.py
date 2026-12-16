@@ -42,7 +42,7 @@ int main(void) {
         assert(!audio_open(&a,ch));
         assert(!audio_dispatch(&a,ch,AV_SETUP_REQ,cfg,2));
         assert(kind==AV_SETUP_RESP && reply[1]==2 && reply[2]==16);
-        assert(reply[3]==(ch==4?4:1));
+        assert(reply[3]==(ch==6?1:4));
     }
     assert(!audio_dispatch(&a,4,AV_START,cfg,2));
     assert(!audio_dispatch(&a,4,AV_MEDIA,pcm,sizeof pcm));
@@ -50,8 +50,19 @@ int main(void) {
     assert(!audio_dispatch(&a,4,AV_MEDIA,pcm,sizeof pcm));
     assert(acks==2 && kind==AV_ACK && reply[3]==1);
     assert(strstr(line,"pcm=16384") && strstr(line,"gap_us=1103000") && strstr(line,"ack_us=3000"));
+    assert(!audio_dispatch(&a,5,AV_START,cfg,2));
+    assert(!audio_dispatch(&a,5,AV_MEDIA,pcm,2048));
+    clock_us+=120000;
+    assert(!audio_dispatch(&a,5,AV_MEDIA,pcm,2048));
+    assert(acks==4 && kind==AV_ACK && reply[3]==1);
+    assert(!audio_dispatch(&a,5,AV_STOP,cfg,0));
+    assert(strstr(line,"gap_us=123000") && strstr(line,"pcm=4096"));
+    assert(!audio_dispatch(&a,5,AV_START,cfg,2));
+    assert(!audio_dispatch(&a,5,AV_MEDIA,pcm,2048));
+    assert(!audio_dispatch(&a,5,AV_STOP,cfg,0));
+    assert(strstr(line,"gap_us=0") && strstr(line,"pcm=2048"));
     audio_close();
-    puts("PASS music window 4, speech/system 1, ACK count and timing");
+    puts("PASS music/speech window 4, system 1, ACK count and timing");
 }
 """
 if __name__ == "__main__":

@@ -312,7 +312,7 @@ static struct {
     /* counters (total / since the last STAT) */
     unsigned long under, drops, inserts, trims, silence, under_p, drops_p, inserts_p, trims_p, silence_p, waits_p;
     unsigned lmin, lmax; unsigned long long lsum, ln;
-    unsigned wait_max;
+    unsigned wait_max, media_peak, signal_seen;
 } F;
 
 static unsigned ms_fr(unsigned ms) { return ms * (RATE / 1000u); }
@@ -370,6 +370,7 @@ static void media_take(short *out)
     F.lsum += lv; F.ln++;
     if (!F.primed) {
         if (!media_on() || lv < F.target) { F.silence += PF; F.silence_p += PF; return; }
+        lg("media prime gen=%u queue=%u ms after_under=%d", g_gen, fr_ms(lv), (int)F.reprime_under);
         if (lv > F.target + F.burst + F.band) {
             unsigned cut = lv - (F.target + F.burst / 2u);
             drop(cut); F.trims++; F.trims_p++;
@@ -471,10 +472,11 @@ static void set_prio(int prio)
 static void stat_line(unsigned span)
 {
     lg("STAT %u ms: queue avg %u ms (min %u max %u, target %u, smoothed %d); underruns %lu silence %u ms; drift -%lu/+%lu; "
-       "trims %lu; buffer waits %lu (longest %u ms); returned %u unknown %u; sys %u bytes",
+       "trims %lu; buffer waits %lu (longest %u ms); returned %u unknown %u; sys %u bytes; media_peak=%u",
        span, F.ln ? fr_ms((unsigned)(F.lsum / F.ln)) : 0, F.ln ? fr_ms(F.lmin) : 0, fr_ms(F.lmax), fr_ms(F.target),
        (int)fr_ms((unsigned)(F.ema > 0 ? F.ema >> 8 : 0)), F.under_p, fr_ms((unsigned)F.silence_p), F.drops_p,
-       F.inserts_p, F.trims_p, F.waits_p, F.wait_max, g_returned, g_unknown_ret, g_sys_bytes);
+       F.inserts_p, F.trims_p, F.waits_p, F.wait_max, g_returned, g_unknown_ret, g_sys_bytes, F.media_peak);
+    F.media_peak = 0;
     F.under_p = F.drops_p = F.inserts_p = F.trims_p = F.silence_p = F.waits_p = 0;
     F.lmin = 0xffffffffu; F.lmax = 0; F.lsum = F.ln = 0; F.wait_max = 0;
 }
@@ -483,7 +485,7 @@ static int ring_main(int dec)
 {
     unsigned restarts = 0, dry = 0, packs_per, pos_ms_frames = 0, stat_at, sent_bufs = 0, ret0;
     long long tok, ceil_cap, burst_tok;
-    unsigned tok_at;
+    unsigned tok_at, signal_reported = 0;
     int rc, first = 1, cur = 0;
     signal(SIGTERM, on_term); signal(SIGINT, on_term); signal(SIGPIPE, SIG_IGN);
     if (g_log) alog_open(g_log);
@@ -494,6 +496,9 @@ static int ring_main(int dec)
     lg("ring dec=%d pull: %u packs of %u frames per 32 KB buffer (%u ms), target %u ms", dec, packs_per, PF,
        fr_ms(F.burst), fr_ms(F.target));
     set_prio(13);
+    /* Snapshot the live writer before the five DSP commands. Keep PCM
+     * received during setup, never rewind into a previous session. */
+    ring_attach();
     if (dsp_open_cb(dec, on_buf_ring)) { lg("RESULT open failed"); dsp_close(); alog_close(); return 3; }
 restart:
     command("ResetConsumedBytes", 0xd0, 0, 0);
@@ -555,6 +560,15 @@ restart:
             h[17] = 0x01; h[18] = 2; h[19] = 16;
             be32(h + 20, RATE); be32(h + 24, (unsigned)((unsigned long long)pos_ms_frames * 1000u / RATE));
             media_take((short *)(h + 32));
+            /* Measure music before voice/system mixing. */
+            {
+                unsigned peak = aring_peak(h + 32, PF * 4u);
+                if (peak > F.media_peak) F.media_peak = peak;
+                if (!F.signal_seen && peak > 64) {
+                    F.signal_seen = 1;
+                    lg("media first signal peak=%u", peak);
+                }
+            }
             if (g_ring) mix_system((short *)(h + 32));
             if (sg[0] < SG_MAX) {
                 sg[2 + 3 * sg[0]] = PACK_BYTES; sg[3 + 3 * sg[0]] = fill; sg[4 + 3 * sg[0]] = (unsigned)g_mem[b].id;
@@ -565,6 +579,13 @@ restart:
         g_busy[b] = 1;                      /* before senddata: the return can come at once */
         rc = dspipc_senddata(g_strm, sg);
         if (rc) { g_busy[b] = 0; lg("RESULT senddata failed rc=%d", rc); goto out; }
+        /* One event per writer. Only publish after successful submission of
+         * a buffer with media above the noise threshold, before voice mixing. */
+        if (F.signal_seen && !signal_reported) {
+            int fd = open("/dev/shmem/aadra_signal", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (fd >= 0) close(fd);
+            signal_reported = 1;
+        }
         tok -= burst_tok; sent_bufs++; cur ^= 1;
         if (now_ms() - stat_at >= 5000u) { stat_line(now_ms() - stat_at); stat_at = now_ms(); }
     }

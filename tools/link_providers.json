@@ -27,6 +27,7 @@
    "_ZN3bmw9PluginApp11updateModelEjPKc",
    "_ZN3bmw9PluginApp11updateModelEjRKNS_11BasicStringItEE",
    "_ZN3bmw9PluginApp11updateModelEjRKNS_5ImageE",
+   "_ZN3bmw9PluginApp11updateModelEjb",
    "_ZN3bmw9PluginApp11updateModelEji",
    "_ZN3bmw9PluginApp12triggerEventEj",
    "_ZN3bmw9PluginApp17addHandlerWithMapEjRKNS_8DelegateIbRKNS_3MapIjNS_7VariantEEEvvvEE",
