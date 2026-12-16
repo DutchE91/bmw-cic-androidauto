@@ -465,7 +465,9 @@ static int patch(const char *out)
     }
     if (kImg[k].fnv) {
         unsigned h = fnv1a(img, n);
-        if (h != kImg[k].fnv) { printf("PATCH unknown DSP image (%s: fnv 0x%08x)\n", kImg[k].name, h); free(img); blob_free(&nb); return 1; }
+        /* 2026684: a second stock variant (issue #42 dump, sha256 64a7198c...): same size, entry, patch sites,
+           table words and hook sites as the port's row, other bytes elsewhere (AAPlugin, checked offline). */
+        if (h != kImg[k].fnv && !(kImg[k].size == 2026684L && h == 0x6e7b4197u)) { printf("PATCH unknown DSP image (%s: fnv 0x%08x)\n", kImg[k].name, h); free(img); blob_free(&nb); return 1; }
     }
     for (i = 0; i < NPATCH; i++)
         put_be32(img + kImg[k].p[i].off, kImg[k].p[i].new_w);

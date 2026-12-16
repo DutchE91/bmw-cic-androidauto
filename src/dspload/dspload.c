@@ -218,23 +218,30 @@ static int hdwords_file(const char *path, const char *profile)
         printf("HDWORDS %s read failed\n", profile); close(fd); return 1;
     }
     width = be32(b); height = be32(b + 12);
+    /* height: "mvk 576 / 720" into the register of this image (C1A/C13 0x0301..., 2026684 0x0f81...):
+       opcode and side bits compared, the destination register and the constant free */
+#define HD_CONST(w)  (((w) >> 7) & 0xffffu)
+#define HD_OP(w)     ((w) & ~((0xffffu << 7) | (0x1fu << 23)))
     if ((width != 0x02028029u && width != kImage[k].w[0].new_w && width != kImage[k].w[0].old_w)
         || be32(b + 4) != 0x01940ad9u || be32(b + 8) != 0x02900adbu
-        || (height != 0x0301202au && height != 0x0301682au)) {
+        || HD_OP(height) != HD_OP(0x0301202au) || (HD_CONST(height) != 576u && HD_CONST(height) != 720u)) {
         printf("HDWORDS %s unknown sequence at 0x%lx\n", profile, off);
         close(fd); return 1;
     }
     /* Some loaders only raise the width to 800. Ensure both bounds. */
-    if (width != 0x02028029u || height != 0x0301682au) {
+    {
+    unsigned height720 = (height & ~(0xffffu << 7)) | (720u << 7);
+    if (width != 0x02028029u || height != height720) {
         put_be32(b, 0x02028029u);
-        put_be32(b + 12, 0x0301682au);
+        put_be32(b + 12, height720);
         if (lseek(fd, off, SEEK_SET) != off || write_full(fd, b, sizeof b) != sizeof b
             || lseek(fd, off, SEEK_SET) != off || read_full(fd, b, sizeof b) != sizeof b
             || be32(b) != 0x02028029u || be32(b + 4) != 0x01940ad9u
-            || be32(b + 8) != 0x02900adbu || be32(b + 12) != 0x0301682au) {
+            || be32(b + 8) != 0x02900adbu || be32(b + 12) != height720) {
             printf("HDWORDS %s write/verify failed\n", profile); close(fd); return 2;
         }
         fsync(fd);
+    }
     }
     close(fd);
     printf("HDWORDS_OK %s 1280x720 height at 0x%lx\n", profile, off + 12);
