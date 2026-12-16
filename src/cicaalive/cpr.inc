@@ -128,8 +128,23 @@ sei_only:
     return p;
 }
 
-/* DSP block: buffer index to show now, or -1. Acks what it returns. */
-static int cpr_poll(void)
+/* DSP block: buffer index to show now, or -1. Acks what it returns (cpr_poll_seq: and its done_seq). */
+static int cpr_poll_seq(uint32_t *seq_out);
+static int cpr_poll(void) { return cpr_poll_seq(0); }
+/* Peek: a new picture the DSP finished (its done_seq and buffer), not acked. 0 yes, -1 none. */
+static int cpr_peek(uint32_t *seq_out, uint32_t *buf_out)
+{
+    volatile uint32_t *d;
+    uint32_t done, done2, buf;
+    if (!cpr.mbx) return -1;
+    d = cpr.mbx + 16;
+    if (d[0] != CPR_DSP_MAGIC || d[10] != cpr.session || d[11] != cpr.cfg_seq || d[15] != CPR_VERSION) return -1;
+    done = d[1]; buf = d[2]; done2 = d[1];
+    if (done != done2 || done == cpr.ack || buf > 2) return -1;
+    *seq_out = done; *buf_out = buf;
+    return 0;
+}
+static int cpr_poll_seq(uint32_t *seq_out)
 {
     volatile uint32_t *d;
     uint32_t done, done2, buf, step;
@@ -147,6 +162,7 @@ static int cpr_poll(void)
     if (step > 2 && cpr.jumps++ < 10) lg("CPR done_seq %u after ack %u (contract: +1/+2): taken anyway", (unsigned)done, (unsigned)cpr.ack);
     cpr.ack = done;
     cpr.mbx[10] = done;                                         /* ack_seq */
+    if (seq_out) *seq_out = done;
     if (!cpr.flips++) lg("CPR first picture: done_seq %u buffer %u colour 0x%08x", (unsigned)done, (unsigned)buf, (unsigned)d[14]);
     return (int)(buf < cm.nbuf ? buf : 0);
 }

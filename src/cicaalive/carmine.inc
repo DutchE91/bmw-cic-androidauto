@@ -193,6 +193,50 @@ static void cm_picture(cm_cadence_t *c, uint64_t now)
     if (++c->next == 25) c->next = 0;
 }
 
+/* Even cadence (car 2026-12-16): the DSP finishes a picture 16..27 ms after the previous one, depending on how
+ * much of the screen changed (PCI time), so 25 fps on average still looked uneven while the map moved. A finished
+ * picture is handed to the flip thread (and acked, which lets the DSP go on) on a fixed grid of 1000/maxfps ms:
+ * early pictures wait for their slot, a picture up to PACE_HOLD_MS late keeps the grid, a later one moves it.
+ * maxfps.txt as libcicaa reads it (default 25, 0 = off: every picture at once). */
+#define PACE_HOLD_MS 15u
+static int cm_paced_poll(void)
+{
+    static int period = -1;            /* ms, 0 = off */
+    static uint64_t next;              /* us: the next slot */
+    static unsigned long held, late, rephase;
+    static uint32_t held_seq;
+    static unsigned long flips_paced;
+    uint32_t seq, buf;
+    uint64_t now;
+    int b;
+    if (period < 0) {
+        int fps = 25, v;
+        FILE *f = fopen("/mnt/hbdebug/aap/maxfps.txt", "r");
+        if (f) { if (fscanf(f, "%d", &v) == 1 && (v == 0 || (v >= 5 && v <= 60))) fps = v; fclose(f); }
+        period = fps ? 1000 / fps : 0;
+        lg("PACE flips on a %d ms grid (maxfps %d), hold %u ms", period, fps, PACE_HOLD_MS);
+    }
+    if (!period) return cpr_poll();
+    if (cpr_peek(&seq, &buf)) return -1;
+    now = now_us();
+    if (next && now < next) {                                  /* early: wait for the slot */
+        if (seq != held_seq) { held_seq = seq; held++; }
+        return -1;
+    }
+    b = cpr_poll();
+    if (b < 0) return b;
+    if (!next || now <= next + PACE_HOLD_MS * 1000u) {
+        if (next && now > next + 1000u) late++;
+        next = (next ? next : now) + (uint64_t)period * 1000u;   /* keep the grid */
+    } else {
+        next = now + (uint64_t)period * 1000u;                    /* too late: new phase */
+        rephase++;
+    }
+    if (!(++flips_paced % 1500u))
+        lg("PACE %lu flips: held for the slot %lu, late %lu, rephased %lu", flips_paced, held, late, rephase);
+    return b;
+}
+
 /* DSP status follower: clock snapshots, logs, the HD fallback. The flips are the plugin's. */
 static void *cm_thread(void *u)
 {
@@ -210,7 +254,7 @@ static void *cm_thread(void *u)
         usleep(1000);
         if (!report) report = now_us();
         if (!cpr_clock(cv)) ck_poll(cv);  /* the DSP clock (clkpub) */
-        b = cpr_poll();                   /* c64avc's mailbox -> the status block the plugin's flip thread follows */
+        b = cm_paced_poll();              /* c64avc's mailbox -> the status block the plugin's flip thread follows */
         /* Start the timeout with actual video, never during phone negotiation.
          * A repeated avcC in the same session must not reset it. */
         if (watch != cm.session) {
