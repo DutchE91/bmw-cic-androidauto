@@ -305,9 +305,10 @@ def main():
     global HD
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', default=str(ROOT / 'out'))
-    ap.add_argument('--hd', action='store_true', help='C1A and C13: decode 720p and display the top 1280x480')
+    ap.add_argument('--sd', action='store_true', help='800x480 build without the C1A/C13 720p route (HD is the default)')
+    ap.add_argument('--hd', action='store_true', help=argparse.SUPPRESS)   # old flag: HD is the default now
     args = ap.parse_args()
-    HD = args.hd
+    HD = not args.sd
     out = Path(args.out)
     b = out / 'build'
     b.mkdir(parents=True, exist_ok=True)

@@ -23,12 +23,10 @@
 #define AAP_L1_SHM    "/dev/shmem/aap.l1"           /* plugin -> cicaalive: "AAL1 n stride bus0 bus1 bus2" (L1 UYVY surfaces) */
 #define AAP_ST_SHM    "/dev/shmem/aap.st"           /* cicaalive -> plugin: "AAST vram_off session" (DSP status block) */
 #define AAP_PARK_FLAG "/dev/shmem/aap.park"         /* RAM: AA left but kept running (fastswitch): L1 given back */
-#define AAP_FAST_ON   AAP_DIR "/fastswitch.on"      /* exists = leaving AA only hides it (decoder keeps running) */
 #define AAP_SEED      "/dev/shmem/aap.seed"         /* RAM: entropy chaining (CIC has no /dev/random) */
 /* Optional read-only overrides (never created by the plugin): */
 #define AAP_KEYMAP    AAP_DIR "/keymap.txt"         /* lines "cic_key android_key" */
 #define AAP_VLEAD_TXT AAP_DIR "/vlead_ms.txt"       /* video lead in ms */
-#define AAP_DSPL2_ON  AAP_DIR "/dspl2.on"          /* exists = libavc kernels in DSP internal L2 (test) */
 /* Video layout requested from the phone: 800x480 stream, AA draws its UI in a 720x360
  * area. width/height margin shrink the UI area, ui_config.margins (bottom/right) place
  * it in the top-left corner, so the plugin crops exactly (0,0,720,360).
