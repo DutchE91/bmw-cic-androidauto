@@ -127,6 +127,13 @@ static unsigned mic_ms(void) { return (unsigned)(mono_us() / 1000ULL); }
  * switches to the voice connection (1-2 s) the PCM stays in the ring and plays afterwards. */
 #define VOICE_ROUTE_MS 900u
 static volatile unsigned g_voice_route_ms;
+/* As the CarPlay port: FABNavi is opened and written only while the plugin reports connection
+ * 0x58 granted (cicaa_voice_connection). Writing FABNavi before the CIC built 0x58 is the
+ * suspect of a CIC reset at a navigation prompt (2026-12-16, 25 fps load). The PCM waits in
+ * the ring meanwhile. g_voice_gate stays 0 with an older plugin that never calls it. */
+static volatile int g_voice_gate, g_voice_conn;
+static volatile unsigned g_voice_conn_ms;
+static int voice_may_write(void) { return !g_voice_gate || g_voice_conn; }
 
 /* ---------- voice output: aring channel 1 (AA channel 5) -> FABSDS ---------- */
 static void *voice_thread(void *arg)
@@ -135,6 +142,13 @@ static void *voice_thread(void *arg)
     static unsigned char buf[4096]; unsigned rpos = g_play_rpos, played = 0; int frag, errs = 0, xruns = 0, ready = 0, fd;
     unsigned max_pause = 0, last_write = 0;
     (void)arg;
+    if (g_voice_gate && !g_voice_conn && g_mic_lg) g_mic_lg("voice: waiting for connection 0x58 before FABNavi");
+    while (g_play_run && !voice_may_write()) {                          /* FABNavi untouched until 0x58 */
+        if (g_aring && g_speech_want == 1) g_play_rpos = g_aring->wpos[1];   /* drop the listening beep */
+        usleep(10000);
+    }
+    rpos = g_play_rpos;
+    if (!g_play_run) { g_play_alive = 0; return 0; }
     if (!g_aring || snd_pcm_open(&pcm, 0, VOICE_DEV, SND_PCM_OPEN_PLAYBACK) < 0) {
         if (g_mic_lg) g_mic_lg("voice: playback device %d not available", VOICE_DEV);
         g_play_alive = 0; return 0;
@@ -167,7 +181,10 @@ static void *voice_thread(void *arg)
             if (g_speech_want == 1) { rpos = w; g_play_rpos = rpos; }   /* drop the listening beep */
             usleep(10000); continue;
         }
-        if (mic_ms() - g_voice_route_ms < VOICE_ROUTE_MS) {   /* voice connection settling */
+        if (!voice_may_write()) {                                       /* 0x58 not granted (yet / any more) */
+            g_play_prefill_ms = mic_ms(); usleep(10000); continue;
+        }
+        if (mic_ms() - g_voice_route_ms < VOICE_ROUTE_MS && !(g_voice_gate && mic_ms() - g_voice_conn_ms >= 100u)) {   /* settling */
             g_play_prefill_ms = mic_ms(); usleep(10000); continue;
         }
         if (g_play_prefill && w - rpos < VOICE_PREFILL && g_aring->active[1] && mic_ms() - g_play_prefill_ms < 600) {

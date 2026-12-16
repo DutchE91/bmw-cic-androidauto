@@ -341,6 +341,13 @@ void cicaa_project(void) { g_proj_req = 1; }
  * (car microphone + speech output) is needed now; it requests/releases 0x31 on the HMI thread. */
 void cicaa_mic_hold(int on) { mic_hold(on); }
 int cicaa_speech_want(void) { return g_speech_want; }
+/* Plugin (HMI thread): 1 once connection 0x58 is granted, 0 right before it is released.
+ * The first call switches the gate on: from then on FABNavi is written only while 1. */
+void cicaa_voice_connection(int on)
+{
+    g_voice_gate = 1; if (on && !g_voice_conn) g_voice_conn_ms = mic_ms(); g_voice_conn = on != 0;
+    if (g_mic_lg) g_mic_lg("voice: connection 0x58 %s", on ? "granted" : "released");
+}
 static void pb_s32(pb_t *p, int f, int v)          /* int32 varint, negative = 10 bytes */
 {
     unsigned long lo = (unsigned long)v; int i;

@@ -447,10 +447,11 @@ static int iba_event(IbaOp op, unsigned h, int ok) {
     if (accepted) { alog_val(kIbaNames[op], ok); }
     return accepted;
 }
-static void iba_audio_ack(void*, unsigned short h) { iba_event(IBA_AUDIO, h, 1); }
-static void iba_audio_err(void*, unsigned short h, unsigned char) { iba_event(IBA_AUDIO, h, 0); }
-static void iba_release_ack(void*, unsigned short h) { iba_event(IBA_RELEASE, h, 1); }
-static void iba_release_err(void*, unsigned short h, unsigned char) { iba_event(IBA_RELEASE, h, 0); }
+static int speech_result(int release, unsigned short h, int ok);
+static void iba_audio_ack(void*, unsigned short h) { if (!speech_result(0, h, 1)) iba_event(IBA_AUDIO, h, 1); }
+static void iba_audio_err(void*, unsigned short h, unsigned char) { if (!speech_result(0, h, 0)) iba_event(IBA_AUDIO, h, 0); }
+static void iba_release_ack(void*, unsigned short h) { if (!speech_result(1, h, 1)) iba_event(IBA_RELEASE, h, 1); }
+static void iba_release_err(void*, unsigned short h, unsigned char) { if (!speech_result(1, h, 0)) iba_event(IBA_RELEASE, h, 0); }
 static void iba_file_ack(void*) {}
 static void iba_file_err(void*, unsigned char) {}
 static void iba_conn_ack(void*, unsigned short h, int src, int sink) { if (src == 8 && sink == 1) iba_event(IBA_CONNECT, h, 1); }
@@ -830,7 +831,7 @@ static void cam_tick() {
  * a moment, then the small PAL window"). So the rectangles are compared with what we saw
  * last time and our geometry is applied again whenever someone changed them. The layer
  * is made visible after 4 ticks without a correction, at the latest after 12 ticks. */
-/* Fast switch (fastswitch.on): leaving AA only gives Carmine L1 back (AAP_PARK_FLAG, cicaalive); IBA, cicaalive, the
+/* Fast switch (always on): leaving AA only gives Carmine L1 back (AAP_PARK_FLAG, cicaalive); IBA, cicaalive, the
  * DSP session and the decoder keep running, so coming back is immediate (no IBA start, no new DSP session, no IDR). */
 /* g_park_want: defined above (key_dispatch hides AA at once) */
 /* (g_parked, g_park_drop: above cam_tick) */
@@ -957,7 +958,6 @@ static unsigned long g_aux_run[16], g_aux_run_vt[12], g_aux_parcel[16];
 static unsigned long g_aux_mtx[16];
 static int g_aux_mtx_ok = 0, g_aux_pending = 0, g_speech_have = 0;
 static volatile int g_aux_job_connect = 0;
-static unsigned short g_speech_h = 0;
 /* Audio connection for each speech want level, from the CicHighEceUsaSecond connection table
  * (0x9945e80): 1 (microphone open/hold) 0x2E = eSRC_MIC -> eSNK_SDS (car microphone to the CIC);
  * 2 (AA voice: Assistant answer, navigation prompt) 0x58 = eSRC_NAV_AUTO -> speakers, the native
@@ -974,28 +974,98 @@ static int speech_conn(int want) {
  * the CIC's own source is left alone outside AA. */
 static int g_dra_mode;
 static int speech_scope() { return g_dra_mode ? g_aa_polling : g_live_disp; }
-static void speech_apply() {
+/* Speech connections as the CarPlay port (bmw-cic-mmi cpl_hmi.cpp prompt_tick/voice_tick):
+ * one request at a time, the next only after the CIC answered (audio ack/error listeners, by
+ * handle) or SPEECH_ACK_MS passed (taken as granted / released); refused -> retried
+ * SPEECH_TRIES times SPEECH_RETRY_MS apart; kept SPEECH_HOLD_MS after the last "wanted".
+ * libcicaa writes FABNavi only between cicaa_voice_connection(1) (0x58 granted) and (0) (right
+ * before its release). 2026-12-16: the CIC reset at a navigation prompt right after the
+ * 0x58 request while FABNavi was already being written. HMI thread only (aux_cb). */
+#define SPEECH_ACK_MS   2000
+#define SPEECH_HOLD_MS  300
+#define SPEECH_RETRY_MS 1000
+#define SPEECH_TRIES    3
+enum { SP_IDLE = 0, SP_REQ, SP_ON, SP_REL };
+static struct { int st, conn, tries; unsigned short h; long since, last_want, retry_at; int want_conn; } g_sp;
+static fn_vint g_aa_voice_conn = 0;            /* libcicaa: cicaa_voice_connection (optional) */
+static void dsess_rebuild(const char* why);
+static int speech_in_flight() { return g_sp.st == SP_REQ || g_sp.st == SP_REL; }
+static int speech_target() {
     int want = speech_scope() && g_aa_speech_want ? g_aa_speech_want() : 0;
-    int conn = speech_conn(want);
-    if (conn == g_speech_have) return;
-    if (!g_iba_cm) {                                   /* MICDBG: route can never come up */
-        static int warned = 0;
-        if (!warned) { warned = 1; alog_val("speech: connection wanted but no IBA connection manager", conn); }
+    return speech_conn(want);
+}
+/* aux_thread: does aux_cb have speech work to do? */
+static int speech_needs_tick() {
+    if (speech_in_flight()) return 1;
+    int t = speech_target(), held = g_sp.st == SP_ON ? g_sp.conn : 0;
+    if (t == held) return 0;
+    return !(t && t == g_sp.want_conn && g_sp.tries >= SPEECH_TRIES);   /* given up for this episode */
+}
+static void speech_voice_gate(int conn, int on) { if (conn == SPEECH_CONN_VOICE && g_aa_voice_conn) g_aa_voice_conn(on); }
+static void speech_granted() {
+    g_sp.st = SP_ON; g_sp.tries = 0; g_sp.last_want = mono_ms(); g_speech_have = g_sp.conn;
+    alog_val("speech: granted conn", g_sp.conn);
+    speech_voice_gate(g_sp.conn, 1);
+}
+static void speech_released(int ok) {
+    int had = g_sp.conn;
+    g_sp.st = SP_IDLE; g_sp.conn = 0; g_speech_have = 0;
+    alog_val("speech: released conn", had); alog_val("speech: release ok", ok);
+    if (!speech_target()) dsess_rebuild("dsp audio: after speech");   /* the voice connection may have suspended ours */
+}
+static void speech_refused(long now) {
+    g_sp.st = SP_IDLE; ++g_sp.tries; g_sp.retry_at = now + SPEECH_RETRY_MS;
+    alog_val("speech: refused conn", g_sp.conn); alog_val("speech: attempt", g_sp.tries);
+    if (g_sp.tries >= SPEECH_TRIES) alog_val("speech: given up for this episode, conn", g_sp.conn);
+    g_sp.conn = 0; g_speech_have = 0;
+}
+/* From the audio connection listeners: 1 if the answer was ours. */
+static int speech_result(int release, unsigned short h, int ok) {
+    if (!speech_in_flight() || h != g_sp.h || release != (g_sp.st == SP_REL)) return 0;
+    if (pthread_self() != g_iba_tid) { g_iba_suspended = 1; return 1; }
+    if (g_sp.st == SP_REQ) { if (ok) speech_granted(); else speech_refused(mono_ms()); }
+    else speech_released(ok);
+    return 1;
+}
+static int speech_issue(int st, int conn) {
+    typedef int (*Connection)(void*, unsigned short, unsigned short);
+    if (pthread_self() != g_iba_tid) return 0;
+    unsigned short h = (unsigned short)iba_handle();
+    int rc = st == SP_REL ? ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), h, (unsigned short)conn)
+                          : ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), h, (unsigned short)conn);
+    alog_val(st == SP_REL ? "speech: release conn" : "speech: request conn", conn);
+    alog_val("speech: rc", rc); alog_val("speech: handle", h);
+    if (!rc) return 0;
+    g_sp.st = st; g_sp.conn = conn; g_sp.h = h; g_sp.since = mono_ms();
+    if (st == SP_REQ) g_speech_have = conn;          /* in flight counts as held for the music route */
+    return 1;
+}
+static void speech_apply() {
+    long now = mono_ms();
+    int target = speech_target();
+    if (target != g_sp.want_conn) { g_sp.want_conn = target; g_sp.tries = 0; g_sp.retry_at = 0; }
+    if (speech_in_flight()) {
+        if (now - g_sp.since <= SPEECH_ACK_MS) return;
+        if (g_sp.st == SP_REQ) { alog("speech: no answer to the request, taken as granted"); speech_granted(); }
+        else { alog("speech: no answer to the release, taken as released"); speech_released(1); }
         return;
     }
-    typedef int (*Connection)(void*, unsigned short, unsigned short);
-    int had = g_speech_have;
-    if (had) {
-        int rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), g_speech_h, (unsigned short)had);
-        g_speech_have = 0; alog_val("speech: release conn", had); alog_val("speech: release rc", rc);
+    if (!g_iba_cm) {                                   /* MICDBG: route can never come up */
+        static int warned = 0;
+        if (target && !warned) { warned = 1; alog_val("speech: connection wanted but no IBA connection manager", target); }
+        return;
     }
-    if (conn) {
-        g_speech_h = (unsigned short)iba_handle();
-        int rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_speech_h, (unsigned short)conn);
-        g_speech_have = conn; alog_val("speech: request conn", conn); alog_val("speech: request rc", rc); alog_val("speech: handle", g_speech_h);
-    } else if (had) {
-        dsess_rebuild("dsp audio: after speech");    /* the voice connection may have suspended ours */
+    if (g_iba_suspended) return;
+    if (g_sp.st == SP_ON) {
+        if (target == g_sp.conn) { g_sp.last_want = now; return; }
+        if (!target && now - g_sp.last_want < SPEECH_HOLD_MS) return;
+        int conn = g_sp.conn;
+        speech_voice_gate(conn, 0);                    /* FABNavi stops before 0x58 goes */
+        if (!speech_issue(SP_REL, conn)) { alog("speech: release not sent"); g_sp.st = SP_ON; speech_released(0); }
+        return;
     }
+    if (!target || g_sp.tries >= SPEECH_TRIES || now - g_sp.retry_at < 0) return;
+    if (!speech_issue(SP_REQ, target)) { g_sp.conn = target; speech_refused(now); }
 }
 /* ---------------- AA audio: media PCM on the music DSP (dra300) ----------------
  * Audio mode "AA" (aaaudio.on): the phone sends media as PCM (aring ch0),
@@ -1221,7 +1291,8 @@ static void* aux_thread(void*) {
         else if (d && reclaim_armed && g_dra_mode) { g_dsess_reclaim = 1; reclaim_armed = 0; }
         if (!d && shown_once) reclaim_armed = 1;
         if (!g_aa_polling) shown_once = reclaim_armed = 0;
-        if (speech_conn(want) != g_speech_have || dsess_dirty() || g_dsess_reclaim) aux_queue();
+        (void)want;
+        if (speech_needs_tick() || dsess_dirty() || g_dsess_reclaim) aux_queue();
         long now = mono_ms();
         if (now - last_try >= 3000 && recover_ready()) { last_try = now; g_aux_job_connect = 1; aux_queue(); }
         else if (now - start >= 10000 && now - last_try >= 2000 && autoconnect_ready()) {
@@ -1524,6 +1595,8 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
         g_aa_project = (fn_void)dlsym(h, "cicaa_project");
         g_aa_mic_hold = (fn_vint)dlsym(h, "cicaa_mic_hold");          /* optional: microphone */
         g_aa_speech_want = (fn_int)dlsym(h, "cicaa_speech_want");
+        g_aa_voice_conn = (fn_vint)dlsym(h, "cicaa_voice_connection");  /* optional: FABNavi only under 0x58 */
+        if (g_aa_voice_conn) g_aa_voice_conn(0);                         /* arms the gate before the first prompt */
         g_aa_lost = (fn_int)dlsym(h, "cicaa_lost");
         if (!(g_aa_start && g_aa_busy && g_aa_status && g_aa_result)) { g_aa_start = 0; show_step(app, "Unable to start AA"); return true; }
     }
