@@ -272,10 +272,14 @@ static int g_mic_manual;                       /* mic_voice.txt written by hand 
 static volatile int g_det_reset;               /* set at MIC open: new detection window */
 static int g_det_done;
 static unsigned g_det_peak[MIC_VOICES];
+/* As the CarPlay port: voices are compared only while the microphone connection is up (the plugin reports it with
+ * cicaa_mic_connection); without it the speech voice is zeros while others carry 1-LSB noise or playback leakage.
+ * g_mic_gate stays 0 with an older plugin that never calls it. */
+static volatile int g_mic_gate, g_mic_conn;
 static void mic_detect(const short *in, int n)
 {
     int i, v, best = 0, ok = 1;
-    if (g_mic_manual || !g_mic_on) return;
+    if (g_mic_manual || !g_mic_on || (g_mic_gate && !g_mic_conn)) return;
     if (g_det_reset) { g_det_reset = 0; g_det_done = 0; memset(g_det_peak, 0, sizeof g_det_peak); }
     if (g_det_done) return;
     for (i = 0; i < n; i++)

@@ -650,6 +650,13 @@ static CamBuild kCamBuilds[] = {
     {"B1009-500-1023AJ (Build 100)", 0x08ffc040UL, 0x08f1a264UL, 0x08a06e88UL, 0x4f222fe6UL, 0x88015041UL, 0x08a0903cUL, 0x08a05fc0UL, 1},
     {"B1009-500-1023B (Build 103)", 0x08ffb2b0UL, 0x08f19574UL, 0x08a06308UL, 0x4f222fe6UL, 0x88015041UL, 0x08a084bcUL, 0x08a05440UL, 1},
     {"B1107-501-1123I (Build 23)", 0x092e0850UL, 0x091e0a78UL, 0x08aecebcUL, 0x4f222fe6UL, 0x88015041UL, 0x08aef070UL, 0x08aebff4UL, 0},
+    /* CarPlay port 2026.12.15; our E90 C13 / F10 1123Q profile names carry the rows of the same builds */
+    {"B1009-500-1019C (E90 C13)", 0x08ffc438UL, 0x08f1a65cUL, 0x08a0724cUL, 0x4f222fe6UL, 0x88015041UL, 0x08a09400UL, 0x08a06384UL, 1},
+    {"B1107-501-1123B (F10 1107)", 0x092defa8UL, 0x091df1d4UL, 0x08aec610UL, 0x4f222fe6UL, 0x88015041UL, 0x08aee7c4UL, 0x08aeb748UL, 0},
+    {"B1107-501-1123Q (F10 Rev 71363)", 0x092e18f8UL, 0x091e1adcUL, 0x08aed884UL, 0x4f222fe6UL, 0x88015041UL, 0x08aefa38UL, 0x08aec9bcUL, 0},
+    {"B1107-501-1123Q (Build 41)", 0x092e18f8UL, 0x091e1adcUL, 0x08aed884UL, 0x4f222fe6UL, 0x88015041UL, 0x08aefa38UL, 0x08aec9bcUL, 0},
+    /* B1003-500-0947B: commit is COSQNXGFLayerMgr slot 17 there (lm_slot) */
+    {"B1003-500-0947B (Build 51)", 0x08dc6f08UL, 0x08d005bcUL, 0x088a87e8UL, 0x4f222fe6UL, 0x88015041UL, 0x088ad380UL, 0x088a7920UL, 1},
 };
 static const CamBuild* g_cam_b = 0;
 static int g_cam_armed = 0;
@@ -961,6 +968,7 @@ static int speech_scope() { return g_dra_mode ? g_aa_polling : g_live_disp; }
 enum { SP_IDLE = 0, SP_REQ, SP_ON, SP_REL };
 static struct { int st, conn, tries; unsigned short h; long since, last_want, retry_at; int want_conn; } g_sp;
 static fn_vint g_aa_voice_conn = 0;            /* libcicaa: cicaa_voice_connection (optional) */
+static fn_vint g_aa_mic_conn = 0;              /* libcicaa: cicaa_mic_connection (optional): mic voice detection gate */
 static void dsess_rebuild(const char* why);
 static int speech_in_flight() { return g_sp.st == SP_REQ || g_sp.st == SP_REL; }
 static int speech_target() {
@@ -974,7 +982,10 @@ static int speech_needs_tick() {
     if (t == held) return 0;
     return !(t && t == g_sp.want_conn && g_sp.tries >= SPEECH_TRIES);   /* given up for this episode */
 }
-static void speech_voice_gate(int conn, int on) { if (conn == SPEECH_CONN_VOICE && g_aa_voice_conn) g_aa_voice_conn(on); }
+static void speech_voice_gate(int conn, int on) {
+    if (conn == SPEECH_CONN_VOICE && g_aa_voice_conn) g_aa_voice_conn(on);
+    if (conn == SPEECH_CONN_MIC && g_aa_mic_conn) g_aa_mic_conn(on);
+}
 static void speech_granted() {
     g_sp.st = SP_ON; g_sp.tries = 0; g_sp.last_want = mono_ms(); g_speech_have = g_sp.conn;
     alog_val("speech: granted conn", g_sp.conn);
@@ -982,6 +993,7 @@ static void speech_granted() {
 }
 static void speech_released(int ok) {
     int had = g_sp.conn;
+    if (had == SPEECH_CONN_MIC && g_aa_mic_conn) g_aa_mic_conn(0);
     g_sp.st = SP_IDLE; g_sp.conn = 0; g_speech_have = 0;
     alog_val("speech: released conn", had); alog_val("speech: release ok", ok);
     if (!speech_target()) dsess_rebuild("dsp audio: after speech");   /* the voice connection may have suspended ours */
@@ -1570,6 +1582,8 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
         g_aa_speech_want = (fn_int)dlsym(h, "cicaa_speech_want");
         g_aa_voice_conn = (fn_vint)dlsym(h, "cicaa_voice_connection");  /* optional: FABNavi only under 0x58 */
         if (g_aa_voice_conn) g_aa_voice_conn(0);                         /* arms the gate before the first prompt */
+        g_aa_mic_conn = (fn_vint)dlsym(h, "cicaa_mic_connection");
+        if (g_aa_mic_conn) g_aa_mic_conn(0);
         g_aa_lost = (fn_int)dlsym(h, "cicaa_lost");
         if (!(g_aa_start && g_aa_busy && g_aa_status && g_aa_result)) { g_aa_start = 0; show_step(app, "Unable to start AA"); return true; }
     }
@@ -1984,6 +1998,50 @@ static void tui_key_restore() {
     }
     tui_keys_release("session end");
 }
+/* ---- F-series steering wheel scroll wheel (CPxyControlElementsMFL::CRotarySteps / ::CRotaryPress), as the CarPlay
+ *      port's (mfl_roller.h): turn = next / previous track, short push = play / pause. Like the search keys: HmiMain's
+ *      handler runs first and unchanged, then, in AA Audio mode while a session runs, the phone gets the media key.
+ *      No per-build address: the handler is the vtable's entry 8 (dlsym) and must be the code mfl_roller.h checks. ---- */
+#include "mfl_roller.h"
+static const char* const kRollerVtable[2] = {"_ZTVN22CPxyControlElementsMFL12CRotaryStepsE",
+                                             "_ZTVN22CPxyControlElementsMFL12CRotaryPressE"};
+static unsigned long* g_rol_slot[2] = {0, 0};
+static unsigned long g_rol_orig[2] = {0, 0};
+static Roller g_rol;
+static int roller_hook(int push, void* self, void* msg) {
+    int op = *((const unsigned char*)msg + 8);             /* 12: status message */
+    int rc = ((MsgHandler)g_rol_orig[push])(self, msg);    /* CIC first, unchanged */
+    if (op != 12 || rc != 1) return rc;
+    const char* val = (const char*)self + 124;
+    int raw = push ? *(const int*)val : (int)*(const unsigned char*)val;
+    unsigned long now = (unsigned long)mono_ms();
+    int act = push ? roller_push(&g_rol, self, raw, now) : roller_turn(&g_rol, self, (unsigned)raw, now);
+    if (!act || !g_dra_mode || !g_aa_input || !g_aa_busy || !g_aa_busy()) return rc;
+    int code = act == ROLLER_NEXT ? 87 : act == ROLLER_PREVIOUS ? 88 : 85;   /* MEDIA_NEXT / _PREVIOUS / PLAY_PAUSE */
+    g_aa_input(CICAA_IN_KEY, code, 1); g_aa_input(CICAA_IN_KEY, code, 0);
+    alog_val(push ? "KEY roller push -> AA" : "KEY roller turn -> AA", code);
+    return rc;
+}
+static int roller_hook_turn(void* self, void* msg) { return roller_hook(0, self, msg); }
+static int roller_hook_push(void* self, void* msg) { return roller_hook(1, self, msg); }
+static void roller_install(void* self) {
+    for (int k = 0; k < 2; ++k) {
+        unsigned long* vt = self ? (unsigned long*)dlsym(self, kRollerVtable[k]) : 0;
+        unsigned long* slot = vt ? vt + 8 : 0;             /* vtable symbol + 32 bytes */
+        unsigned long h = slot ? *slot : 0;
+        int ok = h >= 0x08040000UL + ROLLER_GETTER_BYTES && h < 0x0a000000UL && !(h & 1) &&
+                 roller_code_ok((const unsigned short*)h, k);
+        if (ok) { g_rol_orig[k] = h; g_rol_slot[k] = slot; *slot = (unsigned long)(k ? &roller_hook_push : &roller_hook_turn); }
+        alog_val(k ? "keys roller push hook" : "keys roller turn hook", ok ? 1 : vt ? (int)h : 0);
+    }
+}
+static void roller_restore() {
+    for (int k = 0; k < 2; ++k) {
+        if (g_rol_slot[k] && *g_rol_slot[k] == (unsigned long)(k ? &roller_hook_push : &roller_hook_turn)) *g_rol_slot[k] = g_rol_orig[k];
+        g_rol_slot[k] = 0;
+    }
+    g_rol.down = 0;
+}
 static void keys_install() {
     if (g_keys_tried) return;
     g_keys_tried = 1;
@@ -2000,11 +2058,13 @@ static void keys_install() {
         alog_val(k ? "keys panel hook" : "keys mfl hook", ok ? 1 : slot ? (int)*slot : 0);
     }
     ptt_install(self);
+    roller_install(self);
     tui_key_install(self);
 }
 static void keys_restore() {
     for (int k = 0; k < 2; ++k) if (g_kh[k].slot) { *g_kh[k].slot = g_kh[k].orig; g_kh[k].slot = 0; }
     if (g_ptt_slot) { *g_ptt_slot = g_ptt_orig; g_ptt_slot = 0; }
+    roller_restore();
     tui_key_restore();
 }
 

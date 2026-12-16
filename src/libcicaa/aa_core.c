@@ -343,6 +343,11 @@ void cicaa_mic_hold(int on) { mic_hold(on); }
 int cicaa_speech_want(void) { return g_speech_want; }
 /* Plugin (HMI thread): 1 once connection 0x58 is granted, 0 right before it is released.
  * The first call switches the gate on: from then on FABNavi is written only while 1. */
+/* Plugin (HMI thread): 1 while the microphone connection (0x2E) is granted, 0 when it goes. */
+void cicaa_mic_connection(int on)
+{
+    g_mic_gate = 1; g_mic_conn = on != 0;
+}
 void cicaa_voice_connection(int on)
 {
     g_voice_gate = 1; if (on && !g_voice_conn) g_voice_conn_ms = mic_ms(); g_voice_conn = on != 0;
