@@ -1871,7 +1871,7 @@ static void ptt_install(void* self) {
 }
 
 /* ---- TerminalUI hardkeys, as the CarPlay port's (cpl_hmi.cpp + tui_key_scan.h, with its author's agreement):
- *      MENU -> AA Home, OPTION -> CIC main menu, NAV -> AA Maps, CD/MEDIA -> AA media, TEL -> AA phone ----
+ *      MENU -> AA Home, OPTION -> plugin page (AA hidden), NAV -> AA Maps, CD/MEDIA -> AA media, TEL -> AA phone ----
  * Resolved at run time with no per-build address table: _ZTV23CTerminalUIInputHandler word 5 is
  * CTerminalUIInputHandler::handleKeyCode(this, key, pressed, long, steps), checked by its code shape;
  * CHmiApplicationManager::getInstance() is found in CHmiMainMenuL6::controllerEvent. If the handler check fails
@@ -1904,19 +1904,6 @@ static void tui_keys_release(const char* why) {
     if (g_ui_key_held & 4u) aa_key(AA_KEY_CALL, 0);
     g_menu_swallowed = 0; g_opt_held = 0; g_ui_key_held = 0;
 }
-static int tui_go_cic_home() {
-    if (!g_tk_appmgr_ok || !g_tk_get_appmgr || !g_tk_appmgr_vptr) return 0;
-    typedef void* (*GetAppMgr)(); typedef void (*SetActiveApp)(void*, int);
-    void* mgr = ((GetAppMgr)g_tk_get_appmgr)();
-    if (!mgr || *(unsigned long*)mgr != g_tk_appmgr_vptr) { alog("KEY option: CIC Home aborted (appmgr vptr)"); return 0; }
-    unsigned long fn = ((const unsigned long*)g_tk_appmgr_vptr)[5];
-    if (!tui_code_ptr(fn)) { alog("KEY option: CIC Home aborted (setActiveApp slot)"); return 0; }
-    tui_keys_release("KEY option");
-    g_live_user = 0; g_focus_left = 1;
-    alog("KEY option -> CIC Home (setActiveApp 15)");
-    ((SetActiveApp)fn)(mgr, CIC_APP_MAINMENU);
-    return 1;
-}
 static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
     int active = g_live_disp && !g_cam_view;
@@ -1936,12 +1923,17 @@ static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* 
             if (was) alog_val("KEY menu -> AA Home up, rc", aa_key(AA_KEY_HOME, 0));
             return 1;
         }
-    } else if (k == CIC_KEY_OPTION && g_tk_appmgr_ok) {
+    } else if (k == CIC_KEY_OPTION) {
+        /* OPTION: back to the plugin's own page (user 2026-12-16), not the CIC main menu: the picture is only hidden
+           (fast switch, as when the user leaves AA), the session, decoder and audio go on, and the page's button
+           shows AA again at once. From that page MENU / OPTION are HmiMain's as usual. */
         if (pressed) {
-            if (active) { if (!g_opt_held) { g_opt_held = 1; alog("KEY option down (CIC Home on release)"); } return 1; }
+            if (active) { if (!g_opt_held) { g_opt_held = 1; alog("KEY option down (AA page on release)"); } return 1; }
         } else if (g_opt_held) {
             g_opt_held = 0;
-            tui_go_cic_home();
+            tui_keys_release("KEY option");
+            g_live_user = 0;
+            alog("KEY option -> AA page (picture hidden, AA keeps running)");
             return 1;
         }
     } else if (k == CIC_KEY_NAV || k == CIC_KEY_MEDIA || k == CIC_KEY_TEL) {
