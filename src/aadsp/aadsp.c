@@ -230,7 +230,7 @@ static unsigned pack(unsigned char *p, unsigned ts, int first)
  * Same scheme as the CarPlay port's audio_dra300.c (bmw-cic-mmi 91ef794), car 2026-12-15: with
  * 120 ms of queue and 40 ms push packs the music stopped, made noise and came back whenever a big
  * screen update held the SH4 up.
- *   - the aring channel (256 KB = 1.37 s) is the FIFO; the level is held at TARGET (300 ms,
+ *   - the aring channel (256 KB = 1.37 s) is the FIFO; the level is held at TARGET (600 ms default,
  *     dra300_ms.txt) by dropping or inserting single frames (mean of two neighbours), at most one
  *     per pack; the level is smoothed between writes, evenly in time (EMA ~1.3 s);
  *   - pull mode (PushPull 0): two 32 KB buffers of 16 pseudo packs of 504 frames (168 ms each,
@@ -489,7 +489,7 @@ static int ring_main(int dec)
     if (g_log) alog_open(g_log);
     packs_per = read_num(AAP_DIR "/dra300_packs.txt", PACKS_MAX, 1, PACKS_MAX);
     memset(&F, 0, sizeof F);
-    F.target = ms_fr(read_num(AAP_DIR "/dra300_ms.txt", 300, 60, 1000));
+    F.target = ms_fr(read_num(AAP_DIR "/dra300_ms.txt", 600, 60, 1000));
     F.burst = packs_per * PF; F.band = ms_fr(15); F.over = ms_fr(100); F.lmin = 0xffffffffu;
     lg("ring dec=%d pull: %u packs of %u frames per 32 KB buffer (%u ms), target %u ms", dec, packs_per, PF,
        fr_ms(F.burst), fr_ms(F.target));
@@ -622,6 +622,7 @@ out:
 /* ======================= AUX-in source name ======================= */
 #define PROC_NAME   "CicHighEceUsaSecond"
 #define STATE_FILE  "/dev/shmem/aap.aux"
+#define FIND_FILE   "/dev/shmem/aap.auxfind"   /* "aux find" cache: AUX1 bodies, not renamed */
 #define MAX_BODIES  4
 #define CHUNK       0x40000u
 #define WINDOW      0x10000000u      /* heap search: 256 MB after Second's image */
@@ -753,9 +754,9 @@ static int search(int fd, const char *t, unsigned long *a)
     return n;
 }
 
-static int state_read(int *pid, unsigned long *a)
+static int list_read(const char *path, int *pid, unsigned long *a)
 {
-    FILE *f = fopen(STATE_FILE, "r");
+    FILE *f = fopen(path, "r");
     int n = 0;
     if (!f) return -1;
     if (fscanf(f, "%d", pid) != 1) { fclose(f); return -1; }
@@ -763,15 +764,30 @@ static int state_read(int *pid, unsigned long *a)
     fclose(f);
     return n;
 }
-static int state_write(int pid, const unsigned long *a, int n)
+static int list_write(const char *path, int pid, const unsigned long *a, int n)
 {
-    FILE *f = fopen(STATE_FILE, "w");
+    FILE *f = fopen(path, "w");
     int i;
     if (!f) return -1;
     fprintf(f, "%d", pid);
     for (i = 0; i < n; ++i) fprintf(f, " %08lx", a[i]);
     fputc('\n', f);
     return fclose(f);
+}
+static int state_read(int *pid, unsigned long *a) { return list_read(STATE_FILE, pid, a); }
+static int state_write(int pid, const unsigned long *a, int n) { return list_write(STATE_FILE, pid, a, n); }
+/* AUX1 bodies from the "aux find" cache when they are all still AUX1 in this Second: the
+ * heap search (1-1.5 s of /proc reads) then runs at plugin start, not while AA starts. */
+static int find_cached(int fd, int pid, unsigned long *a)
+{
+    int cpid = 0, n = list_read(FIND_FILE, &cpid, a), i;
+    unsigned char h[22];
+    if (n <= 0) return -1;
+    if (cpid != pid) { lg("find cache of pid %d (Second restarted): searched again", cpid); unlink(FIND_FILE); return -1; }
+    for (i = 0; i < n; ++i)
+        if (rd(fd, a[i], h, sizeof h) || !body_ok(h, "AUX1", 1)) { lg("find cache does not fit (body %d): searched again", i); unlink(FIND_FILE); return -1; }
+    lg("find cache: %d AUX1 bodies, no search", n);
+    return n;
 }
 
 /* Write text t over every body of a[] that still holds text from (same header). */
@@ -792,7 +808,7 @@ static int aux_main(const char *mode)
 {
     unsigned long a[MAX_BODIES], s[MAX_BODIES];
     int pid, fd, n, ns, spid = 0, rc = 0;
-    if (strcmp(mode, "probe") && strcmp(mode, "dec2") && strcmp(mode, "aux1")) return 2;
+    if (strcmp(mode, "probe") && strcmp(mode, "dec2") && strcmp(mode, "aux1") && strcmp(mode, "find")) return 2;
     lg("aux %s", mode);
     pid = find_pid();
     if (pid <= 0) { lg("RESULT 3 no single %s", PROC_NAME); return 3; }
@@ -801,10 +817,18 @@ static int aux_main(const char *mode)
     {
         char path[64];
         snprintf(path, sizeof path, "/proc/%d/as", pid);
-        fd = open(path, strcmp(mode, "probe") ? O_RDWR : O_RDONLY);
+        fd = open(path, strcmp(mode, "probe") && strcmp(mode, "find") ? O_RDWR : O_RDONLY);
         if (fd < 0) { lg("RESULT 6 open %s failed", path); return 6; }
     }
-    if (!strcmp(mode, "aux1")) {
+    if (!strcmp(mode, "find")) {
+        if (ns > 0) { lg("RESULT 0 already DEC2 (state file): nothing to find"); close(fd); return 0; }
+        n = find_cached(fd, pid, a);
+        if (n < 0) {
+            n = search(fd, "AUX1", a);
+            if (n > 0 && n <= MAX_BODIES && list_write(FIND_FILE, pid, a, n)) lg("find cache not written");
+        }
+        rc = n < 0 ? 6 : n == 0 ? 4 : n > MAX_BODIES ? 5 : 0;
+    } else if (!strcmp(mode, "aux1")) {
         if (ns < 0) { lg("RESULT 0 no state file: nothing to put back"); close(fd); return 0; }
         n = replace(fd, s, ns, "DEC2", "AUX1");
         if (n == ns) unlink(STATE_FILE); else lg("not all put back (%d of %d): state file kept", n, ns);
@@ -818,7 +842,8 @@ static int aux_main(const char *mode)
             replace(fd, s, ns, "DEC2", "AUX1");
             unlink(STATE_FILE);
         }
-        n = search(fd, "AUX1", a);
+        n = find_cached(fd, pid, a);
+        if (n < 0) n = search(fd, "AUX1", a);
         if (n <= 0) rc = n < 0 ? 6 : 4;
         else if (n > MAX_BODIES) rc = 5;
         else {
@@ -852,7 +877,7 @@ int main(int argc, char **argv)
         int dec = atoi(argv[2]); unsigned beeps = (unsigned)atoi(argv[3]), secs = (unsigned)atoi(argv[4]);
         if (dec >= 1 && dec <= 3 && beeps <= 9 && secs <= 30) return tone_main(dec, beeps, secs);
     }
-    if (rc == 2 && !g_log) fprintf(stderr, "usage: aadsp aux probe|dec2|aux1 [log] | ring <dec> [log] | tone <dec> <beeps> <s> [log]\n");
+    if (rc == 2 && !g_log) fprintf(stderr, "usage: aadsp aux probe|find|dec2|aux1 [log] | ring <dec> [log] | tone <dec> <beeps> <s> [log]\n");
     if (g_log) fclose(g_log);
     return rc;
 }

@@ -442,8 +442,8 @@ static void send_sensor_events(aa_t *a)
     a->lg("AA tx sensor event (driving=parked)");
 }
 
-#define VACK_MAX 2
-#define VACK_HOLD_MS 100
+#define VACK_MAX 3
+#define VACK_HOLD_MS 60
 static unsigned g_vack_pend; static long g_vack_since; static unsigned long g_vack_held, g_vack_forced;
 static long mono_ms_core(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 static int vack_busy(void) { int b = av_native_backlog(); return b >= VACK_MAX; }

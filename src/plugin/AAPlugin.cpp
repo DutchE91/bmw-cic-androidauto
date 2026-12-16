@@ -1140,9 +1140,19 @@ static int g_aux_tid = 0, g_aux_tid_ok = 0;
 static void* aux_thread(void*) {
     struct timespec t = {0, 100000000};
     long start = mono_ms(), last_try = 0; int disp = 0, shown_once = 0, reclaim_armed = 0;
+    int find_pid = 0, find_done = 0;
     while (!g_aux_stop && g_app) {
         nanosleep(&t, 0);
         if (g_aux_stop) break;
+        /* AA audio mode: the AUX1 heap search (1-1.5 s of /proc reads, car 2026-12-16) once
+           at plugin start, read-only into a cache; "aux dec2" at AA start then only checks it. */
+        if (!find_done && !g_aa_polling && mono_ms() - start >= 2000 && file_exists(AAP_AAUDIO_ON) && file_exists(AAP_AADSP)) {
+            find_done = 1;
+            find_pid = spawnl(P_NOWAIT, AAP_AADSP, AAP_AADSP, "aux", "find", g_logs ? AAP_LOGDIR "/aadsp.log" : "", (char*)0);
+            if (find_pid < 0) find_pid = 0;
+            alog_val("dsp audio: aux find pid", find_pid);
+        } else if (g_aa_polling) find_done = 1;
+        if (find_pid > 0) { int st = 0; if (waitpid(find_pid, &st, WNOHANG) == find_pid) { alog_val("dsp audio: aux find exit code", (st >> 8) & 0xff); find_pid = 0; } }
         int d = g_live_disp;
         if (d != disp) { disp = d; g_ptt_state = 0; if (g_aa_mic_hold) g_aa_mic_hold(d); }
         int want = speech_scope() && g_aa_speech_want ? g_aa_speech_want() : 0;
