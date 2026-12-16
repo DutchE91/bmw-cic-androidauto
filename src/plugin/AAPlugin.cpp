@@ -394,6 +394,9 @@ static unsigned long iba_xlat(const IbaProfile* p, unsigned long a) {
     return a;
 }
 static unsigned long iba_a(unsigned long a) { return iba_xlat(g_iba_profile, a); }
+/* B1003-500-0947B: the connection master's members sit pxy_delta bytes off, COSQNXGFLayerMgr's SetAlpha / GetAlpha /
+ * commit lm_slot_delta slots off 14 / 15 / 18 (both 0 for every other build; CarPlay port). */
+static unsigned lm_slot(unsigned s) { return s + (g_iba_profile ? g_iba_profile->lm_slot_delta : 0); }
 static int iba_sig_ok(const IbaProfile* p, unsigned long a, const unsigned char* bytes) {
     for (unsigned i = 0; i < p->nfix; ++i) if (p->fix[i].from == a) { bytes = p->fix[i].bytes; break; }
     const unsigned char* code = (const unsigned char*)iba_xlat(p, a);
@@ -426,7 +429,7 @@ static unsigned long g_iba_target[5];   /* CDelegateTarget: vptr + 16-byte list 
 static int g_iba_target_live = 0, g_iba_checked = 0;
 static int g_iba_tid = -1;
 static int g_iba_sig_bad = 0;
-static void *g_iba_cm = 0, *g_iba_aux = 0, *g_iba_vcm = 0, *g_iba_sink = 0;
+static void *g_iba_cm = 0;
 static void* g_iba_mgr = 0;
 static unsigned g_iba_sequence = 0;
 static int g_l1_shown = 0;          /* the AA picture is on L1 (the plugin owns L1 in HmiMain) */
@@ -436,6 +439,8 @@ static const char* const kIbaNames[] = {"check", "request audio C4", "select fil
  "disconnect video", "release audio", "waiting for ACK", "video running", "finished", "failed"};
 /* HmiMain LayerToolkit helper (enable layer 26), as the factory USB player uses it. */
 static void* iba_off(void* p, unsigned n) { return (char*)p + n; }
+/* A member of the connection master (offsets written for the E9x build, + the profile's pxy_delta). */
+static void* iba_cm(unsigned n) { return iba_off(g_iba_cm, n + (g_iba_profile ? g_iba_profile->pxy_delta : 0)); }
 static int iba_before(const char* tag) {
     if (g_logs) { char b[112]; unsigned n = put_str(b, 0, "BEFORE "); n = put_str(b, n, tag); b[n] = 0; alog(b); }
     if (pthread_self() != g_iba_tid) { g_iba.failed = 1; return 0; }
@@ -452,17 +457,6 @@ static void iba_audio_ack(void*, unsigned short h) { if (!speech_result(0, h, 1)
 static void iba_audio_err(void*, unsigned short h, unsigned char) { if (!speech_result(0, h, 0)) iba_event(IBA_AUDIO, h, 0); }
 static void iba_release_ack(void*, unsigned short h) { if (!speech_result(1, h, 1)) iba_event(IBA_RELEASE, h, 1); }
 static void iba_release_err(void*, unsigned short h, unsigned char) { if (!speech_result(1, h, 0)) iba_event(IBA_RELEASE, h, 0); }
-static void iba_file_ack(void*) {}
-static void iba_file_err(void*, unsigned char) {}
-static void iba_conn_ack(void*, unsigned short h, int src, int sink) { if (src == 8 && sink == 1) iba_event(IBA_CONNECT, h, 1); }
-static void iba_conn_err(void*, unsigned short h, unsigned char) { iba_event(IBA_CONNECT, h, 0); }
-static void iba_disconn_ack(void*, unsigned short h, int src, int sink) { if (src == 8 && sink == 1) iba_event(IBA_DISCONNECT, h, 1); }
-static void iba_disconn_err(void*, unsigned short h, unsigned char) { iba_event(IBA_DISCONNECT, h, 0); }
-static void iba_start_ack(void*, unsigned short h) { iba_event(IBA_START, h, 1); }
-static void iba_start_err(void*, unsigned short h, unsigned char) { iba_event(IBA_START, h, 0); }
-static void iba_stop_ack(void*, unsigned short h) { iba_event(IBA_STOP, h, 1); }
-static void iba_stop_err(void*, unsigned short h, unsigned char) { iba_event(IBA_STOP, h, 0); }
-static void iba_deck(void*, void*) {}
 static int iba_signatures() {
     const IbaProfile* pr = iba_profile_select();
     if (!pr) {   /* report the first anchor that differs from the E9x build */
@@ -478,7 +472,7 @@ static int iba_signatures() {
 static int iba_list(void* proxy, unsigned offset, void* cb, int property = 0) {
     typedef int (*AddListener)(void*, void*, void*, unsigned);
     if (!iba_before("register listener")) return 0;
-    return ((AddListener)(property ? iba_a(0x082c2268UL) : iba_a(0x082c2148UL)))(iba_off(proxy, offset), g_iba_target, cb, 0);
+    return ((AddListener)(property ? iba_a(0x082c2268UL) : iba_a(0x082c2148UL)))(iba_off(proxy, offset + (g_iba_profile ? g_iba_profile->pxy_delta : 0)), g_iba_target, cb, 0);
 }
 static int iba_check(bmw::PluginApp* app) {
     if (g_iba_checked) return g_iba.ready;
@@ -490,37 +484,16 @@ static int iba_check(bmw::PluginApp* app) {
     typedef void (*Ctor)(void*);
     ((Ctor)iba_a(0x08201c58UL))(g_iba_target); g_iba_target_live = 1;
     g_iba_cm = ((Factory)iba_a(0x08b9d1b0UL))(0);
-    g_iba_aux = ((Factory)iba_a(0x08b64d18UL))(38);
-    g_iba_vcm = ((Factory)iba_a(0x08ce0fc4UL))(1);
-    g_iba_sink = ((Factory)iba_a(0x08ce328cUL))(1);
-    if (!(g_iba_cm && g_iba_aux && g_iba_vcm && g_iba_sink)) { iba_ui(app, "CIC video services missing"); return 0; }
-    if (*(unsigned long*)iba_off(g_iba_cm, 0x6c8) != iba_a(0x0920cbbcUL) ||
-        *(unsigned long*)iba_off(g_iba_vcm, 0x6c8) != iba_a(0x092276c0UL) ||
-        *(unsigned long*)iba_off(g_iba_vcm, 0x760) != iba_a(0x0922767cUL) ||
-        *(unsigned long*)iba_off(g_iba_aux, 0x1de4) != iba_a(kIbaSelectVtable) ||
-        *(unsigned long*)iba_off(g_iba_sink, 0xa48) != iba_a(kIbaStartVtable)) { iba_ui(app, "Unexpected service layout"); return 0; }
+    /* The video route of HmiMain (AuxIn file select, video connection master, video sink) is not used: the
+       picture goes DSP -> Carmine L1 directly. Its services are no longer created, checked or listened to, so the
+       profiles of the CarPlay port (which dropped those rows) work here (2026-12-16). */
+    if (!g_iba_cm) { iba_ui(app, "CIC connection master missing"); return 0; }
+    if (*(unsigned long*)iba_cm(0x6c8) != iba_a(0x0920cbbcUL)) { iba_ui(app, "Unexpected service layout"); return 0; }
 #define IBA_LIST(p, o, f) if (!iba_list(p, o, (void*)&f)) { iba_ui(app, "Could not register listener"); return 0; }
     IBA_LIST(g_iba_cm, 0x754, iba_audio_ack)
     IBA_LIST(g_iba_cm, 0x6f4, iba_audio_err)
     IBA_LIST(g_iba_cm, 0x7ec, iba_release_ack)
     IBA_LIST(g_iba_cm, 0x78c, iba_release_err)
-    IBA_LIST(g_iba_aux, 0x1e70, iba_file_ack)
-    IBA_LIST(g_iba_aux, 0x1e04, iba_file_err)
-    if (!iba_list(g_iba_aux, 0xde0, (void*)&iba_deck, 1) ||
-        !iba_list(g_iba_sink, 0x748, (void*)&iba_deck, 1) ||
-        !iba_list(g_iba_sink, 0x7c8, (void*)&iba_deck, 1) ||
-        !iba_list(g_iba_sink, 0xc80, (void*)&iba_deck, 1) ||
-        !iba_list(g_iba_sink, 0xb78, (void*)&iba_deck, 1) ||
-        !iba_list(g_iba_sink, 0xbfc, (void*)&iba_deck, 1) ||
-        !iba_list(g_iba_vcm, 0x7f8, (void*)&iba_deck, 1)) { iba_ui(app, "Property subscription failed"); return 0; }
-    IBA_LIST(g_iba_vcm, 0x754, iba_conn_ack)
-    IBA_LIST(g_iba_vcm, 0x6f4, iba_conn_err)
-    IBA_LIST(g_iba_vcm, 0x7ec, iba_disconn_ack)
-    IBA_LIST(g_iba_vcm, 0x78c, iba_disconn_err)
-    IBA_LIST(g_iba_sink, 0xad4, iba_start_ack)
-    IBA_LIST(g_iba_sink, 0xa74, iba_start_err)
-    IBA_LIST(g_iba_sink, 0xb6c, iba_stop_ack)
-    IBA_LIST(g_iba_sink, 0xb0c, iba_stop_err)
 #undef IBA_LIST
     g_iba.checked(); alog("CHECK_OK"); return 1;
 }
@@ -617,11 +590,11 @@ static void menu_hide_for_video() {
     if (g_iba_mgr) {
         int i = menu_find_layer();
         unsigned long* vt = *(unsigned long**)g_iba_mgr;
-        if (i >= 0 && vt[14] == iba_a(0x08af0210UL) && vt[15] == iba_a(0x08af0278UL)) {
+        if (i >= 0 && vt[lm_slot(14)] == iba_a(0x08af0210UL) && vt[lm_slot(15)] == iba_a(0x08af0278UL)) {
             typedef int (*GetAlpha)(void*, unsigned, unsigned char*);
             typedef void (*SetAlpha)(void*, unsigned, unsigned);
-            unsigned char a = 255; if (((GetAlpha)vt[15])(g_iba_mgr, (unsigned)i, &a)) g_menu_saved = a;
-            ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)i, 0); g_menu_idx = i;
+            unsigned char a = 255; if (((GetAlpha)vt[lm_slot(15)])(g_iba_mgr, (unsigned)i, &a)) g_menu_saved = a;
+            ((SetAlpha)vt[lm_slot(14)])(g_iba_mgr, (unsigned)i, 0); g_menu_idx = i;
         }
     }
     /* Step B (L1 route, always on): cicaalive drives Carmine L1 itself. The layer manager must
@@ -715,12 +688,12 @@ static void cam_give_back() {
     int i = menu_find_layer(); if (i < 0) i = g_menu_idx;
     if (i >= 0) {
         unsigned char a = 0;
-        if (((GetAlpha)vt[15])(g_iba_mgr, (unsigned)i, &a) && a == 0)
-            ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)i, g_menu_saved ? g_menu_saved : 255);
+        if (((GetAlpha)vt[lm_slot(15)])(g_iba_mgr, (unsigned)i, &a) && a == 0)
+            ((SetAlpha)vt[lm_slot(14)])(g_iba_mgr, (unsigned)i, g_menu_saved ? g_menu_saved : 255);
     }
     unsigned long* dirty = (unsigned long*)g_iba_mgr + 1;
     if (*dirty != 1) *dirty = 1;
-    ((Commit)vt[18])(g_iba_mgr);
+    ((Commit)vt[lm_slot(18)])(g_iba_mgr);
     if (d == 1) ((End)dvt[9])(draw);
     if (*dirty == 1) {   /* not applied: at least menu and camera */
         LmgrShow f = lmgr_show_fn(); int cids[2] = {256, 28}; int rc = f ? f(cids, 2, 0) : -1;
@@ -760,7 +733,7 @@ static void menu_restore() {
     if (g_menu_idx >= 0 && g_iba_mgr) {
         unsigned long* vt = *(unsigned long**)g_iba_mgr;
         typedef void (*SetAlpha)(void*, unsigned, unsigned);
-        ((SetAlpha)vt[14])(g_iba_mgr, (unsigned)g_menu_idx, g_menu_saved); g_menu_idx = -1;
+        ((SetAlpha)vt[lm_slot(14)])(g_iba_mgr, (unsigned)g_menu_idx, g_menu_saved); g_menu_idx = -1;
     }
     g_hmi_show_tries = 0;
     hmi_show_back();   /* car 2026-12-15: inside OPTION's setActiveApp the show is refused (rc 4): auto_tick retries */
@@ -878,7 +851,7 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
         typedef void* (*Manager)(void*); g_iba_mgr = ((Manager)vt[20])(draw);
         if (!g_iba_mgr) { g_iba.failed = 1; return; }
         vt = *(unsigned long**)g_iba_mgr;
-        if (vt[14] != iba_a(0x08af0210UL) || vt[15] != iba_a(0x08af0278UL)) { g_iba.failed = 1; return; }
+        if (vt[lm_slot(14)] != iba_a(0x08af0210UL) || vt[lm_slot(15)] != iba_a(0x08af0278UL)) { g_iba.failed = 1; return; }
         typedef int (*GetAlpha)(void*, unsigned, unsigned char*);
         g_iba.issue(op, 0, mono_ms());
         g_l1_shown = 1;
@@ -1031,8 +1004,8 @@ static int speech_issue(int st, int conn) {
     typedef int (*Connection)(void*, unsigned short, unsigned short);
     if (pthread_self() != g_iba_tid) return 0;
     unsigned short h = (unsigned short)iba_handle();
-    int rc = st == SP_REL ? ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), h, (unsigned short)conn)
-                          : ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), h, (unsigned short)conn);
+    int rc = st == SP_REL ? ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), h, (unsigned short)conn)
+                          : ((Connection)iba_a(0x08b9d308UL))(iba_cm(0x6c8), h, (unsigned short)conn);
     alog_val(st == SP_REL ? "speech: release conn" : "speech: request conn", conn);
     alog_val("speech: rc", rc); alog_val("speech: handle", h);
     if (!rc) return 0;
@@ -1119,10 +1092,10 @@ static void dsess_rebuild(const char* why) {
     if (!g_dsess_conn || !g_iba_cm || (last && mono_ms() - last < 3000)) return;
     g_start_route_ms = 0;
     last = mono_ms();
-    int rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), g_dsess_h, (unsigned short)g_dsess_conn);
+    int rc = ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), g_dsess_h, (unsigned short)g_dsess_conn);
     alog(why); alog_val("dsp audio: rebuild remove rc", rc);
     g_dsess_h = (unsigned short)iba_handle();
-    rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
+    rc = ((Connection)iba_a(0x08b9d308UL))(iba_cm(0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
     alog_val("dsp audio: rebuild build rc", rc); alog_val("dsp audio: handle", g_dsess_h);
 }
 /* aadsp aux still running? Reaps it and keeps g_dspaux_set in step: 1 while running, 0 done. */
@@ -1161,7 +1134,7 @@ static void dsess_apply() {
     if (g_dsess_reclaim) {
         g_dsess_reclaim = 0;
         if (dsess_want() && g_dsess_conn && g_iba_cm) {
-            int rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
+            int rc = ((Connection)iba_a(0x08b9d308UL))(iba_cm(0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
             alog("dsp audio: AA shown again -> build conn again (no remove)"); alog_val("dsp audio: reclaim build rc", rc);
         }
     }
@@ -1191,7 +1164,7 @@ static void dsess_apply() {
             g_dsess_h = (unsigned short)iba_handle();
             g_dsess_conn = dsess_conn_id();
             const bool early_music = file_exists(DRA_SIGNAL_FLAG);
-            int rc = ((Connection)iba_a(0x08b9d308UL))(iba_off(g_iba_cm, 0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
+            int rc = ((Connection)iba_a(0x08b9d308UL))(iba_cm(0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
             /* Car 2026-12-16: the first build alone left the music silent until the first
                remove + build after a navigation prompt. Always refresh once, with or
                without music yet (a refresh over silence costs nothing). */
@@ -1213,7 +1186,7 @@ static void dsess_apply() {
     }
     g_start_route_ms = 0;
     if (g_dsess_conn && g_iba_cm) {
-        int rc = ((Connection)iba_a(0x08b9d460UL))(iba_off(g_iba_cm, 0x760), g_dsess_h, (unsigned short)g_dsess_conn);
+        int rc = ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), g_dsess_h, (unsigned short)g_dsess_conn);
         alog_val("dsp audio: remove conn", g_dsess_conn); alog_val("dsp audio: remove rc", rc);
     }
     g_dsess_conn = 0; g_dsess_path = 0;
