@@ -201,7 +201,16 @@ static void xfer_cb(struct usbd_urb *u, struct usbd_pipe *p, void *h)
     pthread_cond_broadcast(&w->c);
     pthread_mutex_unlock(&w->m);
 }
-/* 1 = completed, 0 = timeout */
+/* Only interrupt short live IN polls. The same URB stays posted. */
+static int input_wake;
+void aa_usb_wake_input(void)
+{
+    pthread_mutex_lock(&g_win.m);
+    input_wake = 1;
+    pthread_cond_signal(&g_win.c);
+    pthread_mutex_unlock(&g_win.m);
+}
+/* 1 = completed, 0 = timeout or input */
 static int xw_wait(xw_t *w, int ms)
 {
     struct timespec ts;
@@ -211,7 +220,12 @@ static int xw_wait(xw_t *w, int ms)
     ts.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&w->m);
-    while (!w->done && r == 0) r = pthread_cond_timedwait(&w->c, &w->m, &ts);
+    if (w == &g_win && ms > 0 && ms <= 5) {
+        while (!w->done && !input_wake && r == 0) r = pthread_cond_timedwait(&w->c, &w->m, &ts);
+        input_wake = 0;
+    } else {
+        while (!w->done && r == 0) r = pthread_cond_timedwait(&w->c, &w->m, &ts);
+    }
     r = w->done;
     pthread_mutex_unlock(&w->m);
     return r;
@@ -249,23 +263,32 @@ static int t_send(void *ctx, const unsigned char *b, int n)
     if ((st & USBD_URB_STATUS_MASK) != USBD_STATUS_CMP) { LG("USB bulk out st=0x%08x", (unsigned)st); return -1; }
     return (int)got;
 }
+/* Keep one IN request in flight while the session thread decrypts and
+ * parses the previous completion. Never reuse g_bin while it has a tail. */
+static int post_in(void)
+{
+    int rc;
+    if (g_in_pending || g_rem_len) return 0;
+    g_win.done = 0;
+    usbd_setup_bulk(g_urb_in, URB_DIR_IN | URB_SHORT_XFER_OK, g_bin, 16384);
+    rc = usbd_io(g_urb_in, g_pin, xfer_cb, &g_win, USBD_TIME_INFINITY);
+    if (rc) { LG("USB bulk in submit rc=%d", rc); return -1; }
+    g_in_pending = 1;
+    return 0;
+}
+
 static int t_recv(void *ctx, unsigned char *b, int n, int timeout_ms)
 {
     _uint32 st = 0, got = 0;
-    int rc;
+    int live = timeout_ms > 0 && timeout_ms <= 5;
     (void)ctx;
-    if (g_rem_len) {   /* leftover from a previous completion larger than caller's room */
+    if (g_rem_len) {
         int k = (int)g_rem_len < n ? (int)g_rem_len : n;
         memcpy(b, g_bin + g_rem_off, k); g_rem_off += k; g_rem_len -= k;
+        if (live && !g_rem_len) (void)post_in();
         return k;
     }
-    if (!g_in_pending) {
-        g_win.done = 0;
-        usbd_setup_bulk(g_urb_in, URB_DIR_IN | URB_SHORT_XFER_OK, g_bin, 16384);
-        rc = usbd_io(g_urb_in, g_pin, xfer_cb, &g_win, USBD_TIME_INFINITY);
-        if (rc) { LG("USB bulk in submit rc=%d", rc); return -1; }
-        g_in_pending = 1;
-    }
+    if (post_in()) return -1;
     if (!xw_wait(&g_win, timeout_ms)) return 0;     /* still pending: keep it */
     g_in_pending = 0;
     g_last_in = mono_ms();
@@ -273,6 +296,9 @@ static int t_recv(void *ctx, unsigned char *b, int n, int timeout_ms)
     if ((st & USBD_URB_STATUS_MASK) != USBD_STATUS_CMP) { LG("USB bulk in st=0x%08x", (unsigned)st); return -1; }
     if ((int)got > n) { g_rem_off = n; g_rem_len = got - n; got = n; }
     memcpy(b, g_bin, got);
+    /* A failed speculative post is retried by the next receive. Always
+       deliver the bytes already copied, even across a disconnect. */
+    if (live && got && !g_rem_len) (void)post_in();
     return (int)got;
 }
 
@@ -382,6 +408,7 @@ int aa_usb_reset(void)
     int rc;
     if (!g_acc || g_dead) return -1;   /* a dead link: usbd_reset_device would wait for io-usb */
     if (g_in_pending && g_pin) { usbd_abort_pipe(g_pin); xw_wait(&g_win, 500); g_in_pending = 0; }
+    g_rem_len = 0;
     rc = usbd_reset_device(g_acc);
     if (LG) LG("V61 USB reset of the phone rc=%d", rc);
     return rc;
@@ -389,6 +416,7 @@ int aa_usb_reset(void)
 
 void aa_usb_close(void)
 {
+    g_rem_len = 0;
     if (g_dead) {   /* nothing of it is touched (it may wait for a wedged io-usb); the connection stays for
                        the next open, which restarts io-usb or closes it (dead_restart) */
         if (LG) LG("USB close: dead link, pipes and connection left for the io-usb restart");

@@ -139,6 +139,7 @@ static struct {
     int ruf_late;                    /* the last RUF wait ended without the hardware applying the registers */
     unsigned long rflips, rflip_gf, reg_fixes, ruf_timeouts, stats_rflips, late_flips;
     double ruf_max_ms;
+    int flip_wait_us, last_ruf_us;
     /* counters */
     unsigned long asserts[A_N], upd_errs, handbacks, blocks, bind_fails, takes;
     double upd_max_ms;
@@ -502,6 +503,7 @@ static void ruf_wait_locked(void)
 #endif
     }
     ms = l1_now_msf() - t0;
+    L1S.last_ruf_us = (int)(ms * 1000.0 + 0.5);
     if (ms > L1S.ruf_max_ms)
         L1S.ruf_max_ms = ms;
     L1S.ruf_late = (r[L1R_DCM2] & 2u) != 0;
@@ -539,6 +541,7 @@ static int regs_put_locked(int why)
     r[L1R_L1WS] = ws;
     r[L1R_DCM2] = 3u;
     ruf_wait_locked();
+    if (why == A_FLIP) L1S.flip_wait_us = L1S.last_ruf_us;
     if (!L1S.applied_logged) {
         L1S.applied_logged = 1;
         LOGI(TAG, "register flip applied (%s): L1M 0x%08x (wrote 0x%08x), L1DA 0x%08x +0x38 0x%08x (wrote 0x%08x), "
@@ -1264,10 +1267,16 @@ void l1_set_width(unsigned w)
 
 int l1_flip(int idx, uint32_t ycc)
 {
+    return l1_flip_timed(idx, ycc, NULL);
+}
+
+int l1_flip_timed(int idx, uint32_t ycc, int *wait_us)
+{
     int rc = 0;
     if (idx < 0 || idx >= L1_NSURF)
         return 22;                       /* not a surface of ours: nothing touched (rgb_route.c never passes one) */
     pthread_mutex_lock(&g_l1m);
+    L1S.flip_wait_us = -1;
     L1S.front = idx;
     if ((ycc & CPR_YCC_VALID) && ycc != L1S.ycc) {
         LOGI(TAG, "colour: ycc 0x%08x: %s range out, stream matrix %u %s range%s%s -> L1 matrix BT.601 limited (reset)",
@@ -1297,6 +1306,7 @@ int l1_flip(int idx, uint32_t ycc)
             rc = L1_FLIP_LATE;
         }
     }
+    if (wait_us) *wait_us = L1S.flip_wait_us;
     pthread_mutex_unlock(&g_l1m);
     return rc;
 }

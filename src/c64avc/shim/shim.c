@@ -930,6 +930,9 @@ static void decode_raw(shim_inst_t *s, const uint8_t *buf, uint32_t len, int is_
             log_error(s, o.error_code, buf[done + 4 < len ? done + 4 : done] & 0x1fu);
         }
         if (o.frame_decoded) {
+#if SHIM_RGBOUT
+            rgbout_decode_time(t0, t1);
+#endif
             s->call_ftype = xdm_frame_type(o.pic_type);
             shim_stats.n_pics_decoded++;
             s->t_sum += t1;

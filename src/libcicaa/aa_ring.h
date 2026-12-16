@@ -1,5 +1,5 @@
 /* v47 LIVE1: shared-memory ring HmiMain(libcicaa) -> cicaalive (own DSP writer).
- * Single producer (libcicaa ring thread), single consumer (cicaalive).
+ * Single producer (libcicaa session thread), single consumer (cicaalive).
  * Producer never blocks: drops when full and then waits for next IDR.
  * Latest avcC kept in header so a late reader can start without a config record. */
 #ifndef AA_RING_H

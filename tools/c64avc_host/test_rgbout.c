@@ -131,10 +131,66 @@ static void picture_test(unsigned serial, int fail)
                serial, R.done_seq, rgbout_stats.e_used-used, payload, segments);
 }
 
+/* Verify that every byte in each pending span reaches the correct row.
+ * Exercise pitched VRAM, rejected splits and the shared early/final budget. */
+static void mixed_test(void)
+{
+    static pcim_seg_t list[480];
+    unsigned iter, i, seed = 17;
+    for (iter = 0; iter < 2003; ++iter) {
+        uint32_t n=0, bytes=0, cropped=0, row=0, total=0;
+        unsigned height = iter < 3 ? 40 : 480;
+        unsigned stride = iter >= 3 && (iter & 1) ? 2688 : 2560;
+        for (i=0; i<height/2; ++i) {
+            unsigned lo, hi;
+            seed = 1664525u * seed + 1013904223u;
+            lo = (seed >> 16) % 20;
+            hi = lo + 1 + (seed >> 8) % (20 - lo);
+            R.span[0][i] = (seed & 3) ? (hi << 8) | lo : 0;
+            if (iter == 0) R.span[0][i] = i == 10 ? 0 : 0x0503;
+            if (iter == 1) R.span[0][i] = i == 10 ? 0x0a00 : 0;
+            if (iter == 2) R.span[0][i] = 0;
+        }
+        if (iter >= 3) cropped = (iter % 25) * 2;
+        plan_run(list,&n,&bytes,&cropped,0,0,height,2560,stride,0x200000,expected,
+                 stride==2560 ? 24 : 1);
+        assert(n<=height && cropped<=48);
+        if (!iter) {
+            assert(bytes==38*256 + 2*2560 && n==39);
+            printf("mixed 40 rows: %u bytes, %u segments (full 102400 bytes)\n",bytes,n);
+        }
+        if (iter==1 || iter==2) assert(bytes==102400 && n==2);
+        for (i=0; i<n; ++i) {
+            unsigned offset = list[i].bus - 0x200000;
+            unsigned x = offset % stride, len = list[i].n;
+            unsigned span = R.span[0][row/2];
+            assert(row<height && offset/stride==row && len && len<=RGBOUT_CHUNK_BYTES);
+            assert(list[i].dsp==expected+row*2560+x);
+            if (len<2560) {
+                assert(span && x==(span & 255)*128 && x+len==(span>>8)*128);
+                ++row;
+            } else {
+                assert(!x && !(len%2560) && (stride==2560 || len==2560));
+                row+=len/2560;
+            }
+            total+=len;
+        }
+        assert(row==height && total==bytes);
+    }
+    memset(R.span,0,sizeof R.span);
+}
+
 int main(void)
 {
     unsigned i, rows;
+    static uint32_t left[1280], right[1280];
+    /* Adjacent 64 px chunks in pair 0, last chunk of the second row. */
+    right[0] = right[32] = right[1279] = 1;
+    sample_tiles((uint8_t *)left, (uint8_t *)right, 2560);
+    assert(R.sampled == 1 && R.units == 20 && R.units64 == 3 && R.units128 == 4);
+    R.sampled = R.units = R.units64 = R.units128 = 0;
     setbuf(stdout, NULL);
+    mixed_test();
     pcim_host_reset();
     R.have = R.session = R.pcim_state = 1;
     R.mbox = 0x10000;

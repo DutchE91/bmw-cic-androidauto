@@ -97,14 +97,21 @@ cv_counts:
         add pos, bits, used
         shl original, used, word
         add pos, ones, pos
-cv_sign:
+; At most three signs. Independent sign extensions avoid a loop branch
+; and keep the original word available for the total_zeros lookup.
         shr word, 31, sign
         or sign, 1, level
-        stw level, *levels[i]
-        shl word, 1, word
-        add i, 1, i
-        cmplt i, ones, pred
-  [pred] b cv_sign
+        stw level, *levels
+        cmpgt ones, 1, pred
+        ext word, 1, 31, sign
+        or sign, 1, level
+  [pred] stw level, *levels[1]
+        cmpgt ones, 2, test
+        ext word, 2, 31, sign
+        or sign, 1, level
+  [test] stw level, *levels[2]
+        shl word, ones, word
+        mv ones, i
 cv_suffix:
         cmpeq i, tc, pred
 ; Only trailing ones: after the sign loop word already points at
@@ -217,7 +224,7 @@ cv_place:
         cmpeq i, tc, pred
   [pred] b cv_commit
         cmpeq zeros, 0, pred
-  [pred] b cv_place
+  [pred] b cv_dense
         shr pos, 3, byteidx
         add ptr, byteidx, addr
         ldnw *addr, word
@@ -251,6 +258,17 @@ cv_place:
         sub zeros, run, zeros
         sub coeff, run, coeff
         b cv_place
+
+; No zeros remain: no run_before fields or bitstream loads in this tail.
+; At least one coefficient remains (the i == tc branch precedes this one).
+cv_dense:
+        sub coeff, 1, coeff
+        ldbu *scan[coeff], idx
+        ldw *levels[i], level
+        sth level, *dst[idx]
+        add i, 1, i
+        cmplt i, tc, pred
+  [pred] b cv_dense
 
 ; Rebuild the C reader's left-justified reservoir at the exact next bit.
 cv_commit:

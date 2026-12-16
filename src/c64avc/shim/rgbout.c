@@ -144,6 +144,9 @@ static struct {
     uint32_t warned_hooks, warned_l2, warned_block, warned_read, warned_geo, warned_ver, logged_first;
     /* the job in flight (queued, not yet collected); job_stage: the staging frame it reads */
     int job;
+    uint32_t decode_begin, decode_ticks;
+    struct timing { uint32_t id, begin, dec, conv, early; } timing;
+    uint32_t candidates, sampled, units, units64, units128, budget;
 #if RGBOUT_EARLY
     /* ACK of N observed before the transfer of N+1. Only useful after
      * that job succeeds, for the buffer following its destination. */
@@ -289,6 +292,7 @@ static int strip_set(const uint32_t *m, uint32_t s) { return (int)((m[s >> 5] >>
 static struct {
     int on;
     uint32_t w, ht, stride, ycc;
+    struct timing timing;
     int ack;                   /* the last pump found only the host's ack in its way */
     int late;                  /* it outlived its own get-picture call */
 } W;
@@ -549,6 +553,11 @@ static int job_collect(void)
     segt_log(&r);
 #endif
     if (r.err == PCIM_OK) {
+        /* Measure completion, not later collection. Service includes overlap. */
+        if (R.timing.id % 50u == 1u && r.end_tick - R.timing.begin < 62500000u)
+            LOG((L, "rgb: PIPE id=%d service_us=%d dec=%d conv=%d pci=%d", R.timing.id,
+                 ht_us(r.end_tick - R.timing.begin), ht_us(R.timing.dec),
+                 ht_us(R.timing.conv), ht_us(r.ticks + R.timing.early)));
         R.done_seq++;
         R.done_buf = R.job_buf;
         R.ycc_done = R.ycc_job;
@@ -682,6 +691,7 @@ int rgbout_sei(const uint8_t *nal, uint32_t len)
         R.done_buf = RGBOUT_BUFS - 1u;
         R.next_buf = 0;
         R.pictures = R.drops = R.decoded = R.skipped = R.same = 0;
+        R.candidates = R.sampled = R.units = R.units64 = R.units128 = R.budget = 0;
         R.ycc_job = R.ycc_done = 0;     /* the host cleared +0x78 with the rest of the DSP block */
         R.last_err = 0;
         R.cfg_valid = 0;
@@ -708,10 +718,17 @@ int rgbout_sei(const uint8_t *nal, uint32_t len)
     return 1;
 }
 
+void rgbout_decode_time(uint32_t begin, uint32_t ticks)
+{
+    R.decode_begin = begin;
+    R.decode_ticks = ticks;
+}
+
 void rgbout_decoded(void)
 {
     if (!R.have)
         return;
+    R.budget = 2u;
     R.decoded++;
     rgbout_stats.decoded++;
 }
@@ -754,6 +771,11 @@ static void window_log(void)
     uint32_t n, wall_ms, kbs, ovl, dirty, sent;
     if (++R.w_n < RGBOUT_LOG_EVERY)
         return;
+    if (R.sampled) {
+        LOG((L, "rgb: tiles n=%d full_B=%d b64=%d b128=%d", R.sampled,
+             R.units * 256u, R.units64 * 256u, R.units128 * 256u));
+        R.sampled = R.units = R.units64 = R.units128 = 0;
+    }
     n = R.w_jobs ? R.w_jobs : 1u;
     wall_ms = ht_us(R.w_pci) / 1000u;
     /* 32-bit only (the blob has no 64-bit division): bytes per ms of our transfers, then KB/s */
@@ -1382,11 +1404,30 @@ static int probe_read(uint32_t rb)
     return 1;
 }
 
+/* Changed two-row strips already in L2. No extra DMA. Count ideal
+ * payload, pairing adjacent 64-pixel blocks for the 128 case. */
+static void sample_tiles(const uint8_t *a, const uint8_t *b, uint32_t rb)
+{
+    uint32_t i, pair = 0;
+    for (i = 0; i < rb; i += 128u) {
+        uint32_t hit = differ(a + i, b + i, 128u) || differ(a + rb + i, b + rb + i, 128u);
+        R.units64 += hit;
+        if (i & 128u) R.units128 += (pair | hit) * 2u;
+        else pair = hit;
+    }
+    R.units += rb / 128u;
+    R.sampled++;
+}
+
 static int strip_diff(const uint8_t *a, const uint8_t *b, uint32_t sb, uint32_t si, int stale)
 {
     uint32_t rb = sb / 2u, lo = 0, hi = rb;
     if (!differ(a, b, sb))
         return 0;
+    if (!stale && rb == 2560u && R.budget && !(R.candidates++ & 15u)) {
+        --R.budget;
+        sample_tiles(a, b, rb);
+    }
     if (stale || !probe_span(rb))
         return 1;
     V.probes++;
@@ -1651,32 +1692,66 @@ void rgbout_row_end(const avcd_out_t *o, uint32_t serial, int good)
     }
 }
 
-/* A horizontal crop needs one segment per scanline. Keep long runs
- * contiguous and only split if every strip saves at least half the bus
- * traffic. Both job builders reserve at least one entry per picture row. */
-static int narrow_run(pcim_seg_t *list, uint32_t *n, uint32_t *bytes, uint32_t *cropped, uint32_t k,
-                      uint32_t y0, uint32_t y1, uint32_t rb, uint32_t stride,
-                      uint32_t bus, const uint8_t *st)
+/* A valid span covers both rows, including all pending changes for THIS
+ * buffer. An unknown, empty or wide span always means full width. */
+static uint32_t crop_width(unsigned x, uint32_t rb)
 {
-    uint32_t y;
-    if (*cropped + y1 - y0 > 2u * SPAN_PROBES)
+    uint32_t lo = x & 255u, hi = x >> 8;
+    if (hi <= lo || hi * SPAN_BYTES > rb || (hi - lo) * SPAN_BYTES > rb / 2u)
         return 0;
-    for (y = y0; y < y1; y += 2u) {
-        unsigned x = R.span[k][y / 2u];
-        if (!x || (x >> 8) * SPAN_BYTES > rb || ((x >> 8) - (x & 255u)) * SPAN_BYTES > rb / 2u)
-            return 0;
+    return (hi - lo) * SPAN_BYTES;
+}
+
+/* Model one additional PCI restart as 1 KiB of payload (~29 us at
+ * 35 MiB/s). This is a conservative tuning parameter, not a measured cost.
+ * Splitting inside a contiguous run can also leave one extra full segment.
+ * Both builders reserve at least one entry per row. */
+#define CROP_RESTART_BYTES 1024u
+static void plan_run(pcim_seg_t *list, uint32_t *n, uint32_t *bytes, uint32_t *cropped, uint32_t k,
+                     uint32_t y0, uint32_t y1, uint32_t rb, uint32_t stride,
+                     uint32_t bus, const uint8_t *st, uint32_t per)
+{
+    uint32_t full = y0, y = y0;
+    for (;;) {
+        uint32_t start, saved = 0, width, count, extra;
+        if (*cropped >= 2u * SPAN_PROBES) y = y1;
+        while (y < y1 && !crop_width(R.span[k][y / 2u], rb)) y += 2u;
+        start = y;
+        while (y < y1 && *cropped + (y - start) < 2u * SPAN_PROBES) {
+            width = crop_width(R.span[k][y / 2u], rb);
+            if (!width) break;
+            saved += 2u * (rb - width);
+            y += 2u;
+        }
+        count = y - start;
+        if (count && stride == rb && (start != y0 || y != y1)) {
+            extra = count + (start > full && y < y1);
+            if (saved <= extra * CROP_RESTART_BYTES) continue;
+        }
+        /* Coalesce skipped candidates and unchanged-width strips. */
+        while (full < start) {
+            uint32_t rows = start - full < per ? start - full : per;
+            pcim_seg_t *seg = &list[(*n)++];
+            seg->dsp = st + full * rb;
+            seg->bus = bus + full * stride;
+            seg->n = rows * rb;
+            *bytes += seg->n;
+            full += rows;
+        }
+        if (!count) break;
+        *cropped += count;
+        while (full < y) {
+            unsigned x = R.span[k][full / 2u];
+            uint32_t left = (x & 255u) * SPAN_BYTES;
+            pcim_seg_t *seg = &list[(*n)++];
+            seg->dsp = st + full * rb + left;
+            seg->bus = bus + full * stride + left;
+            seg->n = ((x >> 8) * SPAN_BYTES) - left;
+            *bytes += seg->n;
+            ++full;
+        }
+        if (y == y1) break;
     }
-    *cropped += y1 - y0;
-    for (y = y0; y < y1; y++) {
-        unsigned x = R.span[k][y / 2u];
-        uint32_t left = (x & 255u) * SPAN_BYTES, size = (x >> 8) * SPAN_BYTES - left;
-        pcim_seg_t *seg = &list[(*n)++];
-        seg->dsp = st + y * rb + left;
-        seg->bus = bus + y * stride + left;
-        seg->n = size;
-        *bytes += size;
-    }
-    return 1;
 }
 
 #if RGBOUT_EARLY
@@ -1684,22 +1759,12 @@ static int narrow_run(pcim_seg_t *list, uint32_t *n, uint32_t *bytes, uint32_t *
 static uint32_t row_segs(pcim_seg_t *s, uint32_t n, const uint32_t *rows, uint32_t row_bytes, uint32_t ht,
                          uint32_t stride, uint32_t bus, const uint8_t *st, uint32_t *n_rows, uint32_t *bytes)
 {
-    uint32_t strips = ht / RGBOUT_QDMA_ROWS, q = 0, per = RGBOUT_CHUNK_BYTES / row_bytes, y0, y1, y, r;
+    uint32_t strips = ht / RGBOUT_QDMA_ROWS, q = 0, per = stride == row_bytes ? RGBOUT_CHUNK_BYTES / row_bytes : 1u, y0, y1;
     if (per < 1u)
         per = 1u;
     *n_rows = *bytes = 0;
     while (next_run(rows, strips, ht, &q, &y0, &y1)) {
-        if (narrow_run(s, &n, bytes, &E.cropped, E.k, y0, y1, row_bytes, stride, bus, st)) {
-            *n_rows += y1 - y0;
-            continue;
-        }
-        *bytes += (y1 - y0) * row_bytes;
-        for (y = y0; y < y1; y += r) {
-            r = stride == row_bytes ? (y1 - y < per ? y1 - y : per) : 1u;
-            s[n].dsp = st + y * row_bytes;
-            s[n].bus = bus + y * stride;
-            s[n++].n = r * row_bytes;
-        }
+        plan_run(s, &n, bytes, &E.cropped, E.k, y0, y1, row_bytes, stride, bus, st, per);
         *n_rows += y1 - y0;
     }
     return n;
@@ -1965,7 +2030,9 @@ static uint32_t build(const uint32_t *rows, uint32_t w, uint32_t ht, uint32_t st
     segs[n].bus = R.mbox + MB_DSP + 4u * D_STATE;
     segs[n++].n = 4u;
     while (next_run(rows, strips, ht, &q, &y0, &y1)) {
-        if (!piece && narrow_run(segs, &n, bytes, &cropped, R.next_buf, y0, y1, row_bytes, stride, bus, st)) {
+        if (!piece) {
+            plan_run(segs, &n, bytes, &cropped, R.next_buf, y0, y1, row_bytes, stride, bus, st,
+                     contiguous ? per : 1u);
             *n_rows += y1 - y0;
             continue;
         }
@@ -2025,8 +2092,8 @@ static int start_job(const uint32_t *h, const uint32_t *have)
     nseg = build(rest, W.w, W.ht, W.stride, bus, SF(R.newest), &n_rows, &bytes);
     if (!R.logged_first) {
         R.logged_first = 1;
-        LOG((L, "rgb: first picture %dx%d -> buf %d 0x%x, %s, staging 0x%x", W.w, W.ht, k, bus,
-             W.stride == W.w * RGBOUT_BPP ? "40 KB segments" : "one segment per row",
+        LOG((L, "rgb: first picture %dx%d -> buf %d 0x%x, %d B segment cap, staging 0x%x", W.w, W.ht, k, bus,
+             W.stride == W.w * RGBOUT_BPP ? RGBOUT_CHUNK_BYTES : W.w * RGBOUT_BPP,
              (uint32_t)(uintptr_t)SF(R.newest)));
     }
     if (h[H_ACK] != R.done_seq)
@@ -2059,10 +2126,12 @@ static int start_job(const uint32_t *h, const uint32_t *have)
     R.job_buf = k;
     R.job_stage = R.newest;
     R.job_bytes = bytes;
+    R.timing = W.timing;
     R.ycc_job = W.ycc;
 #if RGBOUT_EARLY
     if (have) {
         R.w_pci += E.ticks;             /* the bus time and bytes of the whole picture in the log */
+        R.timing.early = E.ticks;
         R.job_bytes += E.n_bytes;
         n_rows += E.n_rows;
         rgbout_stats.e_used++;
@@ -2500,6 +2569,11 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
         W.ht = ht;
         W.stride = stride;
         W.ycc = cv.ycc;
+        W.timing.id = R.decoded;
+        W.timing.begin = R.decode_begin;
+        W.timing.dec = R.decode_ticks;
+        W.timing.conv = t_conv;
+        W.timing.early = 0;
         WAIT_EV(1);
     }
 

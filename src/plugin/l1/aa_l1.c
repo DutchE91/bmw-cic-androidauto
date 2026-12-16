@@ -143,11 +143,87 @@ static int st_read(uint32_t *off, uint32_t *session)
     return 0;
 }
 
+/* Monotonic low word, modulo 2^32 us. Intervals rounded up to ms,
+ * bin 101 means >100 ms. Keep the last timestamp across five-second reports. */
+typedef struct {
+    uint32_t last, start, hist[102], maxgap, n, over45, over50, over60;
+    uint32_t wait_sum, wait_max, ready_sum, ready_max, tagged, timeouts, missing;
+    int active;
+} flip_stats_t;
+
+static uint32_t flip_clock(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)ts.tv_sec * 1000000u + (uint32_t)ts.tv_nsec / 1000u;
+}
+
+static unsigned flip_pct(const flip_stats_t *s, unsigned pct)
+{
+    unsigned i, n = 0;
+    for (i = 0; i <= 100; ++i) {
+        n += s->hist[i];
+        if (n * 100u >= s->n * pct) return i;
+    }
+    return 101;
+}
+
+/* Keep log file I/O off the FIFO flip thread. */
+static pthread_mutex_t report_lock = PTHREAD_MUTEX_INITIALIZER;
+static flip_stats_t report_stats;
+static uint32_t report_seq;
+static void flip_report(void)
+{
+    flip_stats_t copy, *s = &copy;
+    uint32_t seq;
+    pthread_mutex_lock(&report_lock);
+    seq = report_seq;
+    if (seq) copy = report_stats;
+    report_seq = 0;
+    pthread_mutex_unlock(&report_lock);
+    if (!seq) return;
+    LOGI(TAG, "flip seq=%u n=%u gap_ms p50=%u p95=%u p99=%u max_us=%u gt45=%u gt50=%u gt60=%u",
+         seq, s->n, flip_pct(s,50), flip_pct(s,95), flip_pct(s,99), s->maxgap, s->over45, s->over50, s->over60);
+    LOGI(TAG, "flip seq=%u ruf_us avg=%u max=%u timeouts=%u missing=%u ready_flip_us n=%u avg=%u max=%u",
+         seq, s->wait_sum / s->n, s->wait_max, s->timeouts, s->missing, s->tagged,
+         s->tagged ? s->ready_sum / s->tagged : 0u, s->ready_max);
+}
+
+static void flip_note(flip_stats_t *s, uint32_t now, uint32_t ready, unsigned wait, uint32_t seq)
+{
+    uint32_t gap = now - s->last, age = now - ready;
+    s->last = now;
+    if (!s->active) { s->active = 1; s->start = now; return; }
+    ++s->n;
+    ++s->hist[gap > 100000u ? 101 : (gap + 999u) / 1000u];
+    if (gap > s->maxgap) s->maxgap = gap;
+    s->over45 += gap > 45000u;
+    s->over50 += gap > 50000u;
+    s->over60 += gap > 60000u;
+    s->wait_sum += wait;
+    if (wait > s->wait_max) s->wait_max = wait;
+    if (ready && age < 5000000u) {
+        ++s->tagged;
+        s->ready_sum += age;
+        if (age > s->ready_max) s->ready_max = age;
+    }
+    if (now - s->start < 5000000u) return;
+    if (aal1_logs && pthread_mutex_trylock(&report_lock) == 0) {
+        report_stats = *s;
+        report_seq = seq;
+        pthread_mutex_unlock(&report_lock);
+    }
+    memset(s, 0, sizeof(*s));
+    s->last = s->start = now;
+    s->active = 1;
+}
+
 static void *flip_main(void *u)
 {
     volatile uint32_t *stv = 0;
     uint32_t st_off = 0, session = 0, last_seq = 0, last_w = 0, t = 0;
     unsigned long flips = 0, late = 0;
+    flip_stats_t stats = {0};
     struct sched_param sp;
     int pol;
     (void)u;
@@ -155,7 +231,8 @@ static void *flip_main(void *u)
     sp.sched_priority = 30;           /* above HmiMain's own threads: flips are not late while it animates */
     LOGI(TAG, "flip thread priority 30: rc %d", pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp));
     for (;; t++) {
-        uint32_t seq, buf, w;
+        uint32_t seq, buf, w, ready;
+        int wait_us = -1;
         int rc;
         usleep(1000);
         if (!(t % 50u)) {             /* the status block of cicaalive's session */
@@ -177,6 +254,7 @@ static void *flip_main(void *u)
             if (s != session) {
                 session = s;
                 last_seq = 0;
+                memset(&stats, 0, sizeof stats);
                 LOGI(TAG, "session %08x", (unsigned)s);
             }
         }
@@ -193,11 +271,18 @@ static void *flip_main(void *u)
         buf = stv[3];
         if (!seq || seq == last_seq || buf >= L1_NSURF || stv[2] != seq)
             continue;
-        rc = l1_flip((int)buf, CPR_YCC_VALID);   /* the DSP repacks the stream's YCbCr (limited range) */
+        ready = stv[6];
+        if (stv[5] != seq) ready = 0;
+        rc = l1_flip_timed((int)buf, CPR_YCC_VALID, &wait_us);   /* the DSP repacks the stream's YCbCr (limited range) */
         if (rc == L1_FLIP_LATE) {
+            ++stats.timeouts;
             late++;
             continue;                 /* again at the next poll */
         }
+        if (!rc && wait_us >= 0) {
+            if (last_seq && seq - last_seq > 1u) stats.missing += seq - last_seq - 1u;
+            flip_note(&stats, flip_clock(), ready, (unsigned)wait_us, seq);
+        } else memset(&stats, 0, sizeof stats);
         last_seq = seq;
         if (rc != 0 && rc != L1_FLIP_TAKE_FAILED)
             LOGW(TAG, "l1_flip(%u) rc %d", (unsigned)buf, rc);
@@ -268,6 +353,7 @@ void aal1_tick(void)
 {
     if (g_started > 0)
         l1_tick();
+    flip_report();
 }
 
 int aal1_hmi_list(int *cids, int max) { return l1_hmi_list(cids, max); }

@@ -133,6 +133,8 @@ unsigned long l1_hmi_shows(void);
 #define L1_FLIP_TAKE_FAILED (-2)
 #define L1_FLIP_LATE (-3)
 int l1_flip(int idx, uint32_t ycc);
+/* Negative wait means this call did not submit a register flip. */
+int l1_flip_timed(int idx, uint32_t ycc, int *wait_us);
 /* Flip thread, each poll: the timer re-assert. */
 void l1_timer(void);
 /* Route: a DSP stall (no picture while the phone sends): hand back until the next picture. */

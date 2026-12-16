@@ -163,6 +163,7 @@ void rgbout_vui(uint32_t matrix_coeffs);
 /* Every picture the decoder decoded (decode order), shown or not: counts `decoded` (the lag cap). Which rows
  * changed is found by rgbout_picture's comparison, not here. */
 void rgbout_decoded(void);
+void rgbout_decode_time(uint32_t begin, uint32_t ticks);
 
 /* Get-picture call with a picture (o: the decoder's deferred output, the newest decoded picture). 1: handled here
  * (queued for VRAM, identical to the screen, skipped, dropped, or refused with last_err): vdd's pool frame is

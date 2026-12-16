@@ -25,18 +25,19 @@ typedef int mbedtls_ssl_context;
 #define MBEDTLS_ERR_SSL_WANT_READ -1
 """ + section(core, "enum { CH_CONTROL", "static aa_t g_aa;") + r"""
 static int g_aa_stale_frames;
-static void quiet(const char *fmt, ...) {}
-static void tin_push(aa_t *a, unsigned char *p, size_t n) {
-    assert(a->tin_r == a->tin_w);
-    memcpy(a->tin,p,n); a->tin_r=0; a->tin_w=n;
+static unsigned long long tick;
+static unsigned long long mono_us(void) { return tick; }
+static int partial(void *ctx, unsigned char *b, int n, int ms) {
+    assert(ms == (tick == 0 ? 5 : 2));
+    tick += 3100;
+    *b=0;
+    return 1;
 }
+static void quiet(const char *fmt, ...) {}
+""" + section(core, "static int bio_recv(", "/* ---------------- frame I/O") + r"""
 static aa_t a;
 static int mbedtls_ssl_read(int *ssl, unsigned char *p, size_t cap) {
-    size_t n = a.tin_w-a.tin_r;
-    if (!n) { a.tin_w=a.tin_r=0; return MBEDTLS_ERR_SSL_WANT_READ; }
-    if (n>1024) n=1024;
-    if (n>cap) n=cap;
-    assert(n); memcpy(p,a.tin+a.tin_r,n); a.tin_r+=n; return (int)n;
+    return bio_recv(&a,p,cap>1024?1024:cap);
 }
 static void mbedtls_strerror(int r, char *s, size_t n) { *s=0; }
 """ + section(core, "static int read_msg(", "static int verify_any") + r"""
@@ -56,10 +57,22 @@ int main(void) {
     int ssl=1, i;
     uint32_t mb[80]={0}, *k=mb+40;
     pts_limit lim={0};
+    aa_transport_t transport={0,partial};
     a.lg=quiet;
+    a.t=&transport;
+    assert(read_msg(&a,5)==0 && a.rxn==2 && tick==6200);
+    a.rxn=0;
     frame(3,9,10,'s');
     assert(read_msg(&a,0)==0 && g_aa_stale_frames==1 && !a.pending);
     a.ssl=&ssl;
+    frame(3,9,16000,'L'); frame(3,8,16000,'M'); frame(3,10,16000,'N');
+    assert(read_msg(&a,5)==2 && !a.tin_view && a.pending==1);
+    assert(read_msg(&a,5)==2 && !a.tin_view && a.pending==1);
+    assert(read_msg(&a,5)==1 && !a.tin_view && !a.pending && a.msgn==48000);
+    for(i=0;i<48000;i++) assert(a.msg[i]=='L'+i/16000);
+    tin_push(&a,(const unsigned char *)"xy",2);
+    frame(4,11,3,'z');
+    assert(read_msg(&a,5)==1 && a.msgn==5 && !memcmp(a.msg,"xyzzz",5));
     frame(3,9,16000,'A');
     assert(read_msg(&a,0)==0);
     frame(4,11,4096,'P');

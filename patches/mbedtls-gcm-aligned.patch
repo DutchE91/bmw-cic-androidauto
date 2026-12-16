@@ -1,0 +1,20 @@
+--- a/library/gcm.c
++++ b/library/gcm.c
+@@ -273,5 +273,9 @@
+     } else {
+         for (i = 15; i > 0; i--) {
+-            mbedtls_xor_no_simd(u8z, u8z, (uint8_t *) H[x[i]], 16);
++            /* Both operands are aligned uint64_t arrays. Avoid a 16-byte
++             * scalar loop on SH4. Leave arbitrary output alignment alone. */
++            const uint64_t *row = H[x[i]];
++            u64z[0] ^= row[0];
++            u64z[1] ^= row[1];
+             rem = u8z[15];
+
+@@ -280,5 +284,5 @@
+             u64z[0] <<= 8;
+
+-            u16z[0] ^= last8[rem];
++            u64z[0] ^= last8[rem];
+         }
+     }

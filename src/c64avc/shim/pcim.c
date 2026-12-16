@@ -709,6 +709,7 @@ int pcim_job_end(pcim_job_result_t *r)
         return PCIM_E_ARG;
     r->err = J.err;
     r->done = J.i < J.n ? J.i : J.n;
+    r->end_tick = J.t_end;
     r->ticks = J.t_end - J.t0 >= 0x80000000u ? 0u : J.t_end - J.t0;   /* htime may step back (ht_since) */
     r->yields = J.yields;
     J.state = J_IDLE;
@@ -910,6 +911,7 @@ int pcim_job_end(pcim_job_result_t *r)
         return PCIM_E_ARG;
     r->err = FJ.err;
     r->done = FJ.i;
+    r->end_tick = 0;
     r->ticks = FJ.i * 1000u;        /* 16 us per segment: only for the logs */
     r->yields = FJ.yields;
     FJ.state = PCIM_JOB_IDLE;

@@ -49,7 +49,7 @@ static unsigned long g_fc_waits, g_fc_sent;
  * in the host ring while VF_PICS pictures or VF_KB are on the way; without progress for VF_SLOW_US the byte cap
  * relaxes, after VF_STUCK_US flow control is off until a picture completes again. Nothing is ever dropped here. */
 #define VF_N 256u
-#define VF_PICS 4u
+#define VF_PICS 3u
 #define VF_KB 600u
 #define VF_FULL_KB 940u
 #define VF_SLOW_US 1500000u
@@ -508,7 +508,9 @@ static int live_once(ring_hdr *r, uint32_t vlead)
 sent:
             g_fc_sent++;
             vf_sent(frames ? pts : 0, h.len, now_us());
-            cpr.sent_us[cpr.sent++ & 63u] = now_us();
+            cpr.rx_us[cpr.sent & 63u] = h.pts_us;
+            cpr.sent_us[cpr.sent & 63u] = now_us();
+            ++cpr.sent;
             if (waiting_idr) lg("FIRST IDR sent len=%u", (unsigned)h.len);
             if (g_vonly && !g_vonly_idr_us) {
                 g_vonly_idr_us = now_us();

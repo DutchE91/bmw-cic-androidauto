@@ -68,6 +68,7 @@ enum { PCIM_JOB_IDLE = 0, PCIM_JOB_RUNNING = 1, PCIM_JOB_ENDED = 2 };
 typedef struct pcim_job_result {
     int err;                    /* PCIM_OK, PCIM_E_ABORT / TIMEOUT / BUSY (flushed by the IPC) / CANCELLED */
     uint32_t done;              /* segments that completed */
+    uint32_t end_tick;          /* completion in the DSP htime domain */
     uint32_t ticks;             /* htime from the start to the end (the bus time including the IPC's turns) */
     uint32_t yields;            /* times it gave the master to a waiter */
 } pcim_job_result_t;

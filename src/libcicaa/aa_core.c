@@ -18,6 +18,9 @@
 #include <time.h>
 #include "aa_core.h"
 #include "aa_video.h"
+#ifndef CICAA_HOST_TEST
+#include "aa_usb.h"
+#endif
 #include "aap_paths.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/entropy.h"
@@ -51,7 +54,13 @@ typedef struct {
     /* Only fragmented streams need storage beyond one read_msg call. */
     struct { unsigned char *data; size_t n; int active; } frag[256];
     unsigned allocated, pending, interleaved;
+    /* Per-picture receive costs, independent of interleaved audio/control. */
+    unsigned long long video_first, frag_first, tls_us, frag_tls_us;
+    unsigned long long big_span, big_tls, big_push;
+    unsigned long big_count, big_bytes;
+    unsigned long input_count, input_max_us;
     int msg_ch, msg_flags, hd;
+    const unsigned char *tin_view; /* borrowed only during synchronous ssl_read */
     unsigned char tin[65536]; size_t tin_r, tin_w;
     unsigned char tout[65536]; size_t tout_n;
     /* video */
@@ -114,7 +123,7 @@ static int bio_recv(void *ctx, unsigned char *b, size_t n)
     size_t av = a->tin_w - a->tin_r;
     if (!av) return MBEDTLS_ERR_SSL_WANT_READ;
     if (n > av) n = av;
-    memcpy(b, a->tin + a->tin_r, n);
+    memcpy(b, (a->tin_view ? a->tin_view : a->tin) + a->tin_r, n);
     a->tin_r += n;
     if (a->tin_r == a->tin_w) a->tin_r = a->tin_w = 0;
     return (int)n;
@@ -159,10 +168,14 @@ static int send_msg(aa_t *a, int ch, int ctrl, int msgid, const unsigned char *b
 static unsigned long long mono_us(void);
 #include "aa_audio.h"
 
-/* Read one complete message, decrypting per frame. 1 ok, 0 timeout, <0 err */
+/* 1 complete message, 0 timeout, <0 error. Short live polls can also
+ * return 2 at a video fragment boundary to service input and ACKs. */
 static int read_msg(aa_t *a, int timeout_ms)
 {
     int waited = 0;
+    /* Partial USB reads must not restart a short ACK/input poll. */
+    unsigned long long deadline = timeout_ms > 0 && timeout_ms <= 5 ?
+        mono_us() + 1000ULL * timeout_ms : 0;
     for (;;) {
         while (a->rxn >= 4) {
             int ch = a->rx[0], fl = a->rx[1];
@@ -212,18 +225,38 @@ static int read_msg(aa_t *a, int timeout_ms)
                 a->msg = a->frag[ch].data;
                 a->msgn = a->frag[ch].n;
             }
+            if (ch == CH_VIDEO && (fl & F_FIRST)) {
+                if (single) { a->video_first = mono_us(); a->tls_us = 0; }
+                else { a->frag_first = mono_us(); a->frag_tls_us = 0; }
+            }
             if (fl & F_ENC) {
-                tin_push(a, a->rx + hdr, sz);
+                unsigned long long t0 = ch == CH_VIDEO ? mono_us() : 0;
+                /* Let the TLS BIO read directly from the assembled USB frame.
+                   The handshake and any leftover bytes still use owned storage. */
+                if (!a->tin_w) {
+                    a->tin_view = a->rx + hdr;
+                    a->tin_w = sz;
+                } else tin_push(a, a->rx + hdr, sz);
                 for (;;) {
                     int r = mbedtls_ssl_read(a->ssl, a->msg + a->msgn, cap + 1 - a->msgn);
                     if (r > 0) {
                         a->msgn += (size_t)r;
-                        if (a->msgn > cap) { a->lg("AA rx overflow ch=%d", ch); return -2; }
+                        if (a->msgn > cap) { a->tin_view = NULL; a->lg("AA rx overflow ch=%d", ch); return -2; }
                         continue;
                     }
-                    if (r == MBEDTLS_ERR_SSL_WANT_READ) break;
+                    if (r == MBEDTLS_ERR_SSL_WANT_READ) {
+                        if (a->tin_view && a->tin_w > a->tin_r)
+                            memcpy(a->tin + a->tin_r, a->tin_view + a->tin_r, a->tin_w - a->tin_r);
+                        a->tin_view = NULL;
+                        break;
+                    }
+                    a->tin_view = NULL;
                     { char e[96]; mbedtls_strerror(r, e, sizeof e); a->lg("AA decrypt -0x%04x %s", -r, e); }
                     return -4;
+                }
+                if (ch == CH_VIDEO) {
+                    if (single) a->tls_us = mono_us() - t0;
+                    else a->frag_tls_us += mono_us() - t0;
                 }
             } else {
                 if (a->msgn + sz > cap) { a->lg("AA rx overflow"); return -2; }
@@ -235,20 +268,34 @@ static int read_msg(aa_t *a, int timeout_ms)
             a->msg_ch = ch; a->msg_flags = fl;
             if (single) return 1;
             if (fl & F_LAST) {
+                if (ch == CH_VIDEO) {
+                    a->video_first = a->frag_first;
+                    a->tls_us = a->frag_tls_us;
+                }
                 a->frag[ch].active = 0;
                 a->frag[ch].n = 0;
                 a->pending--;
                 return 1;
             }
             a->frag[ch].n = a->msgn;
+            if (deadline && ch == CH_VIDEO) return 2;
         }
         if (waited >= timeout_ms) return 0;
         {
             /* in slices of at most 100 ms, and never longer than the caller asked for */
             int slice = timeout_ms - waited < 100 ? timeout_ms - waited : 100;
-            int r = a->t->recv(a->t->ctx, a->rx + a->rxn, (int)(sizeof a->rx - a->rxn), slice);
+            int r;
+            if (deadline) {
+                unsigned long long now = mono_us();
+                if (now >= deadline) return 0;
+                slice = ((unsigned)(deadline - now) + 999u) / 1000u;
+            }
+            r = a->t->recv(a->t->ctx, a->rx + a->rxn, (int)(sizeof a->rx - a->rxn), slice);
             if (r < 0) { a->lg("AA transport recv error %d", r); return -1; }
-            if (r == 0) waited += slice; else a->rxn += (size_t)r;
+            if (r == 0) {
+                if (deadline) return 0;
+                waited += slice;
+            } else a->rxn += (size_t)r;
         }
     }
 }
@@ -282,6 +329,9 @@ int cicaa_input(int kind, int code, int value)
     pthread_mutex_lock(&g_inmu);
     if (g_inw - g_inr < 32) { unsigned i = g_inw++ % 32; g_inq[i].kind = kind; g_inq[i].code = code; g_inq[i].val = value; g_inq[i].queued = mono_us(); ok = 1; }
     pthread_mutex_unlock(&g_inmu);
+#ifndef CICAA_HOST_TEST
+    if (ok && (kind == CICAA_IN_KEY || kind == CICAA_IN_REL)) aa_usb_wake_input();
+#endif
     return ok ? 0 : -1;
 }
 int cicaa_projection(void) { return g_proj; }
@@ -307,6 +357,7 @@ static unsigned long long mono_us(void)
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (unsigned long long)t.tv_sec * 1000000ULL + (unsigned long long)t.tv_nsec / 1000ULL;
 }
+static void input_events(aa_t *a);
 static void input_drain(aa_t *a);
 /* Optional settings (AAP_VIDEO_TXT, AAP_DRIVER_TXT), read at every connection. */
 static int read_small(const char *path, char *b, int size)
@@ -442,47 +493,66 @@ static void send_sensor_events(aa_t *a)
     a->lg("AA tx sensor event (driving=parked)");
 }
 
-#define VACK_MAX 3
-#define VACK_HOLD_MS 60
-static unsigned g_vack_pend; static long g_vack_since; static unsigned long g_vack_held, g_vack_forced;
-static long mono_ms_core(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
-static int vack_busy(void) { int b = av_native_backlog(); return b >= VACK_MAX; }
-/* maxfps (the CarPlay port's CPLSET/maxfps.txt, 25): no video ACK sooner than 1000/maxfps ms
-   after the last one, so the phone's encoder runs at an even rate the DSP keeps up with.
-   AAP_DIR/maxfps.txt overrides (5..60, 0 = off). */
+/* One phone credit. Pace only here: the display acknowledges completed pictures immediately. */
+#define VACK_MAX 2
+#define VACK_HOLD_US 60000ULL
 #define VACK_MAXFPS_FILE "/mnt/hbdebug/aap/maxfps.txt"
-static long g_vack_last; static int g_vack_gap = -1;
-static int vack_gap(aa_t *a)
+static unsigned g_vack_pend;
+static unsigned long g_vack_held, g_vack_forced, g_vack_sent, g_vack_busy;
+static unsigned long long g_vack_since, g_vack_due;
+static unsigned g_vack_period;
+
+static void vack_init(aa_t *a)
 {
-    if (g_vack_gap < 0) {
-        int fps = 25; /* car 2026-12-16: the DSP output tops out at ~25 fps; at 30 the phone dropped
-                         frames unevenly (map judder). A fixed 25 fps cadence. maxfps.txt: 0 = off */
-        FILE *f = fopen(VACK_MAXFPS_FILE, "r");
-        if (f) { int v; if (fscanf(f, "%d", &v) == 1 && (v == 0 || (v >= 5 && v <= 60))) fps = v; fclose(f); }
-        g_vack_gap = fps ? 1000 / fps : 0;
-        a->lg("VACK maxfps %d (gap %d ms), DSP backlog limit %d", fps, g_vack_gap, VACK_MAX);
-    }
-    return g_vack_gap;
+    int fps = 25, v;
+    FILE *f = fopen(VACK_MAXFPS_FILE, "r");
+    if (f) { if (fscanf(f, "%d", &v) == 1 && (v == 0 || (v >= 5 && v <= 60))) fps = v; fclose(f); }
+    g_vack_period = fps ? (1000000u + fps / 2) / fps : 0;
+    g_vack_due = g_vack_since = 0;
+    g_vack_pend = g_vack_held = g_vack_forced = g_vack_sent = g_vack_busy = 0;
+    a->lg("VACK maxfps %d period_us=%u backlog=%d direct L1", fps, g_vack_period, VACK_MAX);
 }
-static int vack_early(aa_t *a) { return g_vack_last && mono_ms_core() - g_vack_last < vack_gap(a); }
+
 static int vack_send(aa_t *a)
 {
+    unsigned long long now = mono_us();
     pb_t ack; memset(&ack, 0, sizeof ack);
     pb_u(&ack, 1, (unsigned long)a->vsession); pb_u(&ack, 2, 1);
-    g_vack_last = mono_ms_core();
+    /* Recover at most one idle poll of jitter. After a stall or a forced
+       early credit, start a new phase instead of sending catch-up bursts. */
+    if (!g_vack_due || now < g_vack_due || now - g_vack_due > 5000ULL)
+        g_vack_due = now;
+    g_vack_due += g_vack_period;
+    if (++g_vack_sent % 125 == 0)
+        a->lg("VACK sent=%lu held=%lu busy_at_rx=%lu forced=%lu backlog=%d",
+              g_vack_sent, g_vack_held, g_vack_busy, g_vack_forced, av_native_backlog());
     return send_msg(a, CH_VIDEO, 0, AV_ACK, ack.b, ack.n) ? -1 : 0;
 }
-/* from the main loop (5 ms idle poll): release held ACKs once the DSP caught up */
+/* Wait for USB or the next useful ACK poll. Round up to the transport's
+ * millisecond resolution. Once due, a full DSP queue still needs polling,
+ * bounded by the 60 ms credit deadline. Never spin on an expired timer. */
+static int vack_wait_ms(void)
+{
+    unsigned long long now, end;
+    if (!g_vack_pend) return 5;
+    now = mono_us();
+    end = g_vack_since + VACK_HOLD_US;
+    if (g_vack_due > now && g_vack_due < end) end = g_vack_due;
+    if (end <= now || (g_vack_due <= now && av_native_backlog() < VACK_MAX)) return 1;
+    if (end - now >= 5000ULL) return 5;
+    return (int)(((unsigned)(end - now) + 999u) / 1000u);
+}
+
+/* Release held ACKs once the DSP has caught up. */
 static void vack_poll(aa_t *a)
 {
-    int forced;
+    unsigned long long now;
     if (!g_vack_pend) return;
-    forced = mono_ms_core() - g_vack_since >= VACK_HOLD_MS;
-    if (!forced && (vack_busy() || vack_early(a))) return;
-    if (forced && g_vack_forced++ % 50 == 0) a->lg("VACK held %d ms, sent anyway (forced %lu, held %lu)", VACK_HOLD_MS, g_vack_forced, g_vack_held);
-    /* Release one credit per poll. A burst after a stall rebuilds the queue. */
-    --g_vack_pend;
-    if (g_vack_pend) g_vack_since = mono_ms_core();
+    now = mono_us();
+    if (now - g_vack_since < VACK_HOLD_US) {
+        if (now < g_vack_due || av_native_backlog() >= VACK_MAX) return;
+    } else ++g_vack_forced;
+    if (--g_vack_pend) g_vack_since = now;
     vack_send(a);
 }
 
@@ -500,7 +570,25 @@ static unsigned g_vdrop_row, g_vdrop_total;   /* video messages dropped in a row
 static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
 {
     size_t off = (id == AV_MEDIA_TS) ? 8 : 0;   /* u64 timestamp first */
+    unsigned long long t0 = 0;
+    if (n >= 16384u) {
+        input_events(a); /* final fragment decrypted, before the NAL scan */
+        t0 = mono_us();
+    }
     int rc = n < off ? -1 : av_push(id, p, n);
+    if (!rc && t0 && a->video_first && t0 >= a->video_first) {
+        a->big_push += mono_us() - t0;
+        a->big_span += t0 - a->video_first;
+        a->big_tls += a->tls_us;
+        a->big_bytes += n;
+        if (++a->big_count == 20) {
+            a->lg("VRX >=16KiB n=20 avg_bytes=%lu first_frag_to_dispatch_us=%lu tls_us=%lu push_us=%lu",
+                  a->big_bytes/20, (unsigned long)(a->big_span/20),
+                  (unsigned long)(a->big_tls/20), (unsigned long)(a->big_push/20));
+            a->big_count = a->big_bytes = 0;
+            a->big_push = a->big_span = a->big_tls = 0;
+        }
+    }
     if (rc == -2 || rc == -3) {
         /* Car 2026-12-16: one rejected 1.7 KB picture ended the whole session. Drop the
            message instead, ACK it (the phone sends nothing more without the credit) and,
@@ -548,9 +636,16 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
     /* Pacing (car 2026-12-13): the DSP decodes ~19-25 pictures/s, the phone sends 30. With
        max_unacked 1 the phone sends the next picture only after our ACK, and its encoder
        drops what it cannot send. So the ACK waits while the DSP has VACK_MAX or more
-       pictures queued (no queue, no lag), at most VACK_HOLD_MS (the phone must not time out). */
-    if (g_vack_pend || vack_busy() || vack_early(a)) { if (!g_vack_pend++) g_vack_since = mono_ms_core(); ++g_vack_held; }
-    else if (vack_send(a)) return -1;
+       pictures queued (no queue, no lag), at most VACK_HOLD_US (the phone must not time out). */
+    {
+        unsigned long long now = mono_us();
+        int busy = av_native_backlog() >= VACK_MAX;
+        if (busy) ++g_vack_busy;
+        if (g_vack_pend || busy || now < g_vack_due) {
+            if (!g_vack_pend++) g_vack_since = now;
+            ++g_vack_held;
+        } else if (vack_send(a)) return -1;
+    }
     /* v47 LIVE1: reader (cicaalive) attached late -> force a fresh IDR by
        toggling video focus native(2) -> projected(1). */
     if (av_native_want_idr()) video_idr_request(a, "late reader");
@@ -561,7 +656,7 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
 /* v49: send queued iDrive input as InputEventIndication (msg 0x8001, ch 1):
  * {1 timestamp_us, 4 KeyEvent{1 Key{1 keycode, 2 down, 3 meta, 4 longpress}},
  *  6 RelativeEvent{1 Rel{1 keycode, 2 delta}}}. Also projection re-request. */
-static void input_drain(aa_t *a)
+static void input_events(aa_t *a)
 {
     for (;;) {
         int kind, code, val; pb_t ev, outer, item; unsigned long long ts, queued;
@@ -601,15 +696,30 @@ static void input_drain(aa_t *a)
                 a->lg("V61 GPS -> phone #%u lat_e7=%d lon_e7=%d", gps_sent, lat_e7, lon_e7);
             continue;
         }
-        memset(&ev, 0, sizeof ev); memset(&outer, 0, sizeof outer); memset(&item, 0, sizeof item);
+        ev.n = outer.n = item.n = 0; /* pb_* appends only the encoded bytes */
         ts = mono_us();
         pb_var(&ev, (1UL << 3)); pb_var(&ev, (unsigned long)(ts & 0xffffffffUL));   /* 32-bit us, wraps after 71 min */
         pb_u(&item, 1, (unsigned long)code);
         if (kind == CICAA_IN_KEY) { pb_u(&item, 2, val ? 1 : 0); pb_u(&item, 3, 0); pb_u(&item, 4, 0); pb_msg(&outer, 1, &item); pb_msg(&ev, 4, &outer); }
         else { pb_s32(&item, 2, val); pb_msg(&outer, 1, &item); pb_msg(&ev, 6, &outer); }
         send_msg(a, CH_INPUT, 0, 0x8001, ev.b, ev.n);
-        a->lg("V49 input kind=%d code=%d val=%d queue_to_send_us=%lu", kind, code, val, (unsigned long)(mono_us() - queued));
+        /* Each logger call opens and closes a file. Sample bursts without
+         * losing the worst queue delay, or suppressing slow events. */
+        {
+            unsigned long delay = (unsigned long)(mono_us() - queued);
+            if (delay > a->input_max_us) a->input_max_us = delay;
+            ++a->input_count;
+            if (a->input_count == 1 || !(a->input_count % 32) || delay >= 40000) {
+                a->lg("V49 input kind=%d code=%d val=%d queue_to_send_us=%lu count=%lu max_us=%lu",
+                      kind, code, val, delay, a->input_count, a->input_max_us);
+                a->input_max_us = 0;
+            }
+        }
     }
+}
+static void input_drain(aa_t *a)
+{
+    input_events(a);
     mic_poll(a);
     vack_poll(a);
     {   /* IDR request of a (re)attached cicaalive: answered here, every <= 100 ms. 1.0 only
@@ -765,6 +875,7 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
     mbedtls_ssl_context ssl;
     unsigned char body[8];
     int stage = 0, rc, i, idle = 0;
+    unsigned long status_frame = 0;
     char e[100];
 
     memset(a, 0, sizeof *a);
@@ -865,22 +976,24 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
 
     /* Bound input and ACK polling latency independently of incoming video. */
     g_proj = 1; g_proj_req = 0;
-    g_vack_pend = 0; g_vack_last = 0; g_vack_gap = -1;
-    for (i = 0; idle < 12000; ++i) {
-        int r;
+    vack_init(a);
+    for (i = 0; idle < 60000; ++i) {
+        int r, wait_ms;
         if (av_failed()) { snprintf(summary,sn,"V13 video backend failure (see log)"); break; }
         unsigned long long tick = mono_us();
         input_drain(a);
         if (mono_us() - tick >= 150000ULL)
             lg("AA slow input/poll %lu ms", (unsigned long)((mono_us()-tick)/1000ULL));
+        wait_ms = vack_wait_ms();
         if (aa_audio[0].active) {
             unsigned long long start = mono_us();
             unsigned long elapsed;
-            r = read_msg(a, 5);
+            r = read_msg(a, wait_ms);
             elapsed = (unsigned long)(mono_us() - start);
             if (elapsed > music.max_read) music.max_read = elapsed;
-        } else r = read_msg(a, 5);
-        if (r == 0) { ++idle; continue; }
+        } else r = read_msg(a, wait_ms);
+        if (r == 2) { idle = 0; continue; }
+        if (r == 0) { idle += wait_ms; continue; }
         if (r < 0) {
             lg("AA session read rc=%d", r);
             g_aa_lost = 1;
@@ -902,8 +1015,9 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
         if (dispatch(a, &stage, summary, sn)) break;
         if (mono_us() - tick >= 150000ULL)
             lg("AA slow dispatch ch=%d %lu ms", a->msg_ch, (unsigned long)((mono_us()-tick)/1000ULL));
-        if (stage >= 7 && a->vframes % 60 == 0) {
+        if (stage >= 7 && a->vframes != status_frame && a->vframes % 60 == 0) {
             char m[96];
+            status_frame = a->vframes;
             snprintf(m, sizeof m, "AA: video %lu frames %lu KB", a->vframes, a->vbytes / 1024);
             st(m);
         }
