@@ -45,6 +45,25 @@ typedef struct {
 } aa_audio_state;
 static aa_audio_state aa_audio[3];
 
+#define MUSIC_WINDOW 4
+/* One aggregate per second of ch4 activity. Keep the previous arrival across
+ * reports so a stall spanning two windows is counted when PCM resumes. */
+static struct {
+    unsigned long long start, last;
+    unsigned long packets, pcm, video, max_gap, fast, slow, max_ack, max_read;
+} music;
+
+static void music_report(aa_t *a, unsigned long long now)
+{
+    unsigned long long last = music.last;
+    if (!music.packets) return;
+    a->lg("A4 span_ms=%lu n=%lu pcm=%lu gap_us=%lu lt10ms=%lu gt80ms=%lu ack_us=%lu read_us=%lu video=%lu",
+          (unsigned long)((now - music.start) / 1000), music.packets, music.pcm,
+          music.max_gap, music.fast, music.slow, music.max_ack, music.max_read, music.video);
+    memset(&music, 0, sizeof music);
+    music.start = now; music.last = last;
+}
+
 static void audio_close(void)
 {
     int i;
@@ -58,7 +77,7 @@ static void audio_close(void)
 }
 static void audio_reset(void)
 {
-    int i; memset(aa_audio,0,sizeof aa_audio);
+    int i; memset(&music,0,sizeof music); memset(aa_audio,0,sizeof aa_audio);
     for(i=0;i<3;++i) aa_audio[i].fd=-1;
 }
 /* Decode u32 fields, skip unknown protobuf fields, reject truncated/overflow data.
@@ -162,13 +181,14 @@ static int audio_dispatch(aa_t *a,int ch,int id,const unsigned char *b,size_t n)
     aa_audio_state *s=&aa_audio[ch-4];pb_t r;unsigned long cfg,session;int has;
     memset(&r,0,sizeof r);
     if(id==AV_SETUP_REQ) {
+        int window=ch==4 ? MUSIC_WINDOW : 1;
         int ok,rc=audio_uint(b,n,1,&cfg,&has);
         { char hx[64];size_t i,m=n<16?n:16;hx[0]=0;for(i=0;i<m;i++) sprintf(hx+i*3,"%02x ",b[i]);
           a->lg("V57 audio setup ch=%d raw len=%u: %s(parse rc=%d cfg=%lu has=%d opened=%d)",ch,(unsigned)n,hx,rc,cfg,has,s->opened); }
         ok=s->opened!=0;  /* v57: accept any config_index, answer config 0 */
         s->ready=ok;s->active=0;
-        pb_u(&r,1,ok?2:1);pb_u(&r,2,1);if(ok) pb_u(&r,3,0);
-        a->lg("AA audio setup ch=%d accepted=%d",ch,ok);
+        pb_u(&r,1,ok?2:1);pb_u(&r,2,window);if(ok) pb_u(&r,3,0);
+        a->lg("AA audio setup ch=%d accepted=%d max_unacked=%d",ch,ok,window);
         return send_msg(a,ch,0,AV_SETUP_RESP,r.b,r.n)!=0;
     }
     if(id==AV_START) {
@@ -177,12 +197,14 @@ static int audio_dispatch(aa_t *a,int ch,int id,const unsigned char *b,size_t n)
             a->lg("AA audio invalid start ch=%d",ch);return 1;
         }
         s->session=session;s->active=1;
+        if(ch==4) { memset(&music,0,sizeof music); music.start=mono_us(); }
 #ifndef CICAA_HOST_TEST
         if(g_aring){if(ch==4) g_aring->codec0=g_aac?2:1; g_aring->gen[ch-4]++;g_aring->active[ch-4]=1;}
 #endif
         a->lg("AA audio start ch=%d session=%lu",ch,session);return 0;
     }
     if(id==AV_STOP) {s->active=0;
+        if(ch==4) music_report(a,mono_us());
 #ifndef CICAA_HOST_TEST
         if(g_aring) g_aring->active[ch-4]=0;
 #endif
@@ -194,6 +216,16 @@ static int audio_dispatch(aa_t *a,int ch,int id,const unsigned char *b,size_t n)
             a->lg("AA audio malformed PCM ch=%d len=%u",ch,(unsigned)n);return 1;
         }
         count=n-off;
+        if(ch==4) {
+            unsigned long long now=mono_us();
+            if(music.packets || music.last) {
+                unsigned long gap=(unsigned long)(now-music.last);
+                if(gap>music.max_gap) music.max_gap=gap;
+                if(gap<10000) ++music.fast;
+                if(gap>80000) ++music.slow;
+            }
+            music.last=now; ++music.packets; music.pcm+=count;
+        }
 #ifdef CICAA_HOST_TEST
         if(count>AA_AUDIO_LIMIT-s->captured) count=AA_AUDIO_LIMIT-s->captured;
         while(done<count) {
@@ -216,6 +248,15 @@ static int audio_dispatch(aa_t *a,int ch,int id,const unsigned char *b,size_t n)
 #endif
         s->captured+=count;s->bytes+=(unsigned long)(n-off);s->frames++;
         pb_u(&r,1,s->session);pb_u(&r,2,1);
+        if(ch==4) {
+            unsigned long long start=mono_us(), end;
+            int rc=send_msg(a,ch,0,AV_ACK,r.b,r.n);
+            unsigned long elapsed;
+            end=mono_us(); elapsed=(unsigned long)(end-start);
+            if(elapsed>music.max_ack) music.max_ack=elapsed;
+            if(end-music.start>=1000000ULL || rc) music_report(a,end);
+            return rc!=0;
+        }
         return send_msg(a,ch,0,AV_ACK,r.b,r.n)!=0;
     }
     a->lg("AA audio unhandled ch=%d id=0x%x",ch,id);return 0;

@@ -401,6 +401,43 @@ static int cv_nc_chroma(const uint8_t *tc, const c64avc_mb_nb_t *na, const c64av
     return (a >= 0) ? a : ((bb >= 0) ? bb : 0);
 }
 
+/* Luma and chroma AC only. Decode the frequent empty and single +/-1
+ * blocks directly from the reservoir. No refill, lookahead or pointer
+ * change on a miss. The regular reader handles the padded stream tail.
+ * Rows nC=0..1, 2..3, 4..7. Values 1..4 skip an empty token,
+ * 5/7 and 9/11 are token + sign + total_zeros=0 (four bits). */
+#ifdef _TMS320C6X
+#pragma DATA_SECTION(cv_short, ".cavlc_const")
+#endif
+static const uint8_t cv_short[3][16] = {
+    {0,0,0,0,0,5,0,7,1,1,1,1,1,1,1,1},
+    {0,0,0,0,0,0,0,0,0,9,0,11,2,2,2,2},
+    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4}
+};
+
+#ifdef _TMS320C6X
+#pragma FUNC_ALWAYS_INLINE(cv_short_block)
+#endif
+static inline int cv_short_block(c64avc_cabac_t *c, int nc, int start, int16_t *dst)
+{
+    unsigned v;
+    int i;
+    if ((unsigned)nc >= 8u || c->bits_left < 4 || c->ptr > c->end || c->overflow)
+        return -1;
+    v = cv_short[(nc >= 2) + (nc >= 4)][c->low >> 28];
+    if (!v) return -1;
+    if (v <= 4) {
+        c->low <<= v;
+        c->bits_left -= (int)v;
+        return 0;
+    }
+    c->low <<= 4;
+    c->bits_left -= 4;
+    for (i = 0; i < 16; ++i) dst[i] = 0;
+    dst[start] = (v & 2u) ? -1 : 1;
+    return 1;
+}
+
 /* residual() for one MB, then the cbf / nz flags and the TotalCoeff store */
 static int cv_residual(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t *na, const c64avc_mb_nb_t *nb)
 {
@@ -425,12 +462,16 @@ static int cv_residual(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t 
         }
     }
     for (i = 0; i < 16; i++) {
-        const int r = cv_z2r[i];
+        int r, nc;
         if (!(mb->cbp_luma & (1u << (i >> 2)))) {
+            i |= 3; /* skip this entire uncoded 8x8 group */
             continue;
         }
-        n = is_i16 ? cv_block(c, cv_nc_luma(tc, na, nb, r), 15, 1, c64avc_zigzag_4x4, mb->coeff_y[r], 16)
-                   : cv_block(c, cv_nc_luma(tc, na, nb, r), 16, 0, c64avc_zigzag_4x4, mb->coeff_y[r], 16);
+        r = cv_z2r[i];
+        nc = cv_nc_luma(tc, na, nb, r);
+        n = cv_short_block(c, nc, is_i16, mb->coeff_y[r]);
+        if (n < 0)
+            n = cv_block(c, nc, 16 - is_i16, is_i16, c64avc_zigzag_4x4, mb->coeff_y[r], 16);
         if (n < 0) {
             return n;
         }
@@ -453,8 +494,11 @@ static int cv_residual(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_t 
     if (mb->cbp_chroma == 2) {
         for (p = 0; p < 2; p++) {
             for (i = 0; i < 4; i++) {
-                n = cv_block(c, cv_nc_chroma(tcc[p], na, nb, p, i), 15, 1, c64avc_zigzag_4x4,
-                             p ? mb->coeff_cr[i] : mb->coeff_cb[i], 16);
+                int nc = cv_nc_chroma(tcc[p], na, nb, p, i);
+                int16_t *dst = p ? mb->coeff_cr[i] : mb->coeff_cb[i];
+                n = cv_short_block(c, nc, 1, dst);
+                if (n < 0)
+                    n = cv_block(c, nc, 15, 1, c64avc_zigzag_4x4, dst, 16);
                 if (n < 0) {
                     return n;
                 }

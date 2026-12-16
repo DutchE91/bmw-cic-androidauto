@@ -163,15 +163,47 @@ static int cm_inflight(unsigned long sent)
     return (int)d;
 }
 
+/* Picture cadence at DSP handoff, before the plugin's vsync. Keep the
+ * last 25 timestamps across reports so boundary stalls are visible. */
+typedef struct {
+    uint64_t stamp[25], last, maxgap, worst25;
+    unsigned next, count, windows, slow, over40;
+} cm_cadence_t;
+
+static void cm_window_reset(cm_cadence_t *c)
+{
+    c->maxgap = c->worst25 = 0;
+    c->windows = c->slow = c->over40 = 0;
+}
+
+static void cm_picture(cm_cadence_t *c, uint64_t now)
+{
+    if (c->count) {
+        uint64_t gap = now - c->last;
+        if (gap > c->maxgap) c->maxgap = gap;
+        if (gap > 40000u) ++c->over40;
+    }
+    if (c->count == 25) {
+        uint64_t span = now - c->stamp[c->next];
+        if (span > c->worst25) c->worst25 = span;
+        if (span > 1000000u) ++c->slow;
+        ++c->windows;
+    } else ++c->count;
+    c->last = c->stamp[c->next] = now;
+    if (++c->next == 25) c->next = 0;
+}
+
 /* DSP status follower: clock snapshots, logs, the HD fallback. The flips are the plugin's. */
 static void *cm_thread(void *u)
 {
     volatile uint32_t *stv = (volatile uint32_t *)cm.si[3].vaddr;
     uint32_t last_seq = 0, have_pic = 0, samples = 0, hist[51] = {0};
     uint64_t report = 0, first_hd = 0;
+    cm_cadence_t cadence;
     uint32_t watch = 0;
     int waiting = 0;
     (void)u;
+    memset(&cadence, 0, sizeof cadence);
     while (!cm.quit) {
         static uint32_t cv[40];
         int b;
@@ -183,6 +215,7 @@ static void *cm_thread(void *u)
          * A repeated avcC in the same session must not reset it. */
         if (watch != cm.session) {
             watch = cm.session;
+            memset(&cadence, 0, sizeof cadence);
             first_hd = 0;
             waiting = cm.w == 1280u;
         }
@@ -208,6 +241,7 @@ static void *cm_thread(void *u)
             stv[2] = ++last_seq; stv[0] = 0x53524141u;
             if (!have_pic) { have_pic = 1; lg("CARMINE first picture from c64avc (buffer %d)", b); }
             cm.flips++;
+            cm_picture(&cadence, now_us());
         }
         if (now_us() - report >= 5000000u) {
             static uint32_t dec0, skip0; static unsigned long flips0;
@@ -225,6 +259,9 @@ static void *cm_thread(void *u)
                (unsigned)((cm.flips - flips0) * 10000000ull / win / 10u), (unsigned)((cm.flips - flips0) * 10000000ull / win % 10u),
                (unsigned)(dec - dec0), (unsigned)(skip - skip0), (unsigned)dec, (unsigned)skip, (unsigned)cpr.sent,
                5u * p50, 5u * p95, 5u * (mx + 1u), mx >= 50u ? "+" : "", cpr.stale, cpr.jumps);
+            lg("L1 cadence over40ms=%u maxgap_us=%u below25=%u/%u worst25_us=%u",
+               cadence.over40, (unsigned)cadence.maxgap, cadence.slow, cadence.windows, (unsigned)cadence.worst25);
+            cm_window_reset(&cadence);
             dec0 = dec; skip0 = skip; flips0 = cm.flips;
             samples = 0; memset(hist, 0, sizeof hist); report = now_us();
         }

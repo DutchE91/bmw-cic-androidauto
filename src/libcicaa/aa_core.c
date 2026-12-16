@@ -156,6 +156,7 @@ static int send_msg(aa_t *a, int ch, int ctrl, int msgid, const unsigned char *b
     }
 }
 
+static unsigned long long mono_us(void);
 #include "aa_audio.h"
 
 /* Read one complete message, decrypting per frame. 1 ok, 0 timeout, <0 err */
@@ -271,7 +272,6 @@ extern int cicaa_entropy(void *d, unsigned char *o, size_t n, size_t *olen);
  * kind 2 = relative (rotary, value = signed steps). */
 #include <pthread.h>
 static pthread_mutex_t g_inmu = PTHREAD_MUTEX_INITIALIZER;
-static unsigned long long mono_us(void);
 static struct { int kind, code, val; unsigned long long queued; } g_inq[32];
 static unsigned g_inw, g_inr;
 static volatile int g_proj = 1;        /* 1 projected (AA on screen), 0 native */
@@ -612,6 +612,8 @@ static int dispatch(aa_t *a, int *stage, char *summary, size_t sn)
     id = (a->msg[0] << 8) | a->msg[1];
     b = a->msg + 2; n = a->msgn - 2;
     memset(&r, 0, sizeof r);
+    if (aa_audio[0].active && ch == CH_VIDEO && (id == AV_MEDIA || id == AV_MEDIA_TS))
+        music.video += n;
     if (!((ch == CH_VIDEO || (ch >= 4 && ch <= 6)) &&
           (id == AV_MEDIA || id == AV_MEDIA_TS)))
         a->lg("AA rx ch=%d flags=0x%02x msg=0x%04x %s len=%u", ch, a->msg_flags, id,
@@ -842,7 +844,13 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
         int r;
         if (av_failed()) { snprintf(summary,sn,"V13 video backend failure (see log)"); break; }
         input_drain(a);
-        r = read_msg(a, 5);
+        if (aa_audio[0].active) {
+            unsigned long long start = mono_us();
+            unsigned long elapsed;
+            r = read_msg(a, 5);
+            elapsed = (unsigned long)(mono_us() - start);
+            if (elapsed > music.max_read) music.max_read = elapsed;
+        } else r = read_msg(a, 5);
         if (r == 0) { ++idle; continue; }
         if (r < 0) {
             lg("AA session read rc=%d", r);
@@ -874,6 +882,7 @@ out:
         lg("AA rx interleaved=%u pending=%u", a->interleaved, a->pending);
         for (ch = 0; ch < 256; ch++) free(a->frag[ch].data);
     }
+    if (aa_audio[0].active) music_report(a, mono_us());
     mic_session_end();
     audio_close();
     av_close();
