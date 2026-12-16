@@ -160,8 +160,14 @@ if [ -f "$CPLD/dspload" ] && cp "$CPLD/dspload" "$CV" && chmod 755 "$CV"; then
  HDREADY=0
  if "$CV" image 2363004; then
   SB="$CPLD/h264blob_2363004.bin"; DSPMODEL=C1A; DSPSIZE=2363004
- elif "$CV" image 2356132; then
+ elif "$CV" image 2356132-20100420; then   # dspload's name for the C13 image
   SB="$CPLD/h264blob.bin"; DSPMODEL=C13; DSPSIZE=2356132
+ elif "$CV" image 2362340; then            # CIC 1023C (CarPlay port, untested with AA)
+  SB="$CPLD/h264blob_2362340.bin"; DSPMODEL=2362340; DSPSIZE=2362340
+ elif "$CV" image 2362232; then            # CIC 1023B
+  SB="$CPLD/h264blob_2362232.bin"; DSPMODEL=2362232; DSPSIZE=2362232
+ elif "$CV" image 2026684; then            # CIC 0947B (2009)
+  SB="$CPLD/h264blob_2026684.bin"; DSPMODEL=2026684; DSPSIZE=2026684
  else
   echo DSP_PATCH_FAILED_UNKNOWN_DSP_IMAGE; prog "ERR UNKNOWN DSP IMAGE"; flush; exit 83
  fi

@@ -64,12 +64,32 @@ static const struct Word kC13[] = {
     { 0x095db8L, 0x00140274u, 0x00000000u },   /* p-bit 0 here */
     { 0x09b67cL, 0x0228a358u, 0x0204a358u },
 };
+/* CarPlay port images (bmw-cic-mmi cpl dspload rows): their own patch already raises width (1280) and the SPS limit
+ * and removes the late-frame drop, so these words are checked as done; the log-level word is not known for them. */
+static const struct Word k2362340[] = {
+    { 0x094518L, 0x02016829u, 0x02019029u },
+    { 0x1dda64L, 0x02801728u, 0x028019a8u },
+    { 0x09ba68L, 0x000c0275u, 0x00000001u },
+};
+static const struct Word k2362232[] = {
+    { 0x094498L, 0x02016829u, 0x02019029u },
+    { 0x1dd9f8L, 0x02801728u, 0x028019a8u },
+    { 0x09b9a8L, 0x000c0275u, 0x00000001u },
+};
+static const struct Word k2026684[] = {
+    { 0x065874L, 0x02016829u, 0x02019029u },
+    { 0x18dd9cL, 0x02801728u, 0x028019a8u },
+    { 0x05d0b8L, 0x00140274u, 0x00000000u },
+};
 #define N(a) ((int)(sizeof a / sizeof a[0]))
 /* log_fn: the image's debug print, log(level, fmt, ...) as CreateDecoder uses it (C1A
  * 0x81f139ac..); 0 = not known (the DSP block then prints nothing) */
 static const struct { const char *name; long size; const struct Word *w; int n; long proc_off; unsigned proc_old, log_fn; } kImage[] = {
     { "C1A", 2363004L, kC1A, N(kC1A), 0x136310L, 0x8197d760u, 0x81f97f80u },
     { "C13", 2356132L, kC13, N(kC13), 0x134ed0L, 0x8197cfe0u, 0 },
+    { "2362340", 2362340L, k2362340, N(k2362340), 0, 0, 0 },   /* CIC 1023C, DSP 4.01 (untested) */
+    { "2362232", 2362232L, k2362232, N(k2362232), 0, 0, 0 },   /* CIC 1023B, DSP 3.92 (untested) */
+    { "2026684", 2026684L, k2026684, N(k2026684), 0, 0, 0 },   /* CIC 0947B, DSP of Sep 4 2009 (untested) */
 };
 
 static int dsp_reboot(void)

@@ -189,6 +189,16 @@ def build_dspload(t, b):
     return out
 
 
+def build_cpldspload(t, b):
+    o = b / 'cpldspload.o'
+    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-std=c99', '-D_QNX_SOURCE', '-Os', '-Wall',
+                              '-I' + str(SRC / 'common'), '-c', SRC / 'cpldspload/dspload.c', '-o', o])
+    out = b / 'cpldspload'
+    t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', o, '-o', out])
+    t.run('ntosh-strip', [out])
+    return out
+
+
 def build_aapsplash(t, b):
     """Installer progress screen; links against the car's libgf.so.1 (stub here)."""
     stubs = b / 'stubs'
@@ -341,9 +351,12 @@ def main():
     # port's dspload (third_party/cpl/dspload) at install time.
     (pay / 'cpldsp').mkdir()
     if HD:
-        (pay / 'cpldsp' / 'hd.on').write_bytes(b'2363004 2356132\n')
-    shutil.copyfile(ROOT / 'third_party' / 'cpl' / 'dspload', pay / 'cpldsp' / 'dspload')
-    for img, name in (('2356132', 'h264blob.bin'), ('2363004', 'h264blob_2363004.bin')):
+        (pay / 'cpldsp' / 'hd.on').write_bytes(b'2363004 2356132 2362340 2362232 2026684\n')
+    # The port's dspload, from its source (src/cpldspload, bmw-cic-mmi 2026.12.15, blob path ours): 5 DSP images.
+    shutil.copyfile(build_cpldspload(t, b), pay / 'cpldsp' / 'dspload')
+    for img, name in (('2356132', 'h264blob.bin'), ('2363004', 'h264blob_2363004.bin'),
+                      ('2362340', 'h264blob_2362340.bin'), ('2362232', 'h264blob_2362232.bin'),
+                      ('2026684', 'h264blob_2026684.bin')):
         data, info = c64avc_blob(b, img)
         (pay / 'cpldsp' / name).write_bytes(data)
         print(f'  cpldsp/{name:22s} {info}')
