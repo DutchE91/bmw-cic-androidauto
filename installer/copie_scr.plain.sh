@@ -82,14 +82,14 @@ elif [ ! -f "$DIR/hu.crt" ]; then
  echo "WARNING no AAHU.CRT/AAHU.KEY on the stick and none installed: Android Auto will not connect"
 fi
 # Optional settings from the stick root (geom.txt, keymap.txt, vlead_ms.txt,
-# video.txt, driver.txt, gps.txt, any letter case).
+# video.txt, driver.txt, gps.txt, dra300_ms.txt, maxfps.txt (video ACK pacing, 5..60, 0 off), any letter case).
 # File on the stick -> installed; not on the stick (or first word "default") -> the
 # copy on the CIC is removed and the built-in default applies.
 # geom.txt overrides the built-in geometry (Zoom Mode button) when present.
 # Settings are read at each AA start: they never trigger a reboot.
 # voice_out.txt is obsolete (voice route fixed in the code: FABNavi + 0x58, mic 0x2E).
 [ -f "$DIR/voice_out.txt" ] && { rm -f "$DIR/voice_out.txt"; echo "SETTING_REMOVED voice_out.txt (obsolete)"; }
-for N in geom keymap vlead_ms video driver gps fullscreen dra300_ms; do
+for N in geom keymap vlead_ms video driver gps fullscreen dra300_ms maxfps; do
  typeset -u U=$N
  F=
  for S in "$USB/$N.txt" "$USB/$N.TXT" "$USB/$U.TXT"; do
