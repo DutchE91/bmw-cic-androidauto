@@ -455,7 +455,8 @@ static long g_vack_last; static int g_vack_gap = -1;
 static int vack_gap(aa_t *a)
 {
     if (g_vack_gap < 0) {
-        int fps = 0; /* 30 fps negotiated, use backpressure without a second timer */
+        int fps = 25; /* car 2026-12-16: the DSP output tops out at ~25 fps; at 30 the phone dropped
+                         frames unevenly (map judder). A fixed 25 fps cadence. maxfps.txt: 0 = off */
         FILE *f = fopen(VACK_MAXFPS_FILE, "r");
         if (f) { int v; if (fscanf(f, "%d", &v) == 1 && (v == 0 || (v >= 5 && v <= 60))) fps = v; fclose(f); }
         g_vack_gap = fps ? 1000 / fps : 0;
