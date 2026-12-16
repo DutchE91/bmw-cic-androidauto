@@ -779,6 +779,11 @@ static void menu_restore() {
 static int g_parked = 0;
 static volatile int g_park_drop = 0;     /* display being stopped while hidden: forget, never re-show */
 static void tui_keys_release(const char* why);
+/* As the CarPlay port's camera guard (cpl_hmi.cpp cam_tick / cam_page_event): the application in front before the
+ * view is remembered; the view counts as gone after 2 ticks without it; if another application is in front after
+ * it (the user switched away during the view) AA is left; else AA comes back and its page is opened again (some
+ * builds land on another page after reverse), with L1 taken back. */
+static int g_cam_app = -1, g_cam_off = 0;
 static void cam_tick() {
     long now = mono_ms();
     static int last_v = -1;
@@ -786,26 +791,37 @@ static void cam_tick() {
     int app = cam_app();
     int view = (app >= 11 && app <= 13) || aal1_state() == 3;   /* PDC / camera app, or L1 blocked by cid 28 */
     if (view != last_v) { last_v = view; alog_val("camera guard: view on screen", view); alog_val("  active application", app); }
-    if (view && !g_cam_view) {
-        g_cam_view = 1; g_cam_gone_ms = 0;
-        if (g_focus_left && !g_live_user && g_aa_polling && now - g_focus_left_ms < 3000) {
-            g_cam_took_aa = 1; alog("camera guard: focus loss was the camera's, AA back after it");
-        }
-        { int f = open(AAP_CAM_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }
-        tui_keys_release("camera view");
-        menu_restore();                  /* L1 back, HmiMain's own list (cid 28 kept) */
-    } else if (view) {
-        aal1_handback("camera");          /* also if our list came up while the view was not known yet */
-    } else if (g_cam_view) {
-        g_cam_view = 0; g_cam_gone_ms = now;
-        unlink(AAP_CAM_FLAG);
-        alog("camera guard: view gone");
-        if (g_cam_took_aa) {
-            g_cam_took_aa = 0;
-            if (g_focus_left && !g_live_user && g_aa_polling) { g_focus_left = 0; g_live_user = 1; alog("camera guard: resume AA display"); }
-        }
-        if (g_l1_shown && !g_parked) menu_hide_for_video();   /* L1 again: our list once a picture is on it */
+    if (view) {
+        g_cam_off = 0;
+        if (!g_cam_view) {
+            g_cam_view = 1; g_cam_gone_ms = 0;
+            if (g_focus_left && !g_live_user && g_aa_polling && now - g_focus_left_ms < 3000) {
+                g_cam_took_aa = 1; alog("camera guard: focus loss was the camera's, AA back after it");
+            } else if (g_live_disp && g_live_user) g_cam_took_aa = 1;
+            { int f = open(AAP_CAM_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }
+            tui_keys_release("camera view");
+            menu_restore();              /* L1 back, HmiMain's own list (cid 28 kept) */
+        } else aal1_handback("camera");  /* also if our list came up while the view was not known yet */
+        return;
     }
+    if (!g_cam_view) { g_cam_app = app; return; }
+    if (g_cam_took_aa && g_cam_app >= 0 && app >= 0 && app != g_cam_app) {
+        g_cam_took_aa = 0;
+        alog_val("camera guard: another application after the view -> AA stays hidden, app", app);
+    }
+    if (++g_cam_off < 2) return;
+    g_cam_view = 0; g_cam_gone_ms = now; g_cam_off = 0;
+    unlink(AAP_CAM_FLAG);
+    alog("camera guard: view gone");
+    if (g_cam_took_aa) {
+        g_cam_took_aa = 0;
+        if (g_focus_left && !g_live_user && g_aa_polling) { g_focus_left = 0; g_live_user = 1; alog("camera guard: resume AA display"); }
+        else if (g_live_disp && g_live_user && !g_parked && g_app) {
+            alog("camera guard: AA page opened again after the view");
+            g_app->triggerEvent(EVENT_OPEN_AA);
+        }
+    }
+    if (g_l1_shown && !g_parked) menu_hide_for_video();   /* L1 again: our list once a picture is on it */
     /* g_cam_resume: aa_poll_thread starts the display again once the close has finished */
 }
 /* Geometry hold + fade-in (HMI thread, every auto_tick ~250 ms while the layer is on).
