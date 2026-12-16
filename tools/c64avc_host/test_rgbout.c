@@ -205,7 +205,7 @@ int main(void)
     host[H_FLAGS] = RGBOUT_HF_NO_EARLY;
     memset(y, 220, sizeof(y));
     picture_test(22, 0);
-    assert(payload == RGBOUT_STAGE_FRAME && segments == 30);
+    assert(payload == RGBOUT_STAGE_FRAME && segments == (RGBOUT_STAGE_FRAME + RGBOUT_CHUNK_BYTES - 1u) / RGBOUT_CHUNK_BYTES);
     /* Chroma-only deltas, odd lines, sparse changes and the last pixel. */
     for (i = 23; i < 123; i++) {
         unsigned j;

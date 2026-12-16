@@ -100,7 +100,9 @@ static uint32_t cpr_session(unsigned char *sei, uint32_t room, const uint8_t *av
     h[0] = CPR_HOST_MAGIC; h[1] = CPR_VERSION; h[2] = cpr.cfg_seq;
     h[4] = CPR_FMT_UYVY; h[5] = CM_W; h[6] = CM_H; h[7] = cm.stride;
     h[8] = b[0]; h[9] = b[1]; h[14] = b[2];
-    h[10] = 0; h[11] = cpr.session; h[12] = 0; h[13] = 0;
+    h[10] = 0; h[11] = cpr.session; h[12] = 0;
+    /* segt.on: the DSP's PCI segment-size / host-RAM rate tests (rgb: segt lines, PCIM_SEG_TIMING builds) */
+    h[13] = access("/mnt/hbdebug/aap/segt.on", F_OK) == 0 ? 0x400u : 0u;
     /* clock control (+0x080, src/c64avc/shim/clkpub.h): the DSP publishes its A/V clock at +0x0a0 every 20 ms */
     h[0x80 / 4 + 3] = 0;
     for (i = 0xa0 / 4; i < 0xe0 / 4; i++) h[i] = 0;
