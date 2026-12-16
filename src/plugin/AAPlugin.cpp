@@ -344,6 +344,11 @@ static void key_sample(int focus, const KeyMap* map) {
     }
     key_dispatch(focus, values, valid);
 }
+/* Car 2026-12-16: reverse gear sends the focus loss ~1.3 s before the camera view is seen, so
+ * AA was hidden as if the user had left it and stayed hidden after the camera. A focus loss
+ * followed by the camera view within 3 s counts as the camera's: AA comes back after it. */
+static volatile long g_focus_left_ms = 0;
+static volatile int g_cam_took_aa = 0;
 static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
     if (!focus) {
         /* First key on the (empty) AA page after a focus loss: bring the picture back
@@ -363,7 +368,7 @@ static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
            focus event (old "fast switch at once", 2026-12-13) ran within OPTION's setActiveApp and the HMI's
            show list was refused (rc 4): black screen (car 2026-12-15). */
         if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) {
-            g_live_user = 0; g_focus_left = 1; g_park_want = 1;
+            g_live_user = 0; g_focus_left = 1; g_park_want = 1; g_focus_left_ms = mono_ms();
             alog("focus lost -> AA hidden at the next tick");
         }
         return;
@@ -783,6 +788,9 @@ static void cam_tick() {
     if (view != last_v) { last_v = view; alog_val("camera guard: view on screen", view); alog_val("  active application", app); }
     if (view && !g_cam_view) {
         g_cam_view = 1; g_cam_gone_ms = 0;
+        if (g_focus_left && !g_live_user && g_aa_polling && now - g_focus_left_ms < 3000) {
+            g_cam_took_aa = 1; alog("camera guard: focus loss was the camera's, AA back after it");
+        }
         { int f = open(AAP_CAM_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); }
         tui_keys_release("camera view");
         menu_restore();                  /* L1 back, HmiMain's own list (cid 28 kept) */
@@ -792,6 +800,10 @@ static void cam_tick() {
         g_cam_view = 0; g_cam_gone_ms = now;
         unlink(AAP_CAM_FLAG);
         alog("camera guard: view gone");
+        if (g_cam_took_aa) {
+            g_cam_took_aa = 0;
+            if (g_focus_left && !g_live_user && g_aa_polling) { g_focus_left = 0; g_live_user = 1; alog("camera guard: resume AA display"); }
+        }
         if (g_l1_shown && !g_parked) menu_hide_for_video();   /* L1 again: our list once a picture is on it */
     }
     /* g_cam_resume: aa_poll_thread starts the display again once the close has finished */

@@ -641,7 +641,18 @@ out:
 }
 
 /* ======================= AUX-in source name ======================= */
-#define PROC_NAME   "CicHighEceUsaSecond"
+/* Issue 44: the audio manager is CicHighEceUsaSecond on ECE/USA units and CicHighAsnSecond
+ * on Japan/Asia units. Any executable named CicHigh*Second is taken. */
+#define PROC_NAME   "CicHigh*Second"
+#define PROC_HEAD   "CicHigh"
+#define PROC_TAIL   "Second"
+static int proc_match(const char *path)
+{
+    const char *b = strrchr(path, '/');
+    size_t k, h = sizeof PROC_HEAD - 1, t = sizeof PROC_TAIL - 1;
+    b = b ? b + 1 : path; k = strlen(b);
+    return k > h + t && !strncmp(b, PROC_HEAD, h) && !strcmp(b + k - t, PROC_TAIL);
+}
 #define STATE_FILE  "/dev/shmem/aap.aux"
 #define FIND_FILE   "/dev/shmem/aap.auxfind"   /* "aux find" cache: AUX1 bodies, not renamed */
 #define MAX_BODIES  4
@@ -662,13 +673,11 @@ static int find_pid(void)
     DIR *d = opendir("/proc");
     struct dirent *e;
     int pid = 0, n = 0, seen = 0, opened = 0, asked = 0;
-    size_t l = sizeof PROC_NAME - 1;
     if (!d) { lg("opendir /proc failed errno=%d", errno); return 0; }
     while ((e = readdir(d)) != 0) {
         char path[64];
         union { procfs_debuginfo info; char bytes[512]; } dbg;
         int fd, p = atoi(e->d_name);
-        size_t k;
         const char *x;
         if (p <= 1) continue;
         seen++;
@@ -680,8 +689,8 @@ static int find_pid(void)
         if (devctl(fd, DCMD_PROC_MAPDEBUG_BASE, &dbg, sizeof dbg, 0) == EOK) {
             asked++;
             dbg.bytes[sizeof dbg.bytes - 1] = 0;
-            x = dbg.info.path; k = strlen(x);
-            if (k >= l && !strcmp(x + k - l, PROC_NAME) && (k == l || x[k - l - 1] == '/')) {
+            x = dbg.info.path;
+            if (proc_match(x)) {
                 pid = p; n++;
                 lg("process %s: pid %d path %s", PROC_NAME, p, x);
             }

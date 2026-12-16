@@ -21,6 +21,10 @@ extern "C" {
 #define C64AVC_ERR_NO_PPS       (-6)
 #define C64AVC_ERR_NO_REF       (-7)
 #define C64AVC_ERR_CORRUPT      (-8)
+/* c64avc_parse_slice_header only: the slice starts below the decoded rows (skip it) */
+#define C64AVC_SLICE_BELOW      1
+/* DSP build: rows of macroblocks decoded of a 1280-wide picture (AA HD UI = top 480 lines) */
+#define C64AVC_TOP_MB_ROWS      30u
 
 /* Frame types (matches XDM IVIDEO_FrameType / avcd) */
 #define C64AVC_PIC_I            0

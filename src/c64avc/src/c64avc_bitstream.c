@@ -533,6 +533,14 @@ int c64avc_parse_sps(c64avc_dec_t *dec, const uint8_t *rbsp, uint32_t rbsp_len)
     if (mb_w == 0u || mb_h == 0u || mb_w > C64AVC_MAX_MB_W || mb_h > C64AVC_MAX_MB_H)
         return C64AVC_ERR_UNSUPPORTED;
     tmp.mb_w = (uint16_t)mb_w;
+#if defined(_TMS320C6X) && !defined(C64AVC_FULL_HEIGHT)
+    /* AA HD: the phone draws its UI in the top 1280x480 of a 1280x720 picture and leaves the
+       bottom 240 lines black (margins), and the screen shows only those 480 lines. Decode the
+       top 30 MB rows only: the picture is handled as 1280x480 everywhere (DPB, deblocking,
+       padding, MC clamp, output); macroblocks below are never parsed. */
+    if (mb_w == 80u && mb_h > C64AVC_TOP_MB_ROWS)
+        mb_h = C64AVC_TOP_MB_ROWS;
+#endif
     tmp.mb_h = (uint16_t)mb_h;
 
     tmp.frame_mbs_only = (uint8_t)bs_read1(&bs);
@@ -758,8 +766,13 @@ int c64avc_parse_slice_header(c64avc_dec_t *dec, const uint8_t *rbsp, uint32_t r
         return C64AVC_ERR_NO_SPS;
     sps = &dec->sps[pps->sps_id];
 
-    if (first_mb >= (uint32_t)sps->mb_w * (uint32_t)sps->mb_h)
+    if (first_mb >= (uint32_t)sps->mb_w * (uint32_t)sps->mb_h) {
+#if defined(_TMS320C6X) && !defined(C64AVC_FULL_HEIGHT)
+        if (sps->mb_w == 80u && sps->mb_h == C64AVC_TOP_MB_ROWS)
+            return C64AVC_SLICE_BELOW;      /* a slice of the bottom rows not decoded */
+#endif
         return C64AVC_ERR_BITSTREAM;
+    }
     sh->first_mb_in_slice = (uint16_t)first_mb;
     sh->pps_id            = (uint8_t)pps_id;
 

@@ -1447,6 +1447,8 @@ int c64avc_decode_nal(c64avc_dec_t *dec, const uint8_t *nal, uint32_t nal_len,
 
         memset(&sh, 0, sizeof(sh));
         rc = c64avc_parse_slice_header(dec, bs.buf, bs.len, nal_type, nal_ref_idc, &sh);
+        if (rc == C64AVC_SLICE_BELOW)
+            return C64AVC_OK;
         if (rc < 0) {
             dec->errors++;
             return rc;
