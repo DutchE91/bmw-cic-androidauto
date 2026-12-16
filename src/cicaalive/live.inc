@@ -334,8 +334,30 @@ static void perf_log(void)
 }
 
 /* one DSP session with format g_fmt. 0 normal end, 1 error, 2 audio format refused (try next) */
+/* A torn clock sample must not let one host PTS jump seconds into
+   the future. Keep the last coherent DSP time within this session. */
+typedef struct { uint32_t session, ref; unsigned valid, fallback; } pts_limit;
+static uint32_t limit_video_pts(pts_limit *lim, uint32_t pts, uint32_t lead)
+{
+    uint32_t v[40], ceiling;
+    if (lim->session != cpr.session) {
+        lim->session = cpr.session;
+        lim->valid = 0;
+    }
+    if (cpr_clock(v) == 0 && v[33] != 0xffffffffu) {
+        lim->ref = (uint32_t)((uint64_t)v[33] * 1000u / 45u);
+        lim->valid = 1;
+    } else if (lim->valid) lim->fallback++;
+    else return pts;
+    ceiling = lim->ref + lead;
+    if ((int32_t)(pts - ceiling) <= 0) return pts;
+    g_pts_clamped++;
+    return ceiling;
+}
+
 static int live_once(ring_hdr *r, uint32_t vlead)
 {
+    pts_limit limit = {0};
     uint32_t cfg_gen = 0, last_cfg_n = 0; uint8_t last_cfg[RING_CFGMAX]; int have_hdr = 0, waiting_idr = 1, rc = 0, prefilled = 0, dbg_low = 0, fc_skip = 0, vid_only = 0, cpr_prefix = 0;
     uint64_t alead = 300000u, last_idr_req = 0, last_stat = 0; unsigned long frames = 0, bytes = 0, skipped = 0;
     unsigned char *rbuf = (unsigned char *)(r + 1);
@@ -408,7 +430,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                g_ar ? (unsigned)g_ar->active[0] : 0, g_ar ? (unsigned)g_ar->active[1] : 0, g_ar ? (unsigned)g_ar->active[2] : 0,
                g_ar ? (unsigned)g_ar->codec0 : 0, g_aac_real, g_aac_sil, g_aac_skip);
             perf_log();
-            lg("PTS pulled back to the DSP clock: %lu pictures", g_pts_clamped);
+            lg("PTS pulled back to the DSP clock: %lu pictures fallback=%u", g_pts_clamped, limit.fallback);
         }
         {   /* pacing for libcicaa's video ACKs: records taken off the ring minus pictures
                still queued in the DSP (libavc route); without a DSP count, records taken */
@@ -448,15 +470,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
         if (!have_hdr || (waiting_idr && !h.idr)) skipped++;
         else {
             uint32_t pts = (g_clk && h.pts_us > g_clk_us) ? (uint32_t)(h.pts_us - g_clk_us) + vlead : 0;
-            {   /* Car 2026-12-15: the DSP clock runs 3-10 % slow and rebases every ~200 ms, so host-time PTS drift
-                   ahead of it and the DSP holds every picture longer (lag after a few seconds). A picture is never
-                   due later than the DSP clock now + lead. */
-                volatile uint32_t *k = cpr.mbx ? cpr.mbx + 0xa0 / 4 : 0;
-                if (k && k[0] == 0x44435043u && k[14] == cpr.session && k[5] != 0xffffffffu && !(k[1] & 1u)) {
-                    uint32_t dnow = (uint32_t)((uint64_t)k[5] * 1000u / 45u) + vlead;
-                    if ((int32_t)(pts - dnow) > 0) { pts = dnow; g_pts_clamped++; }
-                }
-            }
+            pts = limit_video_pts(&limit, pts, vlead);
             if (frames == 0) { if (prop(121, 3, 0) || prop(9, 0, 0x8fa5) || prop(14, 0, 0)) { rc = 1; break; } }
             else if (g_vmode == 1 && g_clk) { if (prop(121, 3, 0)) { rc = 1; break; } }          /* free-run: no PTS */
             else if (prop(121, 3, 0) || prop(14, 0, g_vmode == 2 && g_clk ? 0xffffffffu : pts)) { rc = 1; break; }

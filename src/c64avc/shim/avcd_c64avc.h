@@ -29,7 +29,8 @@ void avcd_c64avc_set_scratch(avcd_t *d, void *l2_scratch, uint32_t l2_scratch_by
  * of the callee's QDMA transfers may be outstanding at return (the decoder queues its own next). */
 typedef void (*avcd_c64avc_row_fn)(void *user, uint32_t serial, uint32_t y_start, uint32_t width,
                                    const uint8_t *y_top, const uint8_t *uv_top, uint32_t n_top,
-                                   const uint8_t *y_cur, const uint8_t *uv_cur, uint32_t n_cur, uint32_t stride);
+                                   const uint8_t *y_cur, const uint8_t *uv_cur, uint32_t n_cur, uint32_t stride,
+                                   uint32_t row_ref);
 /* fn = 0: none (the default) */
 void avcd_c64avc_set_row_fn(avcd_t *d, avcd_c64avc_row_fn fn, void *user);
 

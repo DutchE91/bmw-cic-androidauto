@@ -597,7 +597,7 @@ static struct {
     uint32_t w_hold_max, w_yield, w_copy;   /* the SHIM_LOG_EVERY window */
     uint32_t n_rows;            /* row hook calls */
 #if SHIM_RGBOUT && RGBOUT_EARLY
-    int early;                  /* the running decode call may write finished rows early (rgbout.h) */
+    int early, early_planes;    /* only large calls may reread the DPB */
 #endif
 } PY;
 
@@ -669,11 +669,14 @@ static void early_rows(shim_inst_t *s)
 {
     avcd_early_t e;
     uint32_t t0;
-    int r;
+    int r, rows;
     if (!PY.early)
         return;
     t0 = HTIME();
-    r = avcd_early(&s->dec, &e);
+    rows = rgbout_rows_active();
+    if (!rows && !PY.early_planes)
+        return;
+    r = avcd_early(&s->dec, &e, !rows);
     if (r)
         rgbout_early_rows(r > 0 ? &e : 0, (uint8_t *)s->mem[MT_L2].base + L2_CODE_SPAN, RGBOUT_IO_BYTES,
                           (uint8_t *)s->mem[MT_L2].base, L2_CODE_SPAN);
@@ -782,11 +785,12 @@ static void dk_log(void)
  * rgbout.h rgbout_rows). The strips use the decoder's own L2 that is dead at this point, nothing of the L2 code. */
 static void row_fn(void *user, uint32_t serial, uint32_t y_start, uint32_t width, const uint8_t *y_top,
                    const uint8_t *uv_top, uint32_t n_top, const uint8_t *y_cur, const uint8_t *uv_cur, uint32_t n_cur,
-                   uint32_t stride)
+                   uint32_t stride, uint32_t row_ref)
 {
     shim_inst_t *s = (shim_inst_t *)user;
     rgbout_rows_t a;
     a.serial = serial;
+    a.row_ref = row_ref;
     a.y_start = y_start;
     a.width = width;
     a.n_top = n_top;
@@ -835,7 +839,8 @@ static void dec_call(shim_inst_t *s, const uint8_t *buf, uint32_t len, uint32_t 
 #endif
 #if SHIM_RGBOUT
 #if RGBOUT_EARLY
-    PY.early = len >= EARLY_MIN && s->rgb_m && !s->dec.display_order && !s->flushing;
+    PY.early_planes = len >= EARLY_MIN;
+    PY.early = s->rgb_m && !s->dec.display_order && !s->flushing;
     rgbout_early_begin(PY.early, s->rgb_m);
 #endif
 #endif

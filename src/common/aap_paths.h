@@ -6,7 +6,7 @@
 #define AAP_PATHS_H
 #define AAP_VERSION   "1.1.2"
 #define AAP_DIR       "/mnt/hbdebug/aap"            /* HDD: binaries + certificate (installer) */
-#define AAP_HD_ON   AAP_DIR "/hd.on" /* installed only with the 2363004 HD decoder */
+#define AAP_HD_ON   AAP_DIR "/hd.on" /* installed after a verified C1A or C13 HD patch */
 #define AAP_SD_ONLY "/dev/shmem/aap.sd-only" /* retry SD on next connection until reboot */
 #define AAP_LOGS_ON   AAP_DIR "/logs.on"            /* exists = logging enabled */
 #define AAP_LOGDIR    AAP_DIR "/logs"               /* log files (only when enabled) */

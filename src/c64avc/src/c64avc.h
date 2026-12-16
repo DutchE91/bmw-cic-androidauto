@@ -136,6 +136,9 @@ uint8_t *c64avc_row_scratch(c64avc_dec_t *dec, uint32_t which, uint32_t *bytes);
  * completed. A picture that fails part-way is dropped (no frame, no concealment): its number is never output.
  * Not reset by c64avc_reset(). */
 uint32_t c64avc_pic_serial(const c64avc_dec_t *dec);
+/* During row_cb only: DPB slot + 1 if all finalized samples copy that
+ * reference at identical coordinates. Zero means no such guarantee. */
+uint32_t c64avc_row_ref(const c64avc_dec_t *dec);
 
 /* Changed-MB-row map for dirty-row output (e.g. rgbout): marks rows[mb_y] = 1 for rows that may differ
  * from prev_slot. Call c64avc_take_chg_full() after a picture completes to check if the whole frame is dirty. */

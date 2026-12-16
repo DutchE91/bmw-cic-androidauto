@@ -74,7 +74,7 @@ typedef struct avcd_early {
     uint32_t y_strd, uv_strd, wd, ht;
     uint32_t mb_rows;
 } avcd_early_t;
-int avcd_early(avcd_t *d, avcd_early_t *e);
+int avcd_early(avcd_t *d, avcd_early_t *e, int read_planes);
 /* MBs the changed-rows hook has seen of the picture just decoded = the picture's MBs (before avcd_chg_take) */
 int avcd_early_complete(avcd_t *d);
 

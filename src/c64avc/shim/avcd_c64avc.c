@@ -81,7 +81,8 @@ static void row_trampoline(void *user, uint32_t y_start, uint32_t width, const u
          * converts it whole). c64avc_get_early refuses exactly that case (and right / bottom crops only cut rows and
          * columns at the end, which rgbout leaves out). */
         serial = c64avc_get_early(ctx->dec, NULL, NULL, NULL, NULL, NULL, NULL, NULL) ? c64avc_pic_serial(ctx->dec) : 0u;
-        ctx->row_fn(ctx->row_user, serial, y_start, width, y_top, uv_top, n_top, y_cur, uv_cur, n_cur, stride);
+        ctx->row_fn(ctx->row_user, serial, y_start, width, y_top, uv_top, n_top, y_cur, uv_cur, n_cur, stride,
+                    c64avc_row_ref(ctx->dec));
     }
 }
 
@@ -489,7 +490,7 @@ void avcd_chg_forget(avcd_t *d)
 }
 
 #if defined(RGBOUT_EARLY) && RGBOUT_EARLY
-int avcd_early(avcd_t *d, avcd_early_t *e)
+int avcd_early(avcd_t *d, avcd_early_t *e, int read_planes)
 {
     avcd_c64_ctx_t *ctx;
     uint32_t mb_done = 0u;
@@ -501,13 +502,14 @@ int avcd_early(avcd_t *d, avcd_early_t *e)
                           &e->wd, &e->ht, &mb_done)) {
         return 0;
     }
+    (void)read_planes;
     if (mb_done == 0u) {
         return 0;
     }
     e->mb_rows = mb_done;
 #ifdef _TMS320C6X
     /* Invalidate newly finalized rows (up to mb_done*16 - 4) before rgbout reads SDRAM */
-    {
+    if (read_planes) {
         uint32_t safe_y = mb_done * 16u > 4u ? mb_done * 16u - 4u : 0u;
         if (safe_y > ctx->early_inv_y) {
             uint32_t dy = safe_y - ctx->early_inv_y;

@@ -247,6 +247,11 @@ typedef char c64avc_chk_row_scratch[(ROW_SCRATCH_MAIN_BYTES >= 11760u &&
                                      (offsetof(c64avc_l2scr_t, ref_buf) & 7u) == 0u &&
                                      sizeof(((c64avc_l2scr_t *)0)->ref_buf) == 5632u) ? 1 : -1];
 
+uint32_t c64avc_row_ref(const c64avc_dec_t *dec)
+{
+    return dec->row_ref;
+}
+
 uint32_t c64avc_pic_serial(const c64avc_dec_t *dec)
 {
     return (dec != NULL && dec->magic == C64AVC_MAGIC) ? dec->pic_serial : 0u;
@@ -1112,7 +1117,7 @@ extern void cv_skip_edges_c64x(c64avc_mb_nb_t *top, c64avc_row_dbk_mb_t *dbk, un
 extern void cv_copy_skip_c64x(uint8_t *dst, const uint8_t *src, unsigned wide);
 typedef char cv_skip_layout_check[
     (offsetof(c64avc_l2scr_t, row_uv) == 16u * 1280u &&
-     C64AVC_MAX_WIDTH == 1280u && sizeof(((c64avc_l2scr_t *)0)->ref_buf) >= 24u * 128u) ? 1 : -1];
+     C64AVC_MAX_WIDTH == 1280u && sizeof(((c64avc_l2scr_t *)0)->ref_buf) >= 24u * 192u) ? 1 : -1];
 #endif
 
 static C64_HOT void dec_skip_strip(c64avc_dec_t *dec, uint32_t x, uint32_t y, uint32_t n, unsigned slot)
@@ -1138,7 +1143,7 @@ static C64_HOT void dec_skip_strip(c64avc_dec_t *dec, uint32_t x, uint32_t y, ui
 #endif
     c64avc_qdma_wait(scr);
 #ifdef CV_STRIP_ASM
-    cv_copy_skip_c64x(&scr->row_y[0][px], buf, n == 8u);
+    cv_copy_skip_c64x(&scr->row_y[0][px], buf, n / 4u - 1u);
 #else
     for (i = 0; i < 16; ++i) memcpy(&scr->row_y[i][px], buf + i * width, width);
     for (i = 0; i < 8; ++i) memcpy(&scr->row_uv[i][px], buf + (16u + i) * width, width);
@@ -1169,6 +1174,7 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
     uint32_t mb_x = mb_idx, mb_y = 0u;
     int track_base = (dec->yield_cb != NULL);
     int row_dirty = 0;
+    unsigned row_ref = 0, above_ref = 0;
 
     /* first_mb_in_slice is bounded by the picture (usually zero). */
     while (mb_x >= mb_w) {
@@ -1201,6 +1207,7 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
             memset(&dec->left_mb, 0, sizeof(dec->left_mb));
 #endif
             row_dirty = 0;
+            row_ref = 0;
         }
 
         /* Phase 1: parse a batch or identify a uniform CAVLC strip. */
@@ -1271,7 +1278,14 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
                     dec->dpb.pics[(unsigned)mb->dpb_slot[0]].y != NULL &&
                     dec->dpb.pics[(unsigned)mb->dpb_slot[0]].uv != NULL) {
                     strip = 1;
-                    n = left >= 7 && mb_w - cx >= 8u ? 8u : 4u;
+                    /* A zero-motion P_Skip at the left edge forces the same
+                     * predictor for the rest of this unweighted skip run. */
+                    if (!cx && left >= (int32_t)mb_w - 1)
+                        row_ref = (unsigned)mb->dpb_slot[0] + 1u;
+                    /* 12 MBs use 4608 of 5632 scratch bytes. One Y/UV pair
+                     * and one fence even for a long unchanged background. */
+                    n = left >= 11 && mb_w - cx >= 12u ? 12u :
+                        left >= 7 && mb_w - cx >= 8u ? 8u : 4u;
                     CV_SKIP_STATE(&dec->cabac) = left - (int32_t)(n - 1u);
                     dec->mbs_decoded += n - 1u;
                     mb_idx += n - 1u;
@@ -1312,7 +1326,13 @@ static int dec_decode_slice_data_c(c64avc_dec_t *dec,
                 if (mb_y > 0u && (mb_y - 1u) < dec->chg_rows_cap) dec->chg_rows[mb_y - 1u] = 1u;
                 if (mb_y + 1u < mb_h && (mb_y + 1u) < dec->chg_rows_cap) dec->chg_rows[mb_y + 1u] = 1u;
             }
+            /* The callback includes four lines from above. Equal zero-MV
+             * references have zero boundary strength at this edge. Never
+             * carry the proof across a slice boundary. */
+            dec->row_ref = (uint8_t)(!mb_y || row_ref == above_ref ? row_ref : 0u);
             yielded = dec_finish_mb_row(dec, sps, mb_y);
+            dec->row_ref = 0u;
+            above_ref = row_ref;
             if (yielded && eos == 0 && mb_idx < total_mbs) {
                 uint32_t keep_back = (pre_off >= 4u) ? 4u : pre_off;
                 uint32_t drop = pre_off - keep_back;

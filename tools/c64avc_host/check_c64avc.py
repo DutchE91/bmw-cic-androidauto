@@ -28,20 +28,29 @@ def main():
     if '--hd' in sys.argv:
         flags.append('-DC64AVC_TEST_720P')
         CASES.append(('cavlc-hd-ref4', '1280x720', ['-profile:v', 'baseline', '-refs', '4'], []))
+        CASES.append(('cavlc-hd-bars', '1280x720', ['-profile:v', 'baseline', '-refs', '4'], []))
+        CASES.append(('cavlc-hd-panel', '1280x720', ['-profile:v', 'baseline', '-refs', '1'], []))
     sp.run(['gcc', '-O2', '-std=gnu99', '-I', str(SRC), '-o', str(exe)] + flags + srcs, check=True)
     fails = 0
     for name, size, x264, extra in CASES:
         if only and not name.startswith(only):
             continue
         src = tmp / (name + '.264')
+        filters = 'blend=all_mode=average'
+        if name == 'cavlc-hd-panel':
+            filters += ',crop=1280:128:0:0,pad=1280:720:0:160:black'
+        if name == 'cavlc-hd-bars':
+            filters += ',drawbox=y=480:w=iw:h=240:color=black:t=fill'
         sp.run([ffmpeg, '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', f'testsrc2=size={size}:rate=30',
-                '-f', 'lavfi', '-i', f'mandelbrot=size={size}:rate=30', '-filter_complex', 'blend=all_mode=average',
+                '-f', 'lavfi', '-i', f'mandelbrot=size={size}:rate=30', '-filter_complex', filters,
                 '-frames:v', '60', '-pix_fmt', 'yuv420p', '-c:v', 'libx264'] + x264 + extra + [str(src)], check=True)
         ref = sp.check_output([ffmpeg, '-loglevel', 'error', '-i', str(src), '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'])
         out = tmp / (name + '.yuv')
         r = sp.run([str(exe), str(src), str(out)], capture_output=True, text=True)
         got = out.read_bytes() if out.exists() else b''
         ok = r.returncode == 0 and got == ref
+        if name == 'cavlc-hd-panel' and '(0 in viewport)' in r.stdout:
+            raise AssertionError('No visible skip rows exercised')
         if not ok:
             fails += 1
             w, h = map(int, size.split('x')); fs = w * h * 3 // 2

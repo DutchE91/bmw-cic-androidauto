@@ -13,7 +13,7 @@
  *   5. the decision: backlog = sent - decoded >= RGBOUT_SKIP_BACKLOG and a job runs or a picture waits -> not
  *      converted, skipped; else convert the picture and compare it with the newest staging frame (stage_*: the strips
  *      that differ are written into a staging frame nothing else needs: in place, or another one while a job reads
- *      the newest or a picture waits in it; their 4-row groups are dirty for all three buffers); the buffer queued
+ *      the newest or a picture waits in it; their 2-row strips are dirty for all three buffers); the buffer queued
  *      last has no dirty row, or the picture equals the one that waits -> "same" (counted, the DSP block written
  *      if no job runs); else the picture is the one that waits now (W; one that waited before is replaced: "latest
  *      wins", counted skipped);
@@ -24,7 +24,7 @@
  *      and the ack itself only when it has not (RGBOUT_JOB_WAIT_MS, RGBOUT_ACK_WAIT_MS, then given up);
  *   7. the job runs while the next pictures decode and convert; done_seq counts when it has ended.
  * Three staging frames: frame R.newest holds every row's last conversion; stale[i] has the 2-row strips in
- * which frame i may differ from it. Three displayable buffers: pend[b] has every 4-row group in which buffer b
+ * which frame i may differ from it. Three displayable buffers: pend[b] has every 2-row strip in which buffer b
  * may differ from frame R.newest, so a group that changed reaches every buffer when it is next written. The buffer
  * written is the one after the last picture done (0, 1, 2, 0, ...): never one of the two that got the last two
  * done_seqs, which are the only ones the host can show or flip to once it acked done_seq - 1. Changes are found by
@@ -110,9 +110,7 @@ enum { D_MAGIC, D_DONE, D_BUF, D_SAME, D_PICS, D_DROPS, D_STATE, D_ERR, D_CONV, 
 /* the SDRAM block image (written back before a transfer reads it): DSP block, then the state word */
 #define BLK_STATE 17u
 
-#define QUADS  (RGBOUT_MAX_ROWS / 4u)          /* dirty maps: one bit per 4 picture rows */
-#define QW     (QUADS / 32u)
-/* staging maps: one bit per RGBOUT_QDMA_ROWS-row strip, the unit the conversion compares and writes (two per group) */
+/* PCI and staging maps share the exact two-row comparison unit. */
 #define STRIPS (RGBOUT_MAX_ROWS / RGBOUT_QDMA_ROWS)
 #define SW     (STRIPS / 32u)
 #define MAX_SEGS (RGBOUT_MAX_ROWS + 4u)
@@ -146,17 +144,20 @@ static struct {
     uint32_t warned_hooks, warned_l2, warned_block, warned_read, warned_geo, warned_ver, logged_first;
     /* the job in flight (queued, not yet collected); job_stage: the staging frame it reads */
     int job;
-    uint32_t job_buf, job_bytes, job_rows[QW], job_stage;
+    uint32_t job_buf, job_bytes, job_rows[SW], job_stage;
     /* staging: frame newest holds every row's last conversion; stale[i]: the strips in which frame i may differ from
      * it (stale[newest] is empty); the picture size the frames' rows are laid out for */
     int stage_init;
     uint32_t newest, prev, stale[RGBOUT_STAGES][SW], geo_w, geo_ht;    /* prev: the frame that was the newest before */
-    /* 4-row groups in which buffer k may differ from staging frame newest; the buffer of the newest output */
-    uint32_t pend[RGBOUT_BUFS][QW];
+    /* 2-row strips in which buffer k may differ from staging frame newest; the buffer of the newest output */
+    uint32_t pend[RGBOUT_BUFS][SW];
+    /* Each pending strip has a conservative horizontal interval, measured
+     * in 128-byte chunks. Zero means unknown: write the full width. */
+    uint16_t span[RGBOUT_BUFS][STRIPS];
     int have_out;
     uint32_t last_buf;
     /* the RGBOUT_LOG_EVERY window (w_chg / w_cmp: rows of changed groups / rows compared) */
-    uint32_t w_n, w_errs, w_cv, w_conv, w_jobs, w_pci, w_bytes, w_bl, w_rows, w_all, w_outs, w_wait, w_ack;
+    uint32_t w_n, w_errs, w_cv, w_conv, w_jobs, w_pci, w_bytes, w_bl, w_sent_words, w_full_words, w_outs, w_wait, w_ack;
     uint32_t w_chg, w_cmp;
     uint32_t w_qpics, w_qwait, w_alt, w_rpics;
     /* the newest host block (a copy: the L2 io area may be taken by others while the pool is handed on) */
@@ -189,11 +190,12 @@ static struct {
     conv_t cv;                 /* the conversion of the rows written early (set when the picture begins) */
     uint8_t *src_y, *src_uv;
     uint32_t y_strd, uv_strd, w, ht, stride, bus, k, cfg;
+    uint32_t serial;           /* nonzero for strips produced by the L2 callback */
     int acked;                 /* the host's ack was seen in this decode call, first at t_ack */
     uint32_t t_ack;
     uint32_t next_q, last_mb;  /* first quad not looked at yet; MB rows reported last */
-    uint32_t rows[QW];         /* quads sent early */
-    uint32_t n_rows, conv, ticks, n_bytes;
+    uint32_t rows[SW];         /* strips sent early */
+    uint32_t n_rows, conv, ticks, n_bytes, cropped;
 } E;
 static pcim_seg_t esegs[MAX_SEGS];      /* the early transfer's list (segs is get-picture's) */
 #endif
@@ -228,6 +230,8 @@ static struct {
     conv_t cv;
     uint32_t w, ht, cfg;
     const uint8_t *src_y, *src_uv;     /* the returned picture (as early rows: the same picture at get-picture) */
+    uint32_t base_serial, base_ref; /* last committed L2 picture in R.newest */
+    uint32_t reuse_ref;        /* its slot + 1, only for the immediate successor */
     uint32_t next_y;           /* rows [0, next_y) are converted */
     uint32_t conv;             /* htime of its rows' conversion */
     uint32_t ack_n;            /* calls since the pump last asked the host for its ack */
@@ -259,20 +263,19 @@ static void pool(int take)
         R.pool_fn(take);
 }
 
-static void map_all(uint32_t *m) { memset(m, 0xff, QW * 4u); }
-static int map_empty(const uint32_t *m, uint32_t quads)
+static void map_all(uint32_t *m) { memset(m, 0xff, SW * 4u); }
+static int map_empty(const uint32_t *m, uint32_t strips)
 {
     uint32_t q;
-    for (q = 0; q < quads; q += 32u) {
+    for (q = 0; q < strips; q += 32u) {
         uint32_t w = m[q / 32u];
-        if (quads - q < 32u)
-            w &= (1u << (quads - q)) - 1u;
+        if (strips - q < 32u)
+            w &= (1u << (strips - q)) - 1u;
         if (w)
             return 0;
     }
     return 1;
 }
-static int quad_set(const uint32_t *m, uint32_t q) { return (int)((m[q >> 5] >> (q & 31u)) & 1u); }
 static int strip_set(const uint32_t *m, uint32_t s) { return (int)((m[s >> 5] >> (s & 31u)) & 1u); }
 
 /* The waiting picture ("latest wins"): converted, in staging frame R.newest, its transfer not started
@@ -311,6 +314,8 @@ static void all_dirty(void)
     wait_drop(1);
     for (b = 0; b < RGBOUT_BUFS; b++)
         map_all(R.pend[b]);
+    RW.base_serial = 0;
+    memset(R.span, 0, sizeof(R.span));
     R.have_out = 0;
 }
 
@@ -546,8 +551,9 @@ static int job_collect(void)
         R.w_bytes += R.job_bytes;
         return PCIM_OK;
     }
-    for (i = 0; i < QW; i++)            /* the buffer holds a mix now: those rows again next time */
+    for (i = 0; i < SW; i++)            /* the buffer holds a mix now: those rows again next time */
         R.pend[R.job_buf][i] |= R.job_rows[i];
+    memset(R.span[R.job_buf], 0, sizeof(R.span[0]));
     R.last_buf = R.done_buf;            /* the screen still shows the buffer done before */
     if (r.err == PCIM_E_CANCELLED) {
         rgbout_stats.cancelled++;
@@ -736,11 +742,11 @@ static void window_log(void)
     /* 32-bit only (the blob has no 64-bit division): bytes per ms of our transfers, then KB/s */
     kbs = wall_ms ? R.w_bytes / wall_ms * 1000u / 1024u : 0u;
     ovl = R.w_pci ? (R.w_wait < R.w_pci ? 100u - R.w_wait / (R.w_pci / 100u + 1u) : 0u) : 0u;
-    /* dirty: rows of the 4-row groups that differed from the staging frame / rows compared (every converted
-     * picture, "same" ones too); sent: rows written / rows of the pictures written. Both <= RGBOUT_LOG_EVERY x
-     * RGBOUT_MAX_ROWS (+ early batches), so x 100 stays in 32 bits. */
+    /* dirty: rows of the 2-row strips that differed from the staging frame / rows compared (every converted
+     * picture, "same" ones too); sent: payload / full pictures, counted in 32-bit words so
+     * 50 full 1280x480 pictures times 100 still fit in 32 bits. */
     dirty = R.w_cmp ? R.w_chg * 100u / R.w_cmp : 0u;
-    sent = R.w_all ? R.w_rows * 100u / R.w_all : 0u;
+    sent = R.w_full_words ? R.w_sent_words * 100u / R.w_full_words : 0u;
     /* short: the debug channel cuts lines at ~95 characters. Line 1: throughput and conversion stats (pci = bus
      * time of a transfer alongside decoding; KB/s = bytes over that time; f = yuvpack_fallbacks, slow-path calls;
      * fmt = what the buffers hold: uyvy = any YCbCr 4:2:2 fmt, - = nothing accepted yet); 2: lag cap, dirty
@@ -767,8 +773,8 @@ static void window_log(void)
          rgbout_stats.busy));
     /* pictures of the window converted by rows during decode; totals: such pictures, given up part-way,
      * strips read from a staging frame for them, strips written by QDMA (all paths) */
-    LOG((L, "rgb: rows %d | all %d drop %d rd %d wr %d", R.w_rpics, rgbout_stats.row_pics, rgbout_stats.row_drops,
-         rgbout_stats.row_reads, rgbout_stats.qdma_strips));
+    LOG((L, "rgb: rows %d | all %d drop %d rd %d wr %d reuse %d", R.w_rpics, rgbout_stats.row_pics,
+         rgbout_stats.row_drops, rgbout_stats.row_reads, rgbout_stats.qdma_strips, rgbout_stats.rows_reused));
 #if RGBOUT_EARLY
     /* totals: pictures begun early / queued with early rows / thrown away, early transfers, rows, rows lost */
     LOG((L, "rgb: early %d used %d drop %d jobs %d rows %d lost %d err %d sunk %d", rgbout_stats.e_begun,
@@ -777,7 +783,7 @@ static void window_log(void)
 #endif
     pcim_stats.ipc_wait_max = 0;
     R.w_n = R.w_errs = R.w_cv = R.w_conv = R.w_jobs = R.w_pci = R.w_bytes = R.w_bl = 0;
-    R.w_rows = R.w_all = R.w_outs = R.w_wait = R.w_ack = R.w_qpics = R.w_qwait = R.w_chg = R.w_cmp = R.w_alt = 0;
+    R.w_sent_words = R.w_full_words = R.w_outs = R.w_wait = R.w_ack = R.w_qpics = R.w_qwait = R.w_chg = R.w_cmp = R.w_alt = 0;
     R.w_rpics = 0;
 }
 
@@ -810,18 +816,18 @@ static void stop_for_host(const char *why)
     }
 }
 
-/* the next run of set quads at or after *q: rows [*y0, *y1); 0 when there is none */
-static int next_run(const uint32_t *rows, uint32_t quads, uint32_t ht, uint32_t *q, uint32_t *y0, uint32_t *y1)
+/* the next run of set strips at or after *q: rows [*y0, *y1); 0 when there is none */
+static int next_run(const uint32_t *rows, uint32_t strips, uint32_t ht, uint32_t *q, uint32_t *y0, uint32_t *y1)
 {
     uint32_t q1;
-    while (*q < quads && !quad_set(rows, *q))
+    while (*q < strips && !strip_set(rows, *q))
         (*q)++;
-    if (*q >= quads)
+    if (*q >= strips)
         return 0;
-    for (q1 = *q + 1u; q1 < quads && quad_set(rows, q1); q1++)
+    for (q1 = *q + 1u; q1 < strips && strip_set(rows, q1); q1++)
         ;
-    *y0 = *q * 4u;
-    *y1 = q1 * 4u < ht ? q1 * 4u : ht;
+    *y0 = *q * RGBOUT_QDMA_ROWS;
+    *y1 = q1 * RGBOUT_QDMA_ROWS < ht ? q1 * RGBOUT_QDMA_ROWS : ht;
     *q = q1;
     return 1;
 }
@@ -1157,9 +1163,8 @@ static int refresh(const avcd_out_t *o, const conv_t *c, uint32_t w, uint32_t ht
         conv_all(o, c, w, ht, q0, q1, dst, sc);
         e = -1;
     }
-    for (q = q0; q < q1; q++)
-        if (strip_set(sc, 2u * q) || strip_set(sc, 2u * q + 1u))
-            n += q * 4u + 4u <= ht ? 4u : ht - q * 4u;
+    for (q = y0 / RGBOUT_QDMA_ROWS; q < y1 / RGBOUT_QDMA_ROWS; q++)
+        n += strip_set(sc, q) * RGBOUT_QDMA_ROWS;
     R.w_chg += n;
     R.w_cmp += y1 - y0;
     rgbout_stats.rows_chg += n;
@@ -1181,6 +1186,8 @@ static struct {
     uint32_t quads;            /* its groups [0, quads) are there */
     uint32_t sc[SW];           /* of those, the strips in which the picture differs from frame newest (as it was
                                 * when the picture began) */
+    uint16_t span[STRIPS];
+    unsigned probes, extra_reads, wide;
 } V;
 
 static void stage_begin(void)
@@ -1188,6 +1195,8 @@ static void stage_begin(void)
     uint32_t i, f;
     if (V.open)
         return;
+    /* Even an abandoned in-place conversion may overwrite the base. */
+    RW.base_serial = 0;
     memset(&V, 0, sizeof(V));
     V.open = 1;
     V.t = R.newest;
@@ -1204,18 +1213,42 @@ static void stage_begin(void)
     }
 }
 
+/* Union the deltas since this specific VRAM buffer was last queued.
+ * A full-width update dominates every narrower change until then. */
+static void mark_pending(uint32_t b, uint32_t i, uint32_t bits)
+{
+    uint32_t old = R.pend[b][i], j = i * 32u;
+    R.pend[b][i] = old | bits;
+    while (bits) {
+        if (bits & 1u) {
+            unsigned x = V.span[j];
+            if (old & 1u) {
+                unsigned prev = R.span[b][j];
+                unsigned lo = (prev & 255u) < (x & 255u) ? prev : x;
+                unsigned hi = prev > x ? prev : x;
+                x = prev && x ? (hi & 0xff00u) | (lo & 255u) : 0u;
+            }
+            R.span[b][j] = (uint16_t)x;
+        }
+        bits >>= 1;
+        old >>= 1;
+        j++;
+    }
+}
+
 /* frame R.newest changed in the strips sc: the other frames and every buffer lack them now */
 static void stage_apply(const uint32_t *sc)
 {
-    uint32_t i, q, b;
-    for (b = 0; b < RGBOUT_STAGES; b++)
-        if (b != R.newest)
-            for (i = 0; i < SW; i++)
+    uint32_t i, b;
+    for (i = 0; i < SW; i++) {
+        if (!sc[i])
+            continue;
+        for (b = 0; b < RGBOUT_STAGES; b++)
+            if (b != R.newest)
                 R.stale[b][i] |= sc[i];
-    for (q = 0; q < QUADS; q++)
-        if (strip_set(sc, 2u * q) || strip_set(sc, 2u * q + 1u))
-            for (b = 0; b < RGBOUT_BUFS; b++)
-                R.pend[b][q >> 5] |= 1u << (q & 31u);
+        for (b = 0; b < RGBOUT_BUFS; b++)
+            mark_pending(b, i, sc[i]);
+    }
 }
 
 /* groups q0..q1-1 of the picture (q0: where the last call ended, or 0). 0, or -1: the QDMA failed (refresh) */
@@ -1284,6 +1317,11 @@ static void stage_abandon(void)
 static void rows_drop(void)
 {
     if (RW.live) {
+#if RGBOUT_EARLY
+        /* An alternate staging frame is reusable as soon as we abandon it. */
+        if (E.serial && E.started && early_drop() > 0)
+            write_state0();
+#endif
         stage_abandon();
         rgbout_stats.row_drops++;
     }
@@ -1306,6 +1344,45 @@ uint32_t rgbout_row_ticks(void) { return RW.ticks; }
 /* strip at picture row y was written into frame t. It differs from frame newest too, unless t lacked it (lk): then
  * whether it does was settled when it was converted */
 #define ROW_WROTE(y, lk)  do { rgbout_stats.qdma_strips++; if (!(lk)) sc[((y) / 2u) >> 5] |= 1u << (((y) / 2u) & 31u); } while (0)
+
+/* The conversion already has both strips in L2. Trim equal chunks
+ * from both ends of BOTH rows, keeping chroma pairs and PCI alignment.
+ * Limit extra reference reads, especially during pans and fades. */
+#define SPAN_BYTES 128u
+#define SPAN_PROBES 24u
+static int probe_span(uint32_t rb)
+{
+    return rb >= 1024u && !(rb % SPAN_BYTES) && V.wide < 2u && V.probes < SPAN_PROBES;
+}
+
+static int probe_read(uint32_t rb)
+{
+    if (!probe_span(rb) || V.extra_reads >= SPAN_PROBES)
+        return 0;
+    V.extra_reads++;
+    return 1;
+}
+
+static int strip_diff(const uint8_t *a, const uint8_t *b, uint32_t sb, uint32_t si, int stale)
+{
+    uint32_t rb = sb / 2u, lo = 0, hi = rb;
+    if (!differ(a, b, sb))
+        return 0;
+    if (stale || !probe_span(rb))
+        return 1;
+    V.probes++;
+    while (lo < hi && !differ(a + lo, b + lo, SPAN_BYTES) &&
+           !differ(a + rb + lo, b + rb + lo, SPAN_BYTES))
+        lo += SPAN_BYTES;
+    while (hi > lo + SPAN_BYTES && !differ(a + hi - SPAN_BYTES, b + hi - SPAN_BYTES, SPAN_BYTES) &&
+           !differ(a + rb + hi - SPAN_BYTES, b + rb + hi - SPAN_BYTES, SPAN_BYTES))
+        hi -= SPAN_BYTES;
+    if (hi > lo && hi - lo <= rb / 2u)
+        V.span[si] = (uint16_t)(((hi / SPAN_BYTES) << 8) | (lo / SPAN_BYTES));
+    else
+        V.wide++;
+    return 1;
+}
 
 /* one call's rows: 0, or -1 (a transfer did not land: QDMA off for the session) */
 static int rows_conv(const rgbout_rows_t *a, uint32_t n, uint32_t *sc)
@@ -1339,6 +1416,10 @@ static int rows_conv(const rgbout_rows_t *a, uint32_t n, uint32_t *sc)
         /* written for sure (nothing read): the frame holds frame newest's strip and the source is another; or it
          * lacks the strip and nothing says it holds this one */
         wr = lack ? !v || SUM_NE(h, hk) : v && SUM_NE(h, hk);
+        /* For a few candidates, take the existing pipelined read path
+         * even on a sum mismatch so we can bound the change exactly. */
+        if (!lack && wr && probe_read(rb))
+            wr = 0;
         /* the frame's strip is this conversion when the strip is settled (written, or read and found equal) */
         hk[0] = h[0];
         hk[1] = h[1];
@@ -1349,10 +1430,10 @@ static int rows_conv(const rgbout_rows_t *a, uint32_t n, uint32_t *sc)
             ROW_WAIT();
         if (lack) {
             const uint32_t *hn = RW.sum[nw][si];
-            if ((RW.valid[nw][si >> 5] & bit) && !SUM_NE(h, hn)) {
-                /* probably frame newest's strip (one that changed in the picture before and not in this one):
-                 * settle strip k - 1, then read frame newest's strip and compare */
-                if (t == 2u && differ(pb, ob, sb)) {
+            if (((RW.valid[nw][si >> 5] & bit) && !SUM_NE(h, hn)) || probe_read(rb)) {
+                /* Settle k - 1, then compare against newest, never the stale
+                 * target, for both sum matches and horizontal probes. */
+                if (t == 2u && strip_diff(pb, ob, sb, si - 1u, plack)) {
                     ROW_Q(pb, st + (r - RGBOUT_QDMA_ROWS) * rb);
                     ROW_WAIT();
                     ROW_WROTE(y - RGBOUT_QDMA_ROWS, plack);
@@ -1361,7 +1442,7 @@ static int rows_conv(const rgbout_rows_t *a, uint32_t n, uint32_t *sc)
                 ROW_WAIT();
                 rgbout_stats.row_reads++;
                 t = 0u;
-                if (differ(b, ob, sb))
+                if (strip_diff(b, ob, sb, si, 0))
                     sc[si >> 5] |= bit;
             } else {
                 sc[si >> 5] |= bit;
@@ -1371,7 +1452,7 @@ static int rows_conv(const rgbout_rows_t *a, uint32_t n, uint32_t *sc)
             /* strip k is written for sure: start it, and compare strip k - 1 (read just now) under it */
             ROW_Q(b, st + r * rb);
             t = 1u;
-            if (differ(pb, ob, sb)) {
+            if (strip_diff(pb, ob, sb, si - 1u, plack)) {
                 ROW_WAIT();
                 ROW_Q(pb, st + (r - RGBOUT_QDMA_ROWS) * rb);
                 ROW_WAIT();                 /* pb is the next strip's buffer */
@@ -1379,7 +1460,7 @@ static int rows_conv(const rgbout_rows_t *a, uint32_t n, uint32_t *sc)
                 t = 0u;
             }
         } else {
-            if (t == 2u && differ(pb, ob, sb)) {
+            if (t == 2u && strip_diff(pb, ob, sb, si - 1u, plack)) {
                 ROW_Q(pb, st + (r - RGBOUT_QDMA_ROWS) * rb);
                 ROW_WAIT();
                 ROW_WROTE(y - RGBOUT_QDMA_ROWS, plack);
@@ -1399,7 +1480,7 @@ static int rows_conv(const rgbout_rows_t *a, uint32_t n, uint32_t *sc)
     }
     if (t) {
         ROW_WAIT();
-        if (t == 2u && differ(cb[(ns - 1u) & 1u], ob, sb)) {
+        if (t == 2u && strip_diff(cb[(ns - 1u) & 1u], ob, sb, a->y_start / 2u + ns - 1u, plack)) {
             ROW_Q(cb[(ns - 1u) & 1u], st + (ns - 1u) * RGBOUT_QDMA_ROWS * rb);
             ROW_WAIT();
             ROW_WROTE(a->y_start + (ns - 1u) * RGBOUT_QDMA_ROWS, plack);
@@ -1414,6 +1495,20 @@ tmo:
             ;
     }
     return -1;
+}
+
+/* A second staging frame may still contain older strips. Never skip
+ * their repair, even if this picture exactly copies the newest one. */
+static int reuse_rows(const rgbout_rows_t *a, uint32_t y1)
+{
+    uint32_t s;
+    if (!a->row_ref || a->row_ref != RW.reuse_ref)
+        return 0;
+    if (V.t != R.newest)
+        for (s = a->y_start / 2u; s < y1 / 2u; ++s)
+            if (strip_set(R.stale[V.t], s))
+                return 0;
+    return 1;
 }
 
 void rgbout_rows(const rgbout_rows_t *a)
@@ -1443,12 +1538,17 @@ void rgbout_rows(const rgbout_rows_t *a)
             a->io && a->io_bytes >= RGBOUT_IO_BYTES && a->scr_main && a->scr_ref &&
             !(((uintptr_t)a->scr_main | (uintptr_t)a->scr_ref) & 7u) && a->main_bytes >= 2u * sb &&
             a->ref_bytes >= sb && !conv_setup(&RW.cv, R.fmt_buf, RW.m)) {
+            RW.reuse_ref = RW.base_serial && RW.base_serial + 1u == a->serial ? RW.base_ref : 0u;
             if (RW.kx != RW.cv.x || RW.kl != RW.cv.layout || RW.kw != RW.w) {
+                RW.reuse_ref = 0;
                 memset(RW.valid, 0, sizeof(RW.valid));      /* other bytes for the same source: no sum holds */
                 RW.kx = RW.cv.x;
                 RW.kl = RW.cv.layout;
                 RW.kw = RW.w;
             }
+            /* An already finished job need not force a second staging frame. */
+            if (R.job)
+                job_collect();
             stage_begin();
             RW.live = 1;
             RW.bad = 0;
@@ -1470,8 +1570,11 @@ void rgbout_rows(const rgbout_rows_t *a)
             y1 = a->y_start + n < RW.ht ? a->y_start + n : RW.ht;
             n = y1 > a->y_start ? y1 - a->y_start : 0u;     /* (ht is even: whole strips) */
             memset(sc, 0, sizeof(sc));
-            if (n && rows_conv(a, n, sc)) {
+            if (reuse_rows(a, y1)) {
+                rgbout_stats.rows_reused += n;
+            } else if (n && rows_conv(a, n, sc)) {
                 /* a transfer did not land: what this call's strips hold is not known */
+                memset(V.span + a->y_start / 2u, 0, (n / 2u) * sizeof(V.span[0]));
                 mark_strips(sc, a->y_start, y1);
                 memset(RW.valid[V.t], 0, sizeof(RW.valid[0]));
                 R.qdma_off = 1;
@@ -1487,9 +1590,8 @@ void rgbout_rows(const rgbout_rows_t *a)
                 stage_apply(sc);
             for (i = 0; i < SW; i++)
                 V.sc[i] |= sc[i];
-            for (q = a->y_start / 4u; q * 4u < y1; q++)
-                if (strip_set(sc, 2u * q) || strip_set(sc, 2u * q + 1u))
-                    nchg += q * 4u + 4u <= RW.ht ? 4u : RW.ht - q * 4u;
+            for (q = a->y_start / RGBOUT_QDMA_ROWS; q < y1 / RGBOUT_QDMA_ROWS; q++)
+                nchg += strip_set(sc, q) * RGBOUT_QDMA_ROWS;
             R.w_chg += nchg;
             R.w_cmp += n;
             rgbout_stats.rows_chg += nchg;
@@ -1530,16 +1632,49 @@ void rgbout_row_end(const avcd_out_t *o, uint32_t serial, int good)
     }
 }
 
+/* A horizontal crop needs one segment per scanline. Keep long runs
+ * contiguous and only split if every strip saves at least half the bus
+ * traffic. Both job builders reserve at least one entry per picture row. */
+static int narrow_run(pcim_seg_t *list, uint32_t *n, uint32_t *bytes, uint32_t *cropped, uint32_t k,
+                      uint32_t y0, uint32_t y1, uint32_t rb, uint32_t stride,
+                      uint32_t bus, const uint8_t *st)
+{
+    uint32_t y;
+    if (*cropped + y1 - y0 > 2u * SPAN_PROBES)
+        return 0;
+    for (y = y0; y < y1; y += 2u) {
+        unsigned x = R.span[k][y / 2u];
+        if (!x || (x >> 8) * SPAN_BYTES > rb || ((x >> 8) - (x & 255u)) * SPAN_BYTES > rb / 2u)
+            return 0;
+    }
+    *cropped += y1 - y0;
+    for (y = y0; y < y1; y++) {
+        unsigned x = R.span[k][y / 2u];
+        uint32_t left = (x & 255u) * SPAN_BYTES, size = (x >> 8) * SPAN_BYTES - left;
+        pcim_seg_t *seg = &list[(*n)++];
+        seg->dsp = st + y * rb + left;
+        seg->bus = bus + y * stride + left;
+        seg->n = size;
+        *bytes += size;
+    }
+    return 1;
+}
+
 #if RGBOUT_EARLY
 /* the segments of the rows of map rows, from s[n] on; returns the new count, the rows in *n_rows */
 static uint32_t row_segs(pcim_seg_t *s, uint32_t n, const uint32_t *rows, uint32_t row_bytes, uint32_t ht,
-                         uint32_t stride, uint32_t bus, const uint8_t *st, uint32_t *n_rows)
+                         uint32_t stride, uint32_t bus, const uint8_t *st, uint32_t *n_rows, uint32_t *bytes)
 {
-    uint32_t quads = (ht + 3u) / 4u, q = 0, per = RGBOUT_CHUNK_BYTES / row_bytes, y0, y1, y, r;
+    uint32_t strips = ht / RGBOUT_QDMA_ROWS, q = 0, per = RGBOUT_CHUNK_BYTES / row_bytes, y0, y1, y, r;
     if (per < 1u)
         per = 1u;
-    *n_rows = 0;
-    while (next_run(rows, quads, ht, &q, &y0, &y1)) {
+    *n_rows = *bytes = 0;
+    while (next_run(rows, strips, ht, &q, &y0, &y1)) {
+        if (narrow_run(s, &n, bytes, &E.cropped, E.k, y0, y1, row_bytes, stride, bus, st)) {
+            *n_rows += y1 - y0;
+            continue;
+        }
+        *bytes += (y1 - y0) * row_bytes;
         for (y = y0; y < y1; y += r) {
             r = stride == row_bytes ? (y1 - y < per ? y1 - y : per) : 1u;
             s[n].dsp = st + y * row_bytes;
@@ -1550,6 +1685,8 @@ static uint32_t row_segs(pcim_seg_t *s, uint32_t n, const uint32_t *rows, uint32
     }
     return n;
 }
+
+int rgbout_rows_active(void) { return RW.live; }
 
 void rgbout_early_begin(int on, const yuvpack_stream_t *m)
 {
@@ -1581,7 +1718,7 @@ static void early_fail(void)
 void rgbout_early_rows(const avcd_early_t *a, uint8_t *io, uint32_t io_bytes, uint8_t *scr, uint32_t scr_bytes)
 {
     const uint32_t *h = R.hb;
-    uint32_t map[QW], w, ht, row_bytes, stride, lim, q, n, n_rows, i, t0, t1;
+    uint32_t map[SW], w, ht, row_bytes, stride, lim, q, n, n_rows, bytes, i, t0, t1;
     avcd_out_t o;
     int e;
 
@@ -1591,8 +1728,12 @@ void rgbout_early_rows(const avcd_early_t *a, uint8_t *io, uint32_t io_bytes, ui
         rgbout_pump(io, io_bytes);
         return;
     }
-    if (RW.live)
-        return;                                 /* the picture's rows are converted as they are decoded (rgbout_rows) */
+    if (RW.live && (!V.open || RW.bad || RW.final))
+        return;
+    if (E.started && E.serial != (RW.live ? RW.serial : 0u)) {
+        early_fail();
+        return;
+    }
     if (!E.on || E.bad || !R.have || R.pcim_state <= 0 || !R.cfg_valid || R.qdma_off || !io ||
         io_bytes < RGBOUT_IO_BYTES || (R.hflags & (RGBOUT_HF_NO_EARLY | RGBOUT_HF_NO_QDMA)))
         return;
@@ -1607,8 +1748,20 @@ void rgbout_early_rows(const avcd_early_t *a, uint8_t *io, uint32_t io_bytes, ui
     /* MB rows 0 .. mb_rows - 1 are deblocked, but the next row's top edge still changes up to 3 luma rows and 1
      * chroma row (2 picture rows) above it: the last quad stays back */
     lim = a->mb_rows ? a->mb_rows * 4u - 1u : 0u;
+    if (RW.live) {
+        if (lim > V.quads)
+            lim = V.quads;
+        if (lim > (RW.ht + 3u) / 4u)
+            lim = (RW.ht + 3u) / 4u;
+        /* No flip is needed while the last displayable still matches. */
+        if (!E.started && R.have_out && map_empty(V.sc, RW.ht / RGBOUT_QDMA_ROWS) &&
+            map_empty(R.pend[R.last_buf], RW.ht / RGBOUT_QDMA_ROWS))
+            return;
+    }
     if (lim < E.next_q + RGBOUT_EARLY_QUADS)
         return;                                 /* a batch costs its block reads and cache misses: not too small */
+    if (!E.started && E.acked && ht_since(E.t_ack) < RGBOUT_EARLY_ACK_MS * HT_PER_MS)
+        return;
     if (E.job && early_collect() != PCIM_OK) {
         if (!E.job)
             early_fail();
@@ -1676,29 +1829,36 @@ void rgbout_early_rows(const avcd_early_t *a, uint8_t *io, uint32_t io_bytes, ui
         lim = (ht + 3u) / 4u;
     if (lim <= E.next_q)
         return;
-    /* quads next_q .. lim - 1 into the newest staging frame as they are in this picture, in place: no job runs
-     * and no picture waits (checked above), so stage_begin takes that frame (the changed ones dirty for every buffer); those buffer k
-     * lacks go to it now (later rows are get-picture's: everything not in E.rows is sent there) */
-    memset(&o, 0, sizeof(o));
-    o.src_y = E.src_y;
-    o.src_uv = E.src_uv;
-    o.src_y_strd = E.y_strd;
-    o.src_uv_strd = E.uv_strd;
-    stage_begin();
-    e = stage_refresh(&o, &E.cv, w, ht, E.next_q, lim, io, scr, scr_bytes);
-    if (e) {
-        early_fail();                           /* QDMA off for the session (the groups were converted again) */
-        return;
+    if (RW.live) {
+        if (RW.w != w || RW.ht != ht || RW.cfg != E.cfg || RW.cv.fmt != E.cv.fmt ||
+            RW.cv.x != E.cv.x || RW.cv.layout != E.cv.layout)
+            return;
+        E.serial = RW.serial;
+    } else {
+        /* quads next_q .. lim - 1 into the newest staging frame as they are in this picture, in place: no job runs
+         * and no picture waits (checked above), so stage_begin takes that frame (the changed ones dirty for every buffer); those buffer k
+         * lacks go to it now (later rows are get-picture's: everything not in E.rows is sent there) */
+        memset(&o, 0, sizeof(o));
+        o.src_y = E.src_y;
+        o.src_uv = E.src_uv;
+        o.src_y_strd = E.y_strd;
+        o.src_uv_strd = E.uv_strd;
+        stage_begin();
+        e = stage_refresh(&o, &E.cv, w, ht, E.next_q, lim, io, scr, scr_bytes);
+        if (e) {
+            early_fail();                           /* QDMA off for the session (the groups were converted again) */
+            return;
+        }
+        rgbout_stats.qdma_pics--;                   /* a batch, not a picture */
+        R.w_qpics--;
+        t1 = ht_since(t0);
+        E.conv += t1;
     }
-    rgbout_stats.qdma_pics--;                   /* a batch, not a picture */
-    R.w_qpics--;
-    t1 = ht_since(t0);
-    E.conv += t1;
     memset(map, 0, sizeof(map));
-    for (q = E.next_q; q < lim; q++)
-        if (quad_set(R.pend[E.k], q))
+    for (q = 2u * E.next_q; q < 2u * lim && q < ht / RGBOUT_QDMA_ROWS; q++)
+        if (strip_set(R.pend[E.k], q) || (RW.live && strip_set(V.sc, q)))
             map[q >> 5] |= 1u << (q & 31u);
-    if (map_empty(map, (ht + 3u) / 4u)) {
+    if (map_empty(map, ht / RGBOUT_QDMA_ROWS)) {
         E.next_q = lim;
         return;
     }
@@ -1710,8 +1870,13 @@ void rgbout_early_rows(const avcd_early_t *a, uint8_t *io, uint32_t io_bytes, ui
         esegs[n].bus = R.mbox + MB_DSP + 4u * D_STATE;
         esegs[n++].n = 4u;
     }
-    n = row_segs(esegs, n, map, row_bytes, ht, stride, E.bus, SF(R.newest), &n_rows);
-    /* dirty until the whole picture is queued, whatever happens to it (they are in pend[k] already) */
+    /* An alternate frame has not yet been committed. Its new strips must
+     * remain dirty on abort, even if a partial transfer reached VRAM. */
+    if (V.t != R.newest)
+        for (i = 0; i < SW; i++)
+            if (map[i] & V.sc[i])
+                mark_pending(E.k, i, map[i] & V.sc[i]);
+    n = row_segs(esegs, n, map, row_bytes, ht, stride, E.bus, SF(V.t), &n_rows, &bytes);
     if (pcim_job_start(esegs, n)) {
         early_fail();
         return;
@@ -1721,10 +1886,10 @@ void rgbout_early_rows(const avcd_early_t *a, uint8_t *io, uint32_t io_bytes, ui
         rgbout_stats.e_begun++;
     }
     E.job = E.state1 = 1;
-    for (i = 0; i < QW; i++)
+    for (i = 0; i < SW; i++)
         E.rows[i] |= map[i];
     E.n_rows += n_rows;
-    E.n_bytes += n_rows * row_bytes;
+    E.n_bytes += bytes;
     E.next_q = lim;
     rgbout_stats.e_jobs++;
     rgbout_stats.e_rows += n_rows;
@@ -1735,7 +1900,8 @@ void rgbout_early_end(const avcd_out_t *o, int good)
     E.on = 0;
     if (!E.started)
         return;
-    if (good && o->src_y == E.src_y && o->src_uv == E.src_uv && o->src_y_strd == E.y_strd &&
+    if (good && (!E.serial || (RW.live && RW.final && E.serial == RW.serial)) &&
+        o->src_y == E.src_y && o->src_uv == E.src_uv && o->src_y_strd == E.y_strd &&
         o->src_uv_strd == E.uv_strd && !E.bad) {
         E.final = 1;
         return;
@@ -1746,15 +1912,19 @@ void rgbout_early_end(const avcd_out_t *o, int good)
 }
 #endif
 
-/* the segments of the job for the rows of map rows (quads; staging frame st holds them: stage_commit): state = 1,
+/* the segments of the job for the rows of map rows (strips; staging frame st holds them: stage_commit): state = 1,
  * the rows, the block body, magic + done_seq. Returns the segment count; rows and bytes out. */
 static uint32_t build(const uint32_t *rows, uint32_t w, uint32_t ht, uint32_t stride, uint32_t bus,
                       const uint8_t *st, uint32_t *n_rows, uint32_t *bytes)
 {
-    uint32_t row_bytes = w * RGBOUT_BPP, quads = (ht + 3u) / 4u, q = 0, n = 0, per, y0, y1, y;
+    uint32_t row_bytes = w * RGBOUT_BPP, strips = ht / RGBOUT_QDMA_ROWS, q = 0, n = 0, per, y0, y1, y;
     int contiguous = stride == row_bytes;
+    uint32_t cropped = 0, piece = 0;
+#if RGBOUT_EARLY
+    cropped = E.cropped;
+#endif
 #ifdef PCIM_SEG_TIMING
-    uint32_t piece = segt_plan(contiguous);
+    piece = segt_plan(contiguous);
 #endif
     per = RGBOUT_CHUNK_BYTES / row_bytes;
     if (per < 1u)
@@ -1763,12 +1933,17 @@ static uint32_t build(const uint32_t *rows, uint32_t w, uint32_t ht, uint32_t st
     segs[n].dsp = blk + BLK_STATE;
     segs[n].bus = R.mbox + MB_DSP + 4u * D_STATE;
     segs[n++].n = 4u;
-    while (next_run(rows, quads, ht, &q, &y0, &y1)) {
+    while (next_run(rows, strips, ht, &q, &y0, &y1)) {
+        if (!piece && narrow_run(segs, &n, bytes, &cropped, R.next_buf, y0, y1, row_bytes, stride, bus, st)) {
+            *n_rows += y1 - y0;
+            continue;
+        }
+        *bytes += (y1 - y0) * row_bytes;
         for (y = y0; y < y1;) {
             uint32_t r = contiguous ? (y1 - y < per ? y1 - y : per) : 1u;
 #ifdef PCIM_SEG_TIMING
             if (piece && row_bytes / piece <= T.left && row_bytes % piece == 0u &&
-                n + row_bytes / piece + 200u <= MAX_SEGS) {    /* 200: the 40 KB pieces left over, whatever the budget */
+                n + row_bytes / piece + (ht - y) + 2u <= MAX_SEGS) {
                 uint32_t x;
                 for (x = 0; x < row_bytes; x += piece) {
                     segs[n].dsp = st + y * row_bytes + x;
@@ -1787,7 +1962,6 @@ static uint32_t build(const uint32_t *rows, uint32_t w, uint32_t ht, uint32_t st
         }
         *n_rows += y1 - y0;
     }
-    *bytes = *n_rows * row_bytes;
 #ifdef PCIM_SEG_TIMING
     /* host-RAM probe segments (the mailbox page: checked page aligned, so +0x400..+0xfff is inside it) */
     if (piece && !(R.mbox & 0xfffu) && n + SEGT_HOST_N + 2u <= MAX_SEGS) {
@@ -1813,9 +1987,9 @@ static uint32_t build(const uint32_t *rows, uint32_t w, uint32_t ht, uint32_t st
  * 0, or the pcim error (refused: the picture is lost, its rows stay dirty for the buffer). */
 static int start_job(const uint32_t *h, const uint32_t *have)
 {
-    uint32_t k = R.next_buf, bus = buf_bus(h, k), rest[QW], i, nseg, n_rows, bytes;
+    uint32_t k = R.next_buf, bus = buf_bus(h, k), rest[SW], i, nseg, n_rows, bytes;
     int e;
-    for (i = 0; i < QW; i++)
+    for (i = 0; i < SW; i++)
         rest[i] = R.pend[k][i] & ~(have ? have[i] : 0u);
     nseg = build(rest, W.w, W.ht, W.stride, bus, SF(R.newest), &n_rows, &bytes);
     if (!R.logged_first) {
@@ -1853,14 +2027,14 @@ static int start_job(const uint32_t *h, const uint32_t *have)
         memset(&E, 0, sizeof(E));       /* its rows are the queued picture's now (job_rows below) */
     }
 #endif
-    for (i = 0; i < QW; i++) {
+    for (i = 0; i < SW; i++) {
         R.job_rows[i] = R.pend[k][i];
         R.pend[k][i] = 0;
     }
     R.have_out = 1;
     R.last_buf = k;
-    R.w_rows += n_rows;
-    R.w_all += W.ht;
+    R.w_sent_words += R.job_bytes / 4u;
+    R.w_full_words += W.ht * W.w * RGBOUT_BPP / 4u;
     R.w_outs++;
     rgbout_stats.rows_out += n_rows;
     rgbout_stats.rows_all += W.ht;
@@ -2139,6 +2313,10 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
                     cv.layout != RW.cv.layout || cv.fmt != R.fmt_buf || w != R.geo_w || ht != R.geo_ht))
         rows_drop();                    /* converted for another size, format or cfg */
     rows = RW.live && V.open;
+#if RGBOUT_EARLY
+    if (E.started && E.serial && !rows && early_drop() > 0)
+        write_state0();
+#endif
     if (cv.fmt != R.fmt_buf) {
         /* another format: every row of every buffer is written in it before anything is called "same" */
         all_dirty();
@@ -2239,6 +2417,10 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
     stage_begin();
     stage_refresh(o, &cv, w, ht, q0, quads, io, scr, scr_bytes);
     chg = stage_commit();
+    if (rows) {
+        RW.base_serial = RW.serial;
+        RW.base_ref = o->disp_buf_id + 1u;
+    }
     t_conv = ht_since(t0);
     if (rows)
         t_conv += RW.conv;
@@ -2251,7 +2433,7 @@ int rgbout_picture(const avcd_out_t *o, uint8_t *io, uint32_t io_bytes, uint8_t 
     R.conv_us = ht_us(t_conv);
     R.w_conv += t_conv;
     R.w_cv++;
-    if (W.on ? !chg : R.have_out && map_empty(R.pend[R.last_buf], quads)) {
+    if (W.on ? !chg : R.have_out && map_empty(R.pend[R.last_buf], ht / RGBOUT_QDMA_ROWS)) {
         /* nothing to send: the picture equals the one that waits, or the buffer queued last already shows it (or
          * will, when its job has ended): no flip of its own. The DSP block tells the host: decoded and same counted,
          * done_seq unchanged (the host's stall watch counts same); while a job runs the block is the job's, and the

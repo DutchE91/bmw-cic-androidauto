@@ -213,7 +213,9 @@ static inline unsigned _swap4(unsigned a)
 {
     return ((a & 0x00ff00ffu) << 8) | ((a & 0xff00ff00u) >> 8);
 }
+#ifndef _WIN32 /* stdlib.h provides _rotl */
 static inline unsigned _rotl(unsigned a, unsigned s) { s &= 31u; return s ? (a << s) | (a >> (32 - s)) : a; }
+#endif
 static inline unsigned _lmbd(unsigned bit, unsigned x)
 {
     unsigned n = 0; int i;

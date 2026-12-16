@@ -6,7 +6,7 @@
  *
  * Per picture: the picture is converted (yuvpack) and compared with the newest of three staging frames in SDRAM; the
  * strips that differ are written into a free staging frame (so conversion runs while the previous picture's transfer
- * still reads another frame), and their 4-row groups become dirty for the three buffers. The groups the target
+ * still reads another frame), and their 2-row strips become dirty for the three buffers. The groups the target
  * buffer lacks go to a pcim job, which writes them into the displayable buffer and then the DSP block while the next
  * picture decodes; the target is the buffer that got neither of the last two pictures, so the job starts without
  * waiting for the host's flip of the previous one. A picture with nothing to send ("same") only updates the DSP
@@ -98,7 +98,8 @@ enum { RGBOUT_OK = 0, RGBOUT_E_HOSTBLOCK = 1, RGBOUT_E_FMT = 2, RGBOUT_E_GEOMETR
 
 /* Early rows (default off: RGBOUT_EARLY 0 builds exactly the code without them). Finished rows of a long picture
  * are converted and written into the BACK buffer while the rest of it decodes; the flip stays at the end
- * (done_seq). Only for a decode call of >= RGBOUT_EARLY_MIN_BYTES, only at the row hook's pool hand-overs (the L2
+ * (done_seq). Reuse converted strips at pool hand-overs. Only calls >= RGBOUT_EARLY_MIN_BYTES may
+ * also convert from the DPB there (the L2
  * code has to be copied back there anyway), only once the previous picture's transfer ended and the host has acked
  * the one before it. Rows written early count as dirty in their buffer until the picture is queued, so a picture that is skipped,
  * refused, in error or never fetched leaves nothing to undo. Off at run time: RGBOUT_HF_NO_EARLY, and with
@@ -114,6 +115,7 @@ enum { RGBOUT_OK = 0, RGBOUT_E_HOSTBLOCK = 1, RGBOUT_E_FMT = 2, RGBOUT_E_GEOMETR
 #if RGBOUT_EARLY
 /* before every decode call (dec_call): what the last one left is dropped; on: rows of this call's picture
  * may be written early. m: the matrix get-picture will use. */
+int rgbout_rows_active(void);
 void rgbout_early_begin(int on, const yuvpack_stream_t *m);
 /* the row hook, right after a hand-over (the L2 code area may be overwritten: the caller runs l2_ensure next). e:
  * avcd_early's answer (NULL: -1). The finished rows are compared with the staging frame like get-picture's (scr:
@@ -137,6 +139,7 @@ void rgbout_early_end(const avcd_out_t *o, int good);
  * behind the cache). */
 typedef struct rgbout_rows {
     uint32_t serial, y_start, width, n_top, n_cur, stride;
+    uint32_t row_ref;          /* DPB slot + 1 of an exact copy, or zero */
     const uint8_t *y_top, *uv_top, *y_cur, *uv_cur;
     uint8_t *io, *scr_main, *scr_ref;
     uint32_t io_bytes, main_bytes, ref_bytes;
@@ -191,7 +194,7 @@ typedef struct rgbout_stats {
     uint32_t decoded, skipped, same, busy, cancelled;   /* skipped: decoded, never sent (busy: of those, given up
                                                          * or not converted with the transfer before still running) */
     uint32_t rows_out, rows_all;   /* rows written / rows of the pictures written (sent fraction) */
-    uint32_t rows_chg, rows_cmp;   /* rows of the 4-row groups that differed from the staging frame / rows compared */
+    uint32_t rows_chg, rows_cmp;   /* rows of the 2-row strips that differed from the staging frame / rows compared */
     uint32_t qdma_pics, cpu_pics;  /* pictures converted through the L2 strips + QDMA / through the cache */
     uint32_t qdma_strips, qdma_checks, qdma_bad, qdma_tmo;  /* strips, self-checks, failed checks, timeouts */
     /* Pictures converted into another staging frame because a transfer read the newest one or a picture waited
@@ -201,7 +204,7 @@ typedef struct rgbout_stats {
     uint32_t stage_alt, ack_late, stage_abandoned, wait_starts, replaced;
     /* rows converted during the decode: pictures committed from them, pictures whose rows were given up, strips
      * read from a staging frame to compare */
-    uint32_t row_pics, row_drops, row_reads;
+    uint32_t row_pics, row_drops, row_reads, rows_reused;
 #if RGBOUT_EARLY
     /* early rows: pictures begun, queued with early rows, thrown away (skip, error, stop, not fetched), batches,
      * picture rows written early, of those thrown away, errors of early transfers, outputs while behind because

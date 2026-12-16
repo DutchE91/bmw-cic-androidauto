@@ -1,18 +1,20 @@
 ; Packed QDMA staging -> contiguous Y (16 lines), UV (8 lines) in L2.
-; Each iteration copies a 64-byte half or full line. wide=1 for 128 bytes.
+; Each iteration copies 64 bytes. wide = chunks per line minus one (0, 1, 2).
 ; Both buffers are 8-byte aligned. dec_skip_strip checks the row layout.
         .def _cv_copy_skip_c64x
 _cv_copy_skip_c64x: .cproc dst, src, wide
-        .reg count, more, step, stride, half
+        .reg count, more, step, stride, remaining, offset
         .reg a1h:a1l, a2h:a2l, a3h:a3l, a4h:a4l
         .reg a5h:a5l, a6h:a6l, a7h:a7l, a8h:a8l
         .no_mdep
         mvk 24, count
-        shl count, wide, count
+        mpy count, wide, offset
+        add count, offset, count
+        shl wide, 6, offset
         mvk 1280, stride
-  [wide] mvk 1216, stride
-        mv wide, half
-cv_strip_loop: .trip 24,48,24
+        sub stride, offset, stride
+        mv wide, remaining
+cv_strip_loop: .trip 24,72,24
         lddw *src[0], a1h:a1l
         lddw *src[1], a2h:a2l
         lddw *src[2], a3h:a3l
@@ -31,8 +33,10 @@ cv_strip_loop: .trip 24,48,24
         stdw a8h:a8l, *dst[7]
         mvk 64, step
         add src, step, src
-  [!half] mv stride, step
-        xor half, wide, half
+  [!remaining] mv stride, step
+        sub remaining, 1, offset
+  [!remaining] mv wide, offset
+        mv offset, remaining
         add dst, step, dst
         sub count, 1, count
         cmpgt count, 0, more
@@ -55,7 +59,7 @@ _cv_skip_edges_c64x: .cproc top, dbk, count
         zero zl
         mvk 48, topstep
         mvk 88, dbkstep
-cv_edges_loop: .trip 3,7
+cv_edges_loop: .trip 3,11
         add top, topstep, top
         add dbk, dbkstep, dbk
         stdw zh:zl, *top[0]

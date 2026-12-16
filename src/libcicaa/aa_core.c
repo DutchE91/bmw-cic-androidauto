@@ -46,8 +46,12 @@ typedef struct {
     mbedtls_ssl_context *ssl;       /* set after TLS: frames then encrypted */
     int enc;
     unsigned char rx[RXCAP]; size_t rxn;
-    unsigned char msg[RXCAP]; size_t msgn;     /* reassembled (decrypted) message */
-    int msg_ch, msg_flags, partial, hd;
+    unsigned char single[65536], *msg;
+    size_t msgn;
+    /* Only fragmented streams need storage beyond one read_msg call. */
+    struct { unsigned char *data; size_t n; int active; } frag[256];
+    unsigned allocated, pending, interleaved;
+    int msg_ch, msg_flags, hd;
     unsigned char tin[65536]; size_t tin_r, tin_w;
     unsigned char tout[65536]; size_t tout_n;
     /* video */
@@ -158,12 +162,13 @@ static int send_msg(aa_t *a, int ch, int ctrl, int msgid, const unsigned char *b
 static int read_msg(aa_t *a, int timeout_ms)
 {
     int waited = 0;
-    if (!a->partial) a->msgn = 0;
     for (;;) {
         while (a->rxn >= 4) {
             int ch = a->rx[0], fl = a->rx[1];
             size_t sz = ((size_t)a->rx[2] << 8) | a->rx[3];
             size_t hdr = ((fl & F_COMPLETE) == F_FIRST) ? 8 : 4;
+            int single = (fl & F_COMPLETE) == F_COMPLETE;
+            size_t cap = single ? sizeof a->single - 1 : RXCAP;
             if (a->rxn < hdr + sz) break;
             if (fl & F_ENC) {
                 if (!a->ssl) {
@@ -176,24 +181,65 @@ static int read_msg(aa_t *a, int timeout_ms)
                     g_aa_stale_frames++;
                     continue;
                 }
+            }
+            /* Preserve TLS record order, but never append PCM/control to an
+               unfinished video message. Dispatch complete frames immediately. */
+            if (a->pending > (unsigned)a->frag[ch].active) {
+                if (++a->interleaved <= 4)
+                    a->lg("AA interleave ch=%d flags=%02x video_pending=%u", ch, fl, (unsigned)a->frag[CH_VIDEO].n);
+            }
+            if (single) {
+                a->msg = a->single;
+                a->msgn = 0;
+            } else {
+                if (fl & F_FIRST) {
+                    if (!a->frag[ch].data) {
+                        if (a->allocated >= 8 || !(a->frag[ch].data = malloc(RXCAP + 1))) {
+                            a->lg("AA fragment storage exhausted ch=%d", ch);
+                            return -2;
+                        }
+                        a->allocated++;
+                    }
+                    if (a->frag[ch].active) a->lg("AA restarted fragment ch=%d", ch);
+                    else a->pending++;
+                    a->frag[ch].active = 1;
+                    a->frag[ch].n = 0;
+                } else if (!a->frag[ch].active) {
+                    a->lg("AA orphan fragment ch=%d flags=%02x", ch, fl);
+                    return -2;
+                }
+                a->msg = a->frag[ch].data;
+                a->msgn = a->frag[ch].n;
+            }
+            if (fl & F_ENC) {
                 tin_push(a, a->rx + hdr, sz);
                 for (;;) {
-                    int r = mbedtls_ssl_read(a->ssl, a->msg + a->msgn, sizeof a->msg - a->msgn);
-                    if (r > 0) { a->msgn += (size_t)r; continue; }
+                    int r = mbedtls_ssl_read(a->ssl, a->msg + a->msgn, cap + 1 - a->msgn);
+                    if (r > 0) {
+                        a->msgn += (size_t)r;
+                        if (a->msgn > cap) { a->lg("AA rx overflow ch=%d", ch); return -2; }
+                        continue;
+                    }
                     if (r == MBEDTLS_ERR_SSL_WANT_READ) break;
                     { char e[96]; mbedtls_strerror(r, e, sizeof e); a->lg("AA decrypt -0x%04x %s", -r, e); }
                     return -4;
                 }
             } else {
-                if (a->msgn + sz > sizeof a->msg) { a->lg("AA rx overflow"); return -2; }
+                if (a->msgn + sz > cap) { a->lg("AA rx overflow"); return -2; }
                 memcpy(a->msg + a->msgn, a->rx + hdr, sz);
                 a->msgn += sz;
             }
             memmove(a->rx, a->rx + hdr + sz, a->rxn - hdr - sz);
             a->rxn -= hdr + sz;
             a->msg_ch = ch; a->msg_flags = fl;
-            a->partial = !(fl & F_LAST);
-            if (!a->partial) return 1;
+            if (single) return 1;
+            if (fl & F_LAST) {
+                a->frag[ch].active = 0;
+                a->frag[ch].n = 0;
+                a->pending--;
+                return 1;
+            }
+            a->frag[ch].n = a->msgn;
         }
         if (waited >= timeout_ms) return 0;
         {
@@ -823,6 +869,11 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
         }
     }
 out:
+    {
+        int ch;
+        lg("AA rx interleaved=%u pending=%u", a->interleaved, a->pending);
+        for (ch = 0; ch < 256; ch++) free(a->frag[ch].data);
+    }
     mic_session_end();
     audio_close();
     av_close();

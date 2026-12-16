@@ -179,22 +179,45 @@ static int words_file(const char *path)
     return 0;
 }
 
-/* "hdwords FILE" (C1A, 720p opt-in): vddSetupDecoder also checks the height against 576
- * ("mvk 0x240,b6" right after the width check at 0x81f147e4). Car 2026-12-15: every 1280x720
- * session ended in "vddSetupDecoder: Unsupported picture size (1280 x 720)". 576 -> 720. */
-static int hdwords_file(const char *path)
+/* The blob changes the file size. Use the selected profile and check the
+ * vddSetupDecoder instruction sequence before touching the temporary copy.
+ * Return 2 on a failed write: the image must then be discarded. */
+static int hdwords_file(const char *path, const char *profile)
 {
-    static const struct Word hw = { 0x094524L, 0x0301202au, 0x0301682au };
-    unsigned char b[4]; unsigned w; int fd = open(path, O_RDWR);
+    unsigned char b[16];
+    int fd, k;
+    long off;
+    unsigned width, height;
+    for (k = 0; k < N(kImage); k++)
+        if (!strcmp(profile, kImage[k].name)) break;
+    if (k == N(kImage)) return 1;
+    off = kImage[k].w[0].off;
+    fd = open(path, O_RDWR);
     if (fd < 0) { printf("HDWORDS open %s err=%d\n", path, errno); return 1; }
-    if (lseek(fd, hw.off, SEEK_SET) != hw.off || read_full(fd, b, 4) != 4) { printf("HDWORDS read failed\n"); close(fd); return 1; }
-    w = be32(b);
-    if (w == hw.new_w) { printf("HDWORDS_OK height 720 (already)\n"); close(fd); return 0; }
-    if (w != hw.old_w) { printf("HDWORDS unknown word at 0x%lx: %08x\n", hw.off, w); close(fd); return 1; }
-    put_be32(b, hw.new_w);
-    if (lseek(fd, hw.off, SEEK_SET) != hw.off || write_full(fd, b, 4) != 4) { printf("HDWORDS write failed err=%d\n", errno); close(fd); return 1; }
-    fsync(fd); close(fd);
-    printf("HDWORDS_OK height 576 -> 720\n");
+    if (lseek(fd, off, SEEK_SET) != off || read_full(fd, b, sizeof b) != sizeof b) {
+        printf("HDWORDS %s read failed\n", profile); close(fd); return 1;
+    }
+    width = be32(b); height = be32(b + 12);
+    if ((width != 0x02028029u && width != kImage[k].w[0].new_w && width != kImage[k].w[0].old_w)
+        || be32(b + 4) != 0x01940ad9u || be32(b + 8) != 0x02900adbu
+        || (height != 0x0301202au && height != 0x0301682au)) {
+        printf("HDWORDS %s unknown sequence at 0x%lx\n", profile, off);
+        close(fd); return 1;
+    }
+    /* Some loaders only raise the width to 800. Ensure both bounds. */
+    if (width != 0x02028029u || height != 0x0301682au) {
+        put_be32(b, 0x02028029u);
+        put_be32(b + 12, 0x0301682au);
+        if (lseek(fd, off, SEEK_SET) != off || write_full(fd, b, sizeof b) != sizeof b
+            || lseek(fd, off, SEEK_SET) != off || read_full(fd, b, sizeof b) != sizeof b
+            || be32(b) != 0x02028029u || be32(b + 4) != 0x01940ad9u
+            || be32(b + 8) != 0x02900adbu || be32(b + 12) != 0x0301682au) {
+            printf("HDWORDS %s write/verify failed\n", profile); close(fd); return 2;
+        }
+        fsync(fd);
+    }
+    close(fd);
+    printf("HDWORDS_OK %s 1280x720 height at 0x%lx\n", profile, off + 12);
     return 0;
 }
 
@@ -213,7 +236,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(mode, "verify") && argc > 3) return same(argv[2], argv[3]);
     if (!strcmp(mode, "words") && argc > 2) return words_file(argv[2]);
-    if (!strcmp(mode, "hdwords") && argc > 2) return hdwords_file(argv[2]);
+    if (!strcmp(mode, "hdwords") && argc > 2) return hdwords_file(argv[2], argc > 3 ? argv[3] : "C1A");
     if (!strcmp(mode, "linked") && argc > 2) return linked(argv[2]);
     if (!strcmp(mode, "on") && argc > 2) {
         struct stat a, b;

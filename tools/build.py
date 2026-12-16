@@ -279,7 +279,7 @@ def c64avc_blob(b, image):
     shim.mkdir(parents=True, exist_ok=True)
     (shim / 'python3').write_text('#!/bin/sh\nexec "%s" "$@"\n' % Path(sys.executable).as_posix())
     env = dict(os.environ, BUILD=out.as_posix(), IMAGE=image, TI_CGT=root.as_posix())
-    if HD and image == '2363004':
+    if HD:
         env['EXTRA_CFLAGS'] = env.get('EXTRA_CFLAGS', '') + ' -DC64AVC_TEST_720P'
     env['PATH'] = str(shim) + os.pathsep + env.get('PATH', '')
     r = subprocess.run([git_bash(), '-c', 'PATH="$(cygpath -u "$0" 2>/dev/null || echo "$0"):$PATH"; chmod +x "$0/python3"; exec bash "$1"',
@@ -305,7 +305,7 @@ def main():
     global HD
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', default=str(ROOT / 'out'))
-    ap.add_argument('--hd', action='store_true', help='C1A only: decode 720p and display the top 1280x480')
+    ap.add_argument('--hd', action='store_true', help='C1A and C13: decode 720p and display the top 1280x480')
     args = ap.parse_args()
     HD = args.hd
     out = Path(args.out)
@@ -340,7 +340,7 @@ def main():
     # port's dspload (third_party/cpl/dspload) at install time.
     (pay / 'cpldsp').mkdir()
     if HD:
-        (pay / 'cpldsp' / 'hd.on').write_bytes(b'2363004\n')
+        (pay / 'cpldsp' / 'hd.on').write_bytes(b'2363004 2356132\n')
     shutil.copyfile(ROOT / 'third_party' / 'cpl' / 'dspload', pay / 'cpldsp' / 'dspload')
     for img, name in (('2356132', 'h264blob.bin'), ('2363004', 'h264blob_2363004.bin')):
         data, info = c64avc_blob(b, img)
@@ -360,7 +360,7 @@ def main():
     print(f'USB stick content ready in {usb}')
     # Release zip: extract to the root of the stick. Includes the license texts
     # (libcicaa.so contains mbed TLS, Apache-2.0).
-    variant = '-720p-C1A' if HD else ''
+    variant = '-720p-C1A-C13' if HD else ''
     rel = out / f'AAPlugin-{ver}{variant}-usb.zip'
     with zipfile.ZipFile(rel, 'w', zipfile.ZIP_DEFLATED) as z:
         for f in sorted(usb.rglob('*')):
@@ -370,7 +370,7 @@ def main():
         z.write(ROOT / 'NOTICE.md', 'AAPLUGIN-NOTICE.md')
         z.write(mbedtls / 'LICENSE', 'MBEDTLS-LICENSE.txt')
         z.writestr('AAPLUGIN-INSTALL.txt',
-                   f'AAPlugin {ver} - Android Auto for BMW CIC HIGH (CIC C1A, HmiMain 9283417A)\r\n'
+                   f'AAPlugin {ver} - Android Auto for BMW CIC HIGH (CIC C1A or C13)\r\n'
                    'Extract everything to the root of a FAT32 USB stick, add your AA head-unit\r\n'
                    'certificate as AAHU.CRT + AAHU.KEY (PEM), plug it in and restart the CIC.\r\n'
                    'Details: https://github.com/josemalm32/bmw-cic-androidauto\r\n')
