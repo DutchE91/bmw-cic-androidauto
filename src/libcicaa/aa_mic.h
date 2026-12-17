@@ -2,20 +2,9 @@
  * output. Included by aa_audio.h. Tested on CIC HIGH C16A (E9x LCI) as a separate module first
  * (libcicmic, 1.2c-1.5); this is the same logic inside libcicaa.
  *
- * Car findings (details: docs/hallazgos):
- * - The car microphone is io-audio capture device 0 ("FACBMIC", 4 voices); speech is on voice 2.
- *   It only carries signal while audio connection 0x31 is active (the one BMW voice control
- *   requests). The plugin switches 0x31 on the HMI thread; libcicaa only says what it wants
- *   (cicaa_speech_want()).
- * - When 0x31 comes up, BMW's speech service (scp) opens the capture device too, and the first
- *   opener wins. So capture is opened when the AA picture starts (cicaa_mic_hold(1) from the
- *   plugin) and kept open until it stops.
- * - Channel 5 (Assistant answers, navigation prompts) is 16 kHz mono PCM. The DSP path only
- *   takes AAC media, so it was never audible. It is played on io-audio playback device 1
- *   ("FABSDS", the BMW prompt output), which is audible while 0x31 is active.
- * - Channel 5 arrives faster than real time and per utterance (AV start/stop): keep 0x31 until
- *   everything is played; hold 4 s after the microphone closes so the answer does not need
- *   another C4 <-> 0x31 switch (1-2 s each); prebuffer 0.35 s per utterance. */
+ * FACBMIC remains open while AA is visible. The plugin can request 0x2E
+ * before the phone opens channel 7. Assistant replies and navigation on
+ * channel 5 share FABNavi (0x58), with priority over the post-mic hold. */
 #ifdef CICAA_HOST_TEST
 /* Host test build: no io-audio. Same behaviour as before the microphone: refuse the open. */
 static volatile int g_speech_want;
@@ -232,9 +221,7 @@ static void voice_start(void)
 }
 
 /* Speech mode, evaluated in every session-loop pass (mic_poll, <= 20 ms), so AA voice and
- * navigation prompts (channel 5) also play when the microphone capture is busy/unavailable: 0x31 wanted while the phone has the
- * microphone open, while AA voice is playing (and shortly after), and 4 s after the microphone
- * closed (the answer follows without another source switch). */
+ * prompts can play without capture. Hold the mic route for 4 s unless a reply arrives. */
 static unsigned g_last_w1, g_last_voice_ms;
 static void speech_tick(void)
 {
@@ -308,7 +295,7 @@ static void mic_detect(const short *in, int n)
  * One line per second while the phone has the microphone open, during speech mode and for
  * 3 s after the capture starts; otherwise one line every 10 s. Peak and mean |x| for each of
  * the 4 FACBMIC voices (the microphone should be voice 2), so the log shows whether real
- * sound arrives, only zeros (no 0x31 route) or the voice sits on another slot. */
+ * sound arrives, only zeros (no mic route) or the voice sits on another slot. */
 static unsigned g_md_t0, g_md_last, g_md_err, g_md_reads, g_md_frames;
 static unsigned g_md_peak[MIC_VOICES];
 static unsigned long g_md_sum[MIC_VOICES];
@@ -430,7 +417,7 @@ static void *mic_thread(void *arg)
     return 0;
 }
 
-/* Session ended (phone gone, possibly mid-voice): no open microphone, no hold, no 0x31. */
+/* Session ended (phone gone, possibly mid-voice): no open microphone, no hold, no mic request. */
 static void mic_session_end(void)
 {
     g_mic_on = 0; g_mic_hold_until = 0; g_mic_unacked = 0;
@@ -478,7 +465,7 @@ static int microphone_dispatch(aa_t *a, int id, const unsigned char *b, size_t n
     memset(&r, 0, sizeof r); pb_u(&r, 1, 0); pb_u(&r, 2, g_mic_cap_run ? 0 : 1);
     if (g_mic_cap_run) {
         g_det_reset = 1; g_mic_r = g_mic_w; g_mic_unacked = 0; g_mic_maxun = (int)maxun; g_mic_sent = g_mic_acks = 0;
-        g_mic_on = 1;                             /* capture thread: speech mode -> plugin requests 0x31 */
+        g_mic_on = 1;                             /* capture thread: speech mode -> plugin requests 0x2E */
         a->lg("MIC open (max_unacked=%lu) -> streaming car microphone (usb_media=%d speech_want=%d)", maxun, g_usb_media, g_speech_want);
     } else a->lg("MIC open refused: no AA picture, capture not running");
     return send_msg(a, 7, 0, 0x8006, r.b, r.n) != 0;
@@ -490,6 +477,8 @@ static void mic_poll(aa_t *a)
     int k;
     if (!g_mic_lg) g_mic_lg = a->lg;              /* voice: logs before channel 7 was ever opened */
     speech_tick();
+    /* The session thread owns the read cursor. Discard idle capture here too. */
+    if (!g_mic_on) g_mic_r = g_mic_w;
     for (k = 0; k < 8 && g_mic_on && g_mic_unacked < g_mic_maxun; k++) {
         static unsigned char p[8 + MIC_CHUNK];
         unsigned long long ts; unsigned i, w = g_mic_w, r = g_mic_r;

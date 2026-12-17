@@ -90,9 +90,7 @@ int access(const char*, int);
 struct timespec { long tv_sec; long tv_nsec; };
 int clock_gettime(int, struct timespec*);
 int nanosleep(const struct timespec*, struct timespec*);
-unsigned int sleep(unsigned int);
 int pthread_create(int*, const void*, void* (*)(void*), void*);
-int pthread_detach(int);
 int pthread_join(int, void**);
 int pthread_self(void);
 int pthread_mutex_init(void*, const void*);
@@ -237,11 +235,6 @@ static void ui(bmw::PluginApp* a, unsigned m, const char* v) {
     b[n] = 0;
     UiGuard g; a->updateModel(m, b);
 }
-static int spawn(void* (*fn)(void*)) {
-    int tid = 0; int rc = pthread_create(&tid, 0, fn, 0);
-    if (rc == 0) pthread_detach(tid);
-    return rc;
-}
 static const char* snap(const char* src, char* buf, unsigned int cap) {
     unsigned int i = 0;
     if (src) for (; i + 1 < cap && src[i]; ++i) buf[i] = src[i];
@@ -263,7 +256,7 @@ static fn_str g_aa_status = 0, g_aa_result = 0;
 static fn_input g_aa_input = 0;
 typedef void (*fn_vint)(int);
 static fn_vint g_aa_mic_hold = 0;          /* libcicaa: hold the car microphone while AA is shown */
-static fn_int g_aa_speech_want = 0;        /* libcicaa: 1 = audio connection 0x31 needed */
+static fn_int g_aa_speech_want = 0;        /* libcicaa: 1 = mic, 2 = playback */
 static fn_int g_aa_lost = 0;               /* libcicaa: last session broke (optional export) */
 /* Reconnect after a broken session (issue 45), also with Autoconnect off: attempts left, and
  * whether AA was off screen when it broke (then it comes back in the background). */
@@ -271,9 +264,16 @@ static volatile int g_recover_n = 0, g_recover_hidden = 0;
 static volatile int g_user_off = 0;        /* Disconnect pressed: no autoconnect until Connect */
 static fn_void g_aa_project = 0;
 static volatile int g_aa_polling = 0;
-/* aa_poll_thread is detached and its code is in this .so: aap_destroy asks it to stop and waits for it
-   (the CarPlay fork's CPPlugin fix, gozmanyoni 9ca64cf), else HmiMain may run unloaded code. */
-static volatile int g_poll_alive = 0, g_poll_quit = 0;
+/* HMI owns the join handle across reconnects. A finished poll still needs a join. */
+static int g_poll_tid, g_poll_joinable;
+static volatile int g_poll_quit;
+static int poll_join() {
+    if (!g_poll_joinable) return 1;
+    int rc = pthread_join(g_poll_tid, 0);
+    if (rc) { alog_val("AA poll join failed", rc); return 0; }
+    g_poll_joinable = 0;
+    return 1;
+}
 static volatile int g_live_disp = 0;      /* AA video on screen */
 static volatile int g_live_user = 0;      /* user wants AA on screen */
 static volatile int g_focus_left = 0;     /* AA display was left by a focus loss (MENU, PDC...) */
@@ -452,9 +452,35 @@ static int iba_event(IbaOp op, unsigned h, int ok) {
     if (accepted) { alog_val(kIbaNames[op], ok); }
     return accepted;
 }
+/* Read HighSyncConnectionTableExt only on the owner thread. The validity
+ * getter on C13 and C1A reads the word at +100. Never cache the row pointer. */
+static unsigned long g_audio_table_vptr;
+static int audio_listed(unsigned id) {
+    if (!g_audio_table_vptr || !g_iba_cm || pthread_self() != g_iba_tid) return -1;
+    const unsigned char* table = (const unsigned char*)iba_cm(0x890);
+    if (*(const unsigned long*)table != g_audio_table_vptr || !*(const unsigned*)(table+100)) return -1;
+    unsigned count = table[116];
+    const unsigned char* rows = *(const unsigned char* const*)(table+132);
+    if (count && (!rows || ((unsigned long)rows & 3))) return -1;
+    for (unsigned i=0; i<count; ++i)
+        if (*(const unsigned short*)(rows + i*8) == id) return 1;
+    return 0;
+}
+static void audio_table_changed(void*, void*);
+static int iba_list(void*, unsigned, void*, int);
+static void audio_table_init() {
+    void* self = dlopen(0, 2);
+    unsigned long sym = self ? (unsigned long)dlsym(self, "_ZTVN20CPxyConnectionMaster27CHighSyncConnectionTableExtE") : 0;
+    if (!sym || (sym & 3) || *(unsigned long*)iba_cm(0x890) != sym + 8) {
+        alog("audio: connection table unavailable"); return;
+    }
+    g_audio_table_vptr = sym + 8;
+    alog_val("audio: connection table listener", iba_list(g_iba_cm, 0x890, (void*)&audio_table_changed, 1));
+}
+static int media_result(unsigned short h, int ok);
 static int speech_result(int release, unsigned short h, int ok);
-static void iba_audio_ack(void*, unsigned short h) { if (!speech_result(0, h, 1)) iba_event(IBA_AUDIO, h, 1); }
-static void iba_audio_err(void*, unsigned short h, unsigned char) { if (!speech_result(0, h, 0)) iba_event(IBA_AUDIO, h, 0); }
+static void iba_audio_ack(void*, unsigned short h) { if (!speech_result(0, h, 1) && !media_result(h, 1)) iba_event(IBA_AUDIO, h, 1); }
+static void iba_audio_err(void*, unsigned short h, unsigned char) { if (!speech_result(0, h, 0) && !media_result(h, 0)) iba_event(IBA_AUDIO, h, 0); }
 static void iba_release_ack(void*, unsigned short h) { if (!speech_result(1, h, 1)) iba_event(IBA_RELEASE, h, 1); }
 static void iba_release_err(void*, unsigned short h, unsigned char) { if (!speech_result(1, h, 0)) iba_event(IBA_RELEASE, h, 0); }
 static int iba_signatures() {
@@ -495,6 +521,7 @@ static int iba_check(bmw::PluginApp* app) {
     IBA_LIST(g_iba_cm, 0x7ec, iba_release_ack)
     IBA_LIST(g_iba_cm, 0x78c, iba_release_err)
 #undef IBA_LIST
+    audio_table_init();
     g_iba.checked(); alog("CHECK_OK"); return 1;
 }
 static unsigned iba_handle() {
@@ -886,57 +913,106 @@ static void iba_run_noop(void*) {}
 static unsigned long g_iba_run_vt[12];
 static const unsigned long kExecVptr = 0x0922d2b8UL, kExecLoop = 0x08d5fce4UL;
 typedef void* (*IbaCurrentPU)();
-/* CProcUnit executor member: 0x3c8 on E9x-family builds, 0x3b8 on the 2010 C13 build
- * (C13 HmiMain: pu+0x3b8 passed to the executor add, same pattern as E9x pu+0x3c8). */
-static unsigned long iba_pu_exec_off() { return g_iba_profile && g_iba_profile->xlat == kXlatC13 ? 0x3b8UL : 0x3c8UL; }
+/* Resolve once per app instance. Never follow an unverified candidate pointer. */
+static unsigned g_exec_offset;
+static unsigned executor_offset(void* pu, unsigned long vptr, unsigned long loop) {
+    if (!pu || !vptr || !loop) return 0;
+    for (unsigned i = 0xfc; i < 0x800; i += 4) {
+        /* First try the common offset, then the remaining aligned slots. */
+        if (i == 0x3c8) continue;
+        unsigned off = i == 0xfc ? 0x3c8 : i;
+        unsigned long* ex = *(unsigned long**)iba_off(pu, off);
+        if ((unsigned long)ex == vptr && ex[5] == loop) return off;
+    }
+    return 0;
+}
 static void iba_capture_pu() {
+    g_iba_marshal_ok = 0;
     if (!iba_profile_select()) return;
     void* pu = ((IbaCurrentPU)iba_a(0x08d5c528UL))();
-    if (!pu) return;
-    unsigned long* ex = *(unsigned long**)iba_off(pu, iba_pu_exec_off());
-    if ((unsigned long)ex != iba_a(kExecVptr) || ex[5] != iba_a(kExecLoop)) return;
+    g_exec_offset = executor_offset(pu, iba_a(kExecVptr), iba_a(kExecLoop));
+    if (!g_exec_offset) { alog("HMI: no verified executor, queue disabled"); return; }
+    alog_val("HMI: executor offset", g_exec_offset);
     g_iba_pu = pu; g_iba_marshal_ok = 1;
 }
+enum { TASK_DISPLAY = 1, TASK_AUX = 2 };
+static int g_running, g_deferred;
+static unsigned long g_queued_ms;
+static void aux_tick();
+static void executor_stats(unsigned long start, unsigned long wait, int tasks) {
+    static unsigned long since, count, max_wait, max_run;
+    unsigned long run = (unsigned long)mono_ms() - start;
+    if (!count) since = start;
+    ++count;
+    if (wait > max_wait) max_wait = wait;
+    if (run > max_run) max_run = run;
+    if (wait >= 5000 || run >= 1000) {
+        alog_val("HMI: slow tasks", tasks);
+        alog_val("HMI: wait ms", wait);
+        alog_val("HMI: run ms", run);
+    }
+    if (start - since >= 60000) {
+        alog_val("HMI: jobs", count);
+        alog_val("HMI: max wait ms", max_wait);
+        alog_val("HMI: max run ms", max_run);
+        count = max_wait = max_run = 0;
+    }
+}
 static void iba_cb(void* epoch, int, void* runnable) {
+    unsigned long start = mono_ms();
     pthread_mutex_lock(g_iba_queue_mtx);
     if ((unsigned long)epoch != g_iba_epoch || auto_is_shutdown()) { g_iba_pending = 0; pthread_mutex_unlock(g_iba_queue_mtx); return; }
+    int tasks = g_running = g_iba_pending;
+    unsigned long wait = start - g_queued_ms;
     pthread_mutex_unlock(g_iba_queue_mtx);
     int pu_ok = pthread_self() == g_hmi_tid && runnable == (void*)g_iba_run && ((IbaCurrentPU)iba_a(0x08d5c528UL))() == g_iba_pu;
     if (!pu_ok) { g_iba_msg = "HMI thread not verified"; auto_fail_control("CIC thread not verified."); }
-    else { g_iba_tid = pthread_self(); auto_tick(g_app); }
-    pthread_mutex_lock(g_iba_queue_mtx); g_iba_pending = 0; pthread_mutex_unlock(g_iba_queue_mtx);
+    else {
+        g_iba_tid = pthread_self();
+        if (tasks & TASK_DISPLAY) auto_tick(g_app);
+        if ((tasks & TASK_AUX) && !auto_is_shutdown()) aux_tick();
+        executor_stats(start, wait, tasks);
+    }
+    pthread_mutex_lock(g_iba_queue_mtx); g_running = g_iba_pending = 0; pthread_mutex_unlock(g_iba_queue_mtx);
 }
-static int iba_queue() {
+static int iba_queue(int task) {
     if (!g_iba_marshal_ok || !g_iba_queue_ready) return 0;
     pthread_mutex_lock(g_iba_queue_mtx);
-    if (g_iba_pending) { pthread_mutex_unlock(g_iba_queue_mtx); return 0; }
+    /* Merge queued work. The 100 ms worker picks up arrivals during dispatch
+       without recycling the active runnable inside its own callback. */
+    task |= g_deferred;
+    if (!task) { pthread_mutex_unlock(g_iba_queue_mtx); return 1; }
+    g_deferred = 0;
+    if (g_iba_pending) {
+        if (g_running) g_deferred = task;
+        else g_iba_pending |= task;
+        pthread_mutex_unlock(g_iba_queue_mtx);
+        return 1;
+    }
     for (unsigned i = 0; i < 16; ++i) g_iba_run[i] = 0;
     for (unsigned i = 0; i < 12; ++i) g_iba_run_vt[i] = (unsigned long)&iba_run_noop;
     g_iba_run[0] = (unsigned long)g_iba_run_vt;
-    g_iba_pending = 1;
+    g_iba_pending = task; g_queued_ms = mono_ms();
     typedef int (*Add)(void*, void*, void*, int, void*);
-    int id = ((Add)iba_a(0x08d5f9a4UL))(iba_off(g_iba_pu, iba_pu_exec_off()), (void*)g_iba_epoch, (void*)&iba_cb, 0, (void*)g_iba_run);
+    int id = ((Add)iba_a(0x08d5f9a4UL))(iba_off(g_iba_pu, g_exec_offset), (void*)g_iba_epoch, (void*)&iba_cb, 0, (void*)g_iba_run);
     if (id == -1) g_iba_pending = 0;
     pthread_mutex_unlock(g_iba_queue_mtx);
     return id != -1;
 }
 
-/* ---------------- microphone route + autoconnect (second HMI-thread job) ----------------
+/* ---------------- microphone route + autoconnect (shared HMI executor) ----------------
  * A small thread (started in aap_create) watches three things every 100 ms:
  *  - AA picture on/off -> cicaa_mic_hold(): libcicaa keeps the car microphone (io-audio
  *    FACBMIC) open while AA is shown, because BMW's speech service grabs it as soon as
  *    connection 0x31 comes up and the first opener wins.
- *  - cicaa_speech_want(): libcicaa needs audio connection 0x31 (car microphone + speech output)
- *    while the phone listens or AA voice plays. 0x31 replaces C4 (music mutes, as with BMW
- *    voice control); after the release C4 does not come back by itself, so it is requested
- *    again (AA Audio mode only; in BT Audio mode the CIC's own source plays on).
+ *  - Steering PTT anticipates the mic request. The phone then selects 0x2E for
+ *    listening or 0x58 for playback. Restore AA media after speech if needed.
  *  - autoconnect: 10 s after the plugin start, then every 2 s while no AA session runs, the
  *    Connect button is pressed for the user (only when Autoconnect is on in the menu, not after Disconnect).
- * The connection calls must run on the HMI thread: same executor as iba_queue(), own runnable. */
+ * The connection calls must run on the HMI thread: one shared runnable for display and audio. */
 static bool onConnect(void* obj, const bmw::Parcel&);
-static unsigned long g_aux_run[16], g_aux_run_vt[12], g_aux_parcel[16];
-static unsigned long g_aux_mtx[16];
-static int g_aux_mtx_ok = 0, g_aux_pending = 0, g_speech_have = 0;
+static unsigned long g_aux_parcel[16];
+static int g_speech_have = 0;
 static volatile int g_aux_job_connect = 0;
 /* Audio connection for each speech want level, from the CicHighEceUsaSecond connection table
  * (0x9945e80): 1 (microphone open/hold) 0x2E = eSRC_MIC -> eSNK_SDS (car microphone to the CIC);
@@ -956,11 +1032,11 @@ static int g_dra_mode;
 static int speech_scope() { return g_dra_mode ? g_aa_polling : g_live_disp; }
 /* Speech connections as the CarPlay port (bmw-cic-mmi cpl_hmi.cpp prompt_tick/voice_tick):
  * one request at a time, the next only after the CIC answered (audio ack/error listeners, by
- * handle) or SPEECH_ACK_MS passed (taken as granted / released); refused -> retried
+ * handle) or SPEECH_ACK_MS passed (check the table before granting); refused -> retried
  * SPEECH_TRIES times SPEECH_RETRY_MS apart; kept SPEECH_HOLD_MS after the last "wanted".
  * libcicaa writes FABNavi only between cicaa_voice_connection(1) (0x58 granted) and (0) (right
  * before its release). 2026-12-16: the CIC reset at a navigation prompt right after the
- * 0x58 request while FABNavi was already being written. HMI thread only (aux_cb). */
+ * 0x58 request while FABNavi was already being written. HMI thread only (aux_tick). */
 #define SPEECH_ACK_MS   2000
 #define SPEECH_HOLD_MS  300
 #define SPEECH_RETRY_MS 1000
@@ -971,11 +1047,18 @@ static fn_vint g_aa_voice_conn = 0;            /* libcicaa: cicaa_voice_connecti
 static fn_vint g_aa_mic_conn = 0;              /* libcicaa: cicaa_mic_connection (optional): mic voice detection gate */
 static void dsess_rebuild(const char* why);
 static int speech_in_flight() { return g_sp.st == SP_REQ || g_sp.st == SP_REL; }
+/* Cover phone startup only. Never displace a prompt or extend an actual mic session. */
+#define SPEECH_PTT_MS 2500u
+static volatile unsigned long g_ptt_at;
 static int speech_target() {
-    int want = speech_scope() && g_aa_speech_want ? g_aa_speech_want() : 0;
+    if (!speech_scope() || !g_aa_speech_want) return 0;
+    int want = g_aa_speech_want();
+    unsigned long at = g_ptt_at;
+    if (!want && at && g_live_disp && (unsigned long)mono_ms() - at < SPEECH_PTT_MS)
+        return SPEECH_CONN_MIC;
     return speech_conn(want);
 }
-/* aux_thread: does aux_cb have speech work to do? */
+/* aux_thread: does aux_tick have speech work to do? */
 static int speech_needs_tick() {
     if (speech_in_flight()) return 1;
     int t = speech_target(), held = g_sp.st == SP_ON ? g_sp.conn : 0;
@@ -1008,7 +1091,7 @@ static void speech_refused(long now) {
 static int speech_result(int release, unsigned short h, int ok) {
     if (!speech_in_flight() || h != g_sp.h || release != (g_sp.st == SP_REL)) return 0;
     if (pthread_self() != g_iba_tid) { g_iba_suspended = 1; return 1; }
-    if (g_sp.st == SP_REQ) { if (ok) speech_granted(); else speech_refused(mono_ms()); }
+    if (g_sp.st == SP_REQ) { if (ok) { alog_val("speech: confirmed conn", g_sp.conn); alog_val("speech: listed at ACK", audio_listed(g_sp.conn)); speech_granted(); } else speech_refused(mono_ms()); }
     else speech_released(ok);
     return 1;
 }
@@ -1031,8 +1114,17 @@ static void speech_apply() {
     if (target != g_sp.want_conn) { g_sp.want_conn = target; g_sp.tries = 0; g_sp.retry_at = 0; }
     if (speech_in_flight()) {
         if (now - g_sp.since <= SPEECH_ACK_MS) return;
-        if (g_sp.st == SP_REQ) { alog("speech: no answer to the request, taken as granted"); speech_granted(); }
-        else { alog("speech: no answer to the release, taken as released"); speech_released(1); }
+        if (g_sp.st == SP_REQ) {
+            int listed = audio_listed(g_sp.conn);
+            alog_val("speech: no ACK, listed", listed);
+            if (listed == 1) speech_granted();
+            else speech_refused(now);
+        }
+        else {
+            int listed = audio_listed(g_sp.conn);
+            alog_val("speech: release timeout, listed", listed);
+            speech_released(listed == 0);
+        }
         return;
     }
     if (!g_iba_cm) {                                   /* MICDBG: route can never come up */
@@ -1072,6 +1164,51 @@ static int g_dspaux_pid = 0, g_dspaux_set = 0, g_dspaux_failed = 0;   /* set: AU
 static char g_dspaux_mode = 0;                                         /* 'd' dec2, 'a' aux1 running */
 static long g_dsess_ms = 0, g_dspaux_ms = 0;
 static unsigned short g_dsess_h = 0;
+/* g_dsess_conn is the requested ID, retained for cleanup even after a timeout.
+ * Only a matching callback or a positive table lookup confirms a route. */
+enum MediaStatus { MEDIA_IDLE, MEDIA_PENDING, MEDIA_ACK, MEDIA_LISTED, MEDIA_REFUSED, MEDIA_UNKNOWN };
+static volatile MediaStatus g_media_status = MEDIA_IDLE;
+static volatile unsigned long g_media_since;
+static int media_result(unsigned short h, int ok) {
+    if (pthread_self() != g_iba_tid || h != g_dsess_h ||
+        (g_media_status != MEDIA_PENDING && g_media_status != MEDIA_UNKNOWN)) return 0;
+    g_media_status = ok ? MEDIA_ACK : MEDIA_REFUSED;
+    alog_val(ok ? "dsp audio: confirmed conn" : "dsp audio: refused conn", g_dsess_conn);
+    return 1;
+}
+static int media_request(int id) {
+    typedef int (*Build)(void*, unsigned short, unsigned short);
+    g_dsess_h = (unsigned short)iba_handle();
+    g_dsess_conn = id;
+    g_media_since = mono_ms();
+    g_media_status = MEDIA_PENDING;
+    int rc = ((Build)iba_a(0x08b9d308UL))(iba_cm(0x6c8), g_dsess_h, (unsigned short)id);
+    if (!rc) {
+        g_media_status = MEDIA_REFUSED;
+        alog_val("dsp audio: request not sent", id);
+    }
+    return rc;
+}
+static bool media_check_due() {
+    return g_media_status == MEDIA_PENDING && (unsigned long)mono_ms() - g_media_since >= 8000UL;
+}
+static void media_verify() {
+    if (!media_check_due()) return;
+    int listed = audio_listed(g_dsess_conn);
+    alog_val("dsp audio: no ACK after 8s, listed", listed);
+    g_media_status = listed == 1 ? MEDIA_LISTED : MEDIA_UNKNOWN;
+}
+static void audio_table_changed(void*, void*) {
+    if (pthread_self() != g_iba_tid || !g_dsess_conn) return;
+    if (g_media_status == MEDIA_UNKNOWN && audio_listed(g_dsess_conn) == 1) {
+        g_media_status = MEDIA_LISTED;
+        alog_val("dsp audio: listed after timeout", g_dsess_conn);
+    }
+}
+static bool media_confirmed() {
+    return g_media_status == MEDIA_ACK || g_media_status == MEDIA_LISTED;
+}
+
 #define DRA_STALL_FLAG "/dev/shmem/aadra_stall"     /* aadsp ring: DSP stopped pulling, rebuild conn */
 /* For the whole AA session, not only while the picture is shown: MENU (or any other car
  * screen) hid the picture and the music stopped with it (car test). As with Bluetooth
@@ -1089,7 +1226,7 @@ static bool route_allowed(unsigned long age, bool shown, bool voice, bool writer
     return age <= 2500UL && shown && !voice && writer && conn == 0x80;
 }
 static int dsess_dirty() {
-    if (route_due(g_start_route_ms, mono_ms())) return 1;
+    if (media_check_due() || route_due(g_start_route_ms, mono_ms())) return 1;
     return dsess_want() ? (!g_dsess_conn || g_dspaux_pid || file_exists(DRA_STALL_FLAG))
                         : (g_dsess_pid || g_dsess_conn || g_dsess_old || g_dspaux_pid || g_dspaux_set);
 }
@@ -1106,21 +1243,26 @@ static void dsess_rebuild(const char* why) {
     last = mono_ms();
     int rc = ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), g_dsess_h, (unsigned short)g_dsess_conn);
     alog(why); alog_val("dsp audio: rebuild remove rc", rc);
-    g_dsess_h = (unsigned short)iba_handle();
-    rc = ((Connection)iba_a(0x08b9d308UL))(iba_cm(0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
+    rc = media_request(g_dsess_conn);
     alog_val("dsp audio: rebuild build rc", rc); alog_val("dsp audio: handle", g_dsess_h);
 }
-/* aadsp aux still running? Reaps it and keeps g_dspaux_set in step: 1 while running, 0 done. */
+/* HMI thread: retain ownership until a later tick reaps the child. */
+static int g_dspaux_timed_out;
 static int dspaux_poll() {
     if (g_dspaux_pid <= 0) return 0;
     int st = 0, r = waitpid(g_dspaux_pid, &st, WNOHANG);
+    if (r < 0 && errno == EINTR) return -1;
     if (r == 0) {
-        if (mono_ms() - g_dspaux_ms < 20000) return -1;
-        kill(g_dspaux_pid, 9); alog("dsp audio: aadsp aux took over 20 s, killed");
-        waitpid(g_dspaux_pid, &st, 0); st = 0xff00;
+        if (!g_dspaux_timed_out && (unsigned long)mono_ms() - (unsigned long)g_dspaux_ms >= 20000UL) {
+            g_dspaux_timed_out = 1;
+            int rc = kill(g_dspaux_pid, 9);
+            alog_val("dsp audio: aux timeout, kill rc", rc);
+        }
+        return -1;
     }
+    if (r < 0 && errno != ECHILD) return -1;
     g_dspaux_pid = 0;
-    int code = r < 0 ? 255 : (st >> 8) & 0xff;
+    int code = r < 0 || (st & 0x7f) ? 255 : (st >> 8) & 0xff;
     alog_val(g_dspaux_mode == 'd' ? "dsp audio: aux dec2 exit code" : "dsp audio: aux aux1 exit code", code);
     if (g_dspaux_mode == 'd') { if (code == 0) g_dspaux_set = 1; else g_dspaux_failed = 1; }
     else g_dspaux_set = 0;              /* aux1 failed (7): AUX-in stays on DEC2 until the CIC restarts; never retried in a loop */
@@ -1128,6 +1270,8 @@ static int dspaux_poll() {
     return 0;
 }
 static void dspaux_start(const char* mode) {
+    if (g_dspaux_pid > 0) return;
+    g_dspaux_timed_out = 0;
     mkdir(AAP_LOGDIR, 0755);
     g_dspaux_pid = spawnl(P_NOWAIT, AAP_AADSP, AAP_AADSP, "aux", mode, g_logs ? AAP_LOGDIR "/aadsp.log" : "", (char*)0);
     if (g_dspaux_pid < 0) g_dspaux_pid = 0;
@@ -1137,6 +1281,7 @@ static void dspaux_start(const char* mode) {
 }
 static volatile int g_dsess_reclaim = 0;   /* aux_thread: AA picture back -> take the speakers again */
 static void dsess_apply() {
+    media_verify();
     typedef int (*Connection)(void*, unsigned short, unsigned short);
     /* AA shown again: ask for our connection again WITHOUT removing it first. Remove + build
        (dsess_rebuild) cut the music for a moment every time AA came back, also when nothing
@@ -1146,7 +1291,7 @@ static void dsess_apply() {
     if (g_dsess_reclaim) {
         g_dsess_reclaim = 0;
         if (dsess_want() && g_dsess_conn && g_iba_cm) {
-            int rc = ((Connection)iba_a(0x08b9d308UL))(iba_cm(0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
+            int rc = media_request(g_dsess_conn);
             alog("dsp audio: AA shown again -> build conn again (no remove)"); alog_val("dsp audio: reclaim build rc", rc);
         }
     }
@@ -1173,10 +1318,8 @@ static void dsess_apply() {
             return;
         }
         if (g_dsess_pid && !g_dsess_conn && mono_ms() - g_dsess_ms >= 1500) {   /* 3) connection */
-            g_dsess_h = (unsigned short)iba_handle();
-            g_dsess_conn = dsess_conn_id();
             const bool early_music = file_exists(DRA_SIGNAL_FLAG);
-            int rc = ((Connection)iba_a(0x08b9d308UL))(iba_cm(0x6c8), g_dsess_h, (unsigned short)g_dsess_conn);
+            int rc = media_request(dsess_conn_id());
             /* Car 2026-12-16: the first build alone left the music silent until the first
                remove + build after a navigation prompt. Always refresh once, with or
                without music yet (a refresh over silence costs nothing). */
@@ -1201,7 +1344,7 @@ static void dsess_apply() {
         int rc = ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), g_dsess_h, (unsigned short)g_dsess_conn);
         alog_val("dsp audio: remove conn", g_dsess_conn); alog_val("dsp audio: remove rc", rc);
     }
-    g_dsess_conn = 0; g_dsess_path = 0;
+    g_media_status = MEDIA_IDLE; g_dsess_conn = 0; g_dsess_path = 0;
     if (g_dsess_pid > 0) { kill(g_dsess_pid, 15 /* SIGTERM */); alog_val("dsp audio: stop writer", g_dsess_pid); g_dsess_old = g_dsess_pid; }
     g_dsess_pid = 0; g_dsess_ms = 0; g_dspaux_failed = 0;
     if (dspaux_poll() == -1) return;                         /* dec2 or aux1 still running */
@@ -1209,35 +1352,17 @@ static void dsess_apply() {
 }
 static int autoconnect_ready();
 static int recover_ready();
-static void aux_cb(void* epoch, int, void* runnable) {
-    if ((unsigned long)epoch == g_iba_epoch && !auto_is_shutdown() && pthread_self() == g_hmi_tid &&
-        runnable == (void*)g_aux_run && ((IbaCurrentPU)iba_a(0x08d5c528UL))() == g_iba_pu) {
-        if (g_aux_job_connect) {
-            g_aux_job_connect = 0;
-            if (g_app && autoconnect_ready()) { alog("autoconnect"); onConnect(g_app, *reinterpret_cast<const bmw::Parcel*>(g_aux_parcel)); }
-            else if (g_app && recover_ready()) {
-                --g_recover_n; alog_val("reconnect after a broken session, attempts left", g_recover_n);
-                onConnect(g_app, *reinterpret_cast<const bmw::Parcel*>(g_aux_parcel));
-            }
+static void aux_tick() {
+    if (g_aux_job_connect) {
+        g_aux_job_connect = 0;
+        if (g_app && autoconnect_ready()) { alog("autoconnect"); onConnect(g_app, *reinterpret_cast<const bmw::Parcel*>(g_aux_parcel)); }
+        else if (g_app && recover_ready()) {
+            --g_recover_n; alog_val("reconnect after a broken session, attempts left", g_recover_n);
+            onConnect(g_app, *reinterpret_cast<const bmw::Parcel*>(g_aux_parcel));
         }
-        speech_apply();
-        dsess_apply();
     }
-    pthread_mutex_lock(g_aux_mtx); g_aux_pending = 0; pthread_mutex_unlock(g_aux_mtx);
-}
-static int aux_queue() {
-    if (!g_iba_marshal_ok || !g_aux_mtx_ok) return 0;
-    pthread_mutex_lock(g_aux_mtx);
-    if (g_aux_pending) { pthread_mutex_unlock(g_aux_mtx); return 0; }
-    for (unsigned i = 0; i < 16; ++i) g_aux_run[i] = 0;
-    for (unsigned i = 0; i < 12; ++i) g_aux_run_vt[i] = (unsigned long)&iba_run_noop;
-    g_aux_run[0] = (unsigned long)g_aux_run_vt;
-    g_aux_pending = 1;
-    typedef int (*Add)(void*, void*, void*, int, void*);
-    int id = ((Add)iba_a(0x08d5f9a4UL))(iba_off(g_iba_pu, 0x3c8), (void*)g_iba_epoch, (void*)&aux_cb, 0, (void*)g_aux_run);
-    if (id == -1) g_aux_pending = 0;
-    pthread_mutex_unlock(g_aux_mtx);
-    return id != -1;
+    speech_apply();
+    dsess_apply();
 }
 /* Autoconnect presses Connect only when that would really start a session: not while the
  * previous video is still closing or libcicaa is missing (onConnect would only rewrite the
@@ -1276,12 +1401,12 @@ static void* aux_thread(void*) {
         else if (d && reclaim_armed && g_dra_mode) { g_dsess_reclaim = 1; reclaim_armed = 0; }
         if (!d && shown_once) reclaim_armed = 1;
         if (!g_aa_polling) shown_once = reclaim_armed = 0;
-        (void)want;
-        if (speech_needs_tick() || dsess_dirty() || g_dsess_reclaim) aux_queue();
+        if (want || !d || !g_aa_polling) g_ptt_at = 0;
+        iba_queue((g_aux_job_connect || speech_needs_tick() || dsess_dirty() || g_dsess_reclaim) ? TASK_AUX : 0);
         long now = mono_ms();
-        if (now - last_try >= 3000 && recover_ready()) { last_try = now; g_aux_job_connect = 1; aux_queue(); }
+        if (now - last_try >= 3000 && recover_ready()) { last_try = now; g_aux_job_connect = 1; iba_queue(TASK_AUX); }
         else if (now - start >= 10000 && now - last_try >= 2000 && autoconnect_ready()) {
-            last_try = now; g_aux_job_connect = 1; aux_queue();
+            last_try = now; g_aux_job_connect = 1; iba_queue(TASK_AUX);
         }
     }
     if (disp && g_aa_mic_hold) g_aa_mic_hold(0);
@@ -1315,7 +1440,7 @@ static void auto_fail_control(const char* s) {
     auto_publish(s);
 }
 static int auto_pending() {
-    pthread_mutex_lock(g_iba_queue_mtx); int p = g_iba_pending; pthread_mutex_unlock(g_iba_queue_mtx); return p;
+    pthread_mutex_lock(g_iba_queue_mtx); int p = (g_iba_pending | g_deferred) & TASK_DISPLAY; pthread_mutex_unlock(g_iba_queue_mtx); return p;
 }
 struct NativeBackend {
     bmw::PluginApp* app;
@@ -1384,7 +1509,7 @@ static void* auto_worker(void*) {
             }
         } else if (!finish) {
             waiting = 0;
-            if (!iba_queue()) { if (++queue_failed >= 4) { auto_publish("Cannot communicate with the CIC."); finish = 1; } }
+            if (!iba_queue(TASK_DISPLAY)) { if (++queue_failed >= 4) { auto_publish("Cannot communicate with the CIC."); finish = 1; } }
             else queue_failed = 0;
         }
         if (finish) {
@@ -1419,7 +1544,7 @@ static void auto_runtime_init() {
     if (!g_auto_ready) g_auto_ready = pthread_mutex_init(g_auto_mtx, 0) == 0;
     if (!g_iba_queue_ready) g_iba_queue_ready = pthread_mutex_init(g_iba_queue_mtx, 0) == 0;
     if (!g_auto_ready || !g_iba_queue_ready) return;
-    pthread_mutex_lock(g_iba_queue_mtx); ++g_iba_epoch; if (!g_iba_epoch) ++g_iba_epoch; pthread_mutex_unlock(g_iba_queue_mtx);
+    pthread_mutex_lock(g_iba_queue_mtx); g_deferred = 0; ++g_iba_epoch; if (!g_iba_epoch) ++g_iba_epoch; pthread_mutex_unlock(g_iba_queue_mtx);
     pthread_mutex_lock(g_auto_mtx); g_auto_shutdown = 0; g_auto_worker = 0; g_auto_command = 0; g_auto_need_tick = 0; g_auto_abort = 0; g_auto_text[0] = 0; pthread_mutex_unlock(g_auto_mtx);
     g_auto_player.reset();
 }
@@ -1430,20 +1555,35 @@ static void auto_runtime_shutdown() {
 }
 
 /* ======================= AA session ======================= */
-/* Patched DSP image linked once per boot (RAM link; a CIC reboot restores stock). */
-static int dsp_patch_ensure() {
-    int pid = spawnl(P_NOWAIT, AAP_DSPLOAD, AAP_DSPLOAD, "linked", AAP_DSP_IMG, (char*)0);
-    int st = -1;
-    if (pid > 0) { for (int i = 0; i < 40 && waitpid(pid, &st, WNOHANG) != pid; ++i) { struct timespec t = {0, 50000000}; nanosleep(&t, 0); } }
-    if (pid > 0 && st == 0) { alog("DSP patch already linked"); return 1; }
-    if (!file_exists(AAP_DSP_IMG)) { alog("DSP image missing (reinstall)"); return 0; }
-    pid = spawnl(P_NOWAIT, AAP_DSPLOAD, AAP_DSPLOAD, "on", AAP_DSP_IMG, (char*)0);
-    if (pid <= 0) { alog("DSP patch: spawn failed"); return 0; }
-    st = -1;
-    for (int i = 0; i < 80; ++i) {               /* <= 20 s */
-        if (waitpid(pid, &st, WNOHANG) == pid) break;
-        struct timespec t = {0, 250000000}; nanosleep(&t, 0);
+/* The loader runs in its own process. On unload stop observing it without
+ * interrupting a DSP write. Never launch another loader while one is pending. */
+static int g_patch_pid;
+static int patch_wait(int ticks) {
+    while (!g_poll_quit) {
+        int st = 0;
+        int r = waitpid(g_patch_pid, &st, WNOHANG);
+        if (r == g_patch_pid) { g_patch_pid = 0; return st; }
+        if (r < 0 && errno != EINTR) {
+            if (errno == ECHILD) g_patch_pid = 0;
+            return -1;
+        }
+        if (!ticks--) break;
+        struct timespec t = {0, 50000000};
+        nanosleep(&t, 0);
     }
+    alog_val("DSP patch: stopped waiting for pid", g_patch_pid);
+    return -1;
+}
+static int dsp_patch_ensure() {
+    if (g_patch_pid > 0) patch_wait(0);
+    if (g_poll_quit || g_patch_pid > 0) return 0;
+    g_patch_pid = spawnl(P_NOWAIT, AAP_DSPLOAD, AAP_DSPLOAD, "linked", AAP_DSP_IMG, (char*)0);
+    if (g_patch_pid > 0 && patch_wait(40) == 0) { alog("DSP patch already linked"); return 1; }
+    if (g_poll_quit || g_patch_pid > 0) return 0;
+    if (!file_exists(AAP_DSP_IMG)) { alog("DSP image missing (reinstall)"); return 0; }
+    g_patch_pid = spawnl(P_NOWAIT, AAP_DSPLOAD, AAP_DSPLOAD, "on", AAP_DSP_IMG, (char*)0);
+    if (g_patch_pid <= 0) { alog("DSP patch: spawn failed"); return 0; }
+    int st = patch_wait(400);
     alog_val("DSP patch status", st);
     return st == 0;
 }
@@ -1490,8 +1630,7 @@ static const char* startup_step(const char* aa, bool picture, bool music, bool d
 }
 static void aa_poll_body();
 static void* aa_poll_thread(void*) {
-    aa_poll_body();
-    g_poll_alive = 0;
+    if (!g_poll_quit) aa_poll_body();
     return 0;
 }
 static void aa_poll_body() {
@@ -1506,14 +1645,15 @@ static void aa_poll_body() {
     const int patch_ok = dsp_patch_ensure();
     bool picture = false;
     while (app && !g_poll_quit) {
-        sleep(1);
+        struct timespec delay = {0, 50000000};
+        for (int i = 0; i < 20 && !g_poll_quit; ++i) nanosleep(&delay, 0);
         if (g_poll_quit) break;
         if (!g_aa_busy()) break;
         if (!picture && g_l1_shown && aal1_flips() != initial_flips) picture = true;
         snap(g_aa_status(), st, sizeof st);
         if (!picture && (!patch_ok || (live_req && !g_live_disp && !auto_busy_control())))
             show_step(app, "Unable to show AA");
-        else show_step(app, startup_step(st, picture, live_req && dsess_want(), g_live_disp || (g_dra_mode && g_dsess_conn)));
+        else show_step(app, startup_step(st, picture, live_req && dsess_want(), g_live_disp || (g_dra_mode && media_confirmed())));
         int proj = g_aa_proj ? g_aa_proj() : 1;
         if (g_cam_resume && !live_req && !g_live_disp && !g_l1_shown) {
             g_cam_resume = 0; g_live_user = 1; g_focus_left = 0; alog("camera guard: AA display started again");
@@ -1566,6 +1706,7 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
         show_step(app, "Closing previous video, wait a few seconds");
         return true;
     }
+    if (!poll_join()) { show_step(app, "Unable to start AA"); return true; }
     show_step(app, "Starting AA 10%");
     if (!g_aa_start) {
         if (!file_exists(AAP_LIB)) { show_step(app, "Unable to start AA"); return true; }
@@ -1590,8 +1731,9 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
     if (g_logs) mkdir(AAP_LOGDIR, 0755);
     int rc = g_aa_start();
     if (rc != 0) { show_step(app, "Unable to start AA"); return true; }
-    g_aa_polling = 1; g_poll_quit = 0; g_poll_alive = 1;
-    if (spawn(&aa_poll_thread) != 0) { g_aa_polling = 0; g_poll_alive = 0; show_step(app, "Unable to start AA"); return true; }
+    g_aa_polling = 1; g_poll_quit = 0;
+    if (pthread_create(&g_poll_tid, 0, aa_poll_thread, 0) != 0) { g_aa_polling = 0; show_step(app, "Unable to start AA"); return true; }
+    g_poll_joinable = 1;
     status_line(app);                  /* Disconnect shown */
     return true;
 }
@@ -1834,11 +1976,43 @@ typedef void (*PttValid)(void*, int);
 typedef int (*PttDecode)(void*, void*, int);
 static unsigned long* g_ptt_slot = 0;
 static unsigned long g_ptt_orig = 0, g_ptt_valid = 0, g_ptt_dec = 0;
-static unsigned long fnv1a(const unsigned char* p, unsigned n) {
-    unsigned long h = 0x811c9dc5UL; while (n--) h = (h ^ *p++) * 0x01000193UL; return h;
-}
-static unsigned long call_target(unsigned long fn, unsigned bsrf_off, unsigned lit_off) {
-    return fn + bsrf_off + 4 + *(const unsigned long*)(fn + lit_off);   /* mov.l @(lit),r1; bsrf r1 */
+/* Resolve the five SH4 calls by their arguments, not a firmware-specific
+ * hash or fixed literal addresses. Reject ambiguous or incomplete handlers. */
+static bool ptt_resolve(const unsigned short* code, unsigned base, unsigned& valid, unsigned& decode) {
+    static const unsigned short pattern[] = {
+        0xd000,0x0003,0xe500,0x6483,0x6593,0x757c,0xd000,0x0003,0xe603,
+        0x2008,0x8d00,0xe000,0x6493,0xd000,0x0003,0xe501,0x6493,0x7450,
+        0xd000,0x0003,0x6593,0x6493,0x7470,0xd000,0x0003,0x6593
+    };
+    unsigned status_target = 0; bool found = false;
+    for (unsigned i = 0; i + 26 <= 128; ++i) {
+        if (code[i] == 0x880c && (code[i+1] & 0xff00) == 0x8900 &&
+            i + 3 + (signed char)code[i+1] < 128) {
+            status_target = i + 3 + (signed char)code[i+1];
+            continue;
+        }
+        if (!status_target || i != status_target || (code[i] >> 12) != 13) continue;
+        unsigned targets[5], n = 0, j;
+        for (j = 0; j < 26; ++j) {
+            unsigned op = code[i+j];
+            if (pattern[j] == 0xd000) {
+                if ((op >> 12) != 13 || code[i+j+1] != (3 | (op & 0xf00))) break;
+                unsigned pc = base + 2*(i+j);
+                unsigned lit = ((pc + 4) & ~3u) + 4*(op & 255);
+                if (lit < base + 2*(i+26) || lit - base > 508) break;
+                const unsigned short* w = code + (lit-base)/2;
+                unsigned dest = pc + 6 + w[0] + ((unsigned)w[1] << 16);
+                if ((dest & 1) || dest < 0x08040000u || dest >= 0x09200000u) break;
+                targets[n++] = dest;
+                ++j;
+            } else if (j == 10 ? (op & 0xff00) != 0x8d00 : op != pattern[j]) break;
+        }
+        if (j != 26 || n != 5 || targets[0] != targets[2] || targets[3] != targets[4] ||
+            targets[0] == targets[1] || targets[0] == targets[3] || targets[1] == targets[3]) continue;
+        if (found) return false;
+        valid = targets[0]; decode = targets[1]; found = true;
+    }
+    return found;
 }
 static int ptt_hook(void* self, void* msg) {
     if (((unsigned char*)msg)[8] != 12 || !g_live_disp || !g_aa_input || !g_aa_busy || !g_aa_busy())
@@ -1849,6 +2023,11 @@ static int ptt_hook(void* self, void* msg) {
     int v = *(int*)((char*)self + 124), prev = g_ptt_state;
     g_ptt_state = v;
     if (v == 1 && prev != 1) {                         /* 1 = pressed, 0 = released */
+        if (g_aa_speech_want && !g_aa_speech_want()) {
+            g_ptt_at = (unsigned long)mono_ms();
+            iba_queue(TASK_AUX);
+            alog("speech: PTT early mic 0x2E");
+        }
         g_aa_input(CICAA_IN_KEY, 84, 1); g_aa_input(CICAA_IN_KEY, 84, 0);
         alog("PTT -> Google Assistant");
     }
@@ -1858,14 +2037,9 @@ static void ptt_install(void* self) {
     unsigned long* vt = self ? (unsigned long*)dlsym(self, "_ZTVN22CPxyControlElementsMFL11CPTTButton1E") : 0;
     unsigned long* slot = vt ? vt + 8 : 0;
     unsigned long fn = slot ? *slot : 0;
-    int ok = fn >= 0x08040000UL && fn < 0x09200000UL && fnv1a((const unsigned char*)fn, 0x9c) == 0xe48a3b07UL;
-    unsigned long valid = 0, dec = 0, notify = 0;
-    if (ok) {
-        valid = call_target(fn, 0x3e, 0xa0); dec = call_target(fn, 0x4a, 0xa4); notify = call_target(fn, 0x62, 0xac);
-        ok = valid == call_target(fn, 0x58, 0xa8) && notify == call_target(fn, 0x6c, 0xb0) &&
-             fnv1a((const unsigned char*)valid, 16) == 0xe29bb935UL && fnv1a((const unsigned char*)notify, 16) == 0x0d76613cUL &&
-             fnv1a((const unsigned char*)dec, 16) == 0xd73400f9UL;
-    }
+    unsigned valid = 0, dec = 0;
+    int ok = fn >= 0x08040000UL && fn <= 0x091ffe00UL && !(fn & 1) &&
+             ptt_resolve((const unsigned short*)fn, fn, valid, dec);
     if (ok) { g_ptt_orig = fn; g_ptt_valid = valid; g_ptt_dec = dec; g_ptt_slot = slot; *slot = (unsigned long)&ptt_hook; }
     alog_val("keys voice button hook", ok);
 }
@@ -2158,7 +2332,6 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
     auto_runtime_init();
     iba_capture_pu();     /* HMI ProcUnit of the loading thread, for native calls */
     unlink(AAP_DIR "/full_video.txt"); unlink(AAP_DIR "/full_geom.txt");   /* leftovers of the old screen modes */
-    if (!g_aux_mtx_ok) g_aux_mtx_ok = pthread_mutex_init(g_aux_mtx, 0) == 0;
     g_aux_stop = 0;
     if (!g_aux_tid_ok) g_aux_tid_ok = pthread_create(&g_aux_tid, 0, &aux_thread, 0) == 0;   /* microphone route, autoconnect */
     /* No updateModel here: the adapter is not started yet (XML text= is the prefix). */
@@ -2167,14 +2340,12 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
 
 extern "C" void aap_destroy(void* app) {
     if (!app) return;
+    g_poll_quit = 1;
+    g_aux_stop = 1;
+    if (g_aux_tid_ok) { pthread_join(g_aux_tid, 0); g_aux_tid_ok = 0; }
+    if (!poll_join()) return;
     keys_restore();
-    if (g_aux_tid_ok) { g_aux_stop = 1; pthread_join(g_aux_tid, 0); g_aux_tid_ok = 0; }   /* no plugin code may run after unload */
     tui_hook_restore();
-    if (g_poll_alive) {                /* its loop sleeps 1 s: at most ~3 s */
-        g_poll_quit = 1;
-        for (int i = 0; i < 300 && g_poll_alive; ++i) { struct timespec t = {0, 10000000}; nanosleep(&t, 0); }
-        alog(g_poll_alive ? "destroy: AA poll thread still running after 3 s" : "destroy: AA poll thread stopped");
-    }
     auto_runtime_shutdown();
     if (g_iba_target_live && pthread_self() == g_iba_tid) {
         typedef void (*Dtor)(void*); ((Dtor)iba_a(0x08d6ed6cUL))(g_iba_target); g_iba_target_live = 0;
