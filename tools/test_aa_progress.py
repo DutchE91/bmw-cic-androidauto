@@ -33,6 +33,16 @@ int main() {
     assert(str_eq(tr(startup_step(video,0,0,1)), "Abriendo AA 90%"));
     assert(str_eq(tr(startup_step(video,1,1,1)), "AA conectado 100%"));
     assert(str_eq(tr(startup_step("AA: resetting the phone's USB",1,1,1)), "Reconectando móvil"));
+    /* car log, C13 B1009-500-1019C set to Dutch: mmi.language 8 */
+    g_lang = aap_lang_from_cic(8);
+    assert(str_eq(tr("Connect"), "Verbinden"));
+    g_lang = aap_lang_from_cic(7);
+    assert(str_eq(tr("Connect"), "Verbinden"));
+    g_lang = aap_lang_from_cic(18);
+    assert(str_eq(tr("Connect"), "Połącz"));
+    assert(str_eq(tr(startup_step("starting...",0,0,0)), "Uruchamianie AA 10%"));
+    g_lang = aap_lang_from_cic(16);
+    assert(str_eq(tr("Connect"), "Connect"));
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
