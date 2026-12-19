@@ -442,6 +442,40 @@ for OLD in zoom.on center.on wide.on right.on full.on fullscreen.txt \
   echo "WARNING OBSOLETE_REMOVE_FAILED $OLD"
  fi
 done
+# Read-only settings check (idea from PR #99): what AA needs and whether it is in place.
+# codingtool here only reads (its "set" is compiled out); no pidin, nothing written on the CIC.
+# Report on the stick: AASETTINGS.TXT.
+settings_check() {
+ have() { [ -s "$1" ] && echo yes || echo no; }
+ echo "SETTINGS_CHECK AAPlugin @VERSION@"
+ echo "plugin_files=$(have "$TARGET/AAPlugin.so")"
+ echo "runtime=$(have "$DIR/libcicaa.so")"
+ echo "certificate=$(have "$DIR/hu.crt")"
+ HP=missing; [ -f "$DIR/hmi_profile.txt" ] && read HP < "$DIR/hmi_profile.txt"
+ echo "hmi_profile=$HP"
+ CT=
+ for C in /opt/bin/codingtool /mnt/EFS_RO/opt/bin/codingtool; do [ -x "$C" ] && { CT=$C; break; }; done
+ RH=unknown
+ if [ -z "$CT" ]; then RH=no_codingtool
+ else
+  L=$("$CT" get gHMI fREMOTE_HMI 2>&1)
+  echo "REMOTE_HMI_RAW $L"
+  case "$L" in
+  *NICHT_AKTIV*|*nicht_aktiv*) RH=nicht_aktiv;;
+  *RESTRICTED*|*restricted*) RH=restricted;;
+  *AKTIV*|*aktiv*) RH=aktiv;;
+  esac
+ fi
+ echo "REMOTE_HMI=$RH"
+ case "$RH" in
+ aktiv) echo "RESULT OK: Android Auto menu enabled";;
+ nicht_aktiv) echo "RESULT CODE HU_CIC REMOTE_HMI=aktiv (NCS Expert / E-Sys / BimmerCode), then restart the CIC";;
+ *) echo "RESULT REMOTE_HMI not read: check it with a coding app (wanted: aktiv)";;
+ esac
+}
+prog "95 CHECKING SETTINGS"
+settings_check > "$USB/AASETTINGS.TXT" 2>&1 || echo "WARNING SETTINGS_CHECK_FAILED"
+cat "$USB/AASETTINGS.TXT"
 ls -l "$TARGET" "$DIR"
 flush
 if [ "$CHANGED" = 1 ]; then
