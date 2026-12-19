@@ -1020,9 +1020,27 @@ static volatile int g_aux_job_connect = 0;
  * 0x31 (eSRC_SDS) + FABSDS only reached the speakers with SVS (issues 44/31). Car OK. */
 #define SPEECH_CONN_MIC   0x2E
 #define SPEECH_CONN_VOICE 0x58
+/* Japan/Asia CICs (CicHighAsnSecond): no AFA navigation, so nothing answers 0x58 and FABNavi
+ * stays silent (issue 44). 0x33 = eSRC_TTS -> speakers, same CIC source (FBlock 0xCE) as 0x31,
+ * which those cars do answer. aadsp writes the Second's path at plugin start. Untested in a car. */
+#define SPEECH_CONN_VOICE_ASN 0x33
+static int voice_conn() {
+    static int c = 0;
+    if (c) return c;
+    char b[128] = {0};
+    int f = open("/dev/shmem/aap_second", O_RDONLY);
+    if (f < 0) return SPEECH_CONN_VOICE;              /* not known yet: ask again next time */
+    int n = read(f, b, sizeof b - 1); close(f);
+    if (n <= 0) return SPEECH_CONN_VOICE;
+    c = SPEECH_CONN_VOICE;
+    for (int i = 0; i + 2 < n; ++i)
+        if (b[i] == 'A' && b[i + 1] == 's' && b[i + 2] == 'n') { c = SPEECH_CONN_VOICE_ASN; break; }
+    alog_val("speech: voice connection for this CIC", c);
+    return c;
+}
 static void dsess_rebuild(const char* why);
 static int speech_conn(int want) {
-    return want == 2 ? SPEECH_CONN_VOICE : want ? SPEECH_CONN_MIC : 0;
+    return want == 2 ? voice_conn() : want ? SPEECH_CONN_MIC : 0;
 }
 /* Voice/assistant connection while AA's picture is shown; in AA audio mode for the whole
  * session (navigation prompts also over the car's menus, like AA media). In BT audio mode
@@ -1065,7 +1083,7 @@ static int speech_needs_tick() {
     return !(t && t == g_sp.want_conn && g_sp.tries >= SPEECH_TRIES);   /* given up for this episode */
 }
 static void speech_voice_gate(int conn, int on) {
-    if (conn == SPEECH_CONN_VOICE && g_aa_voice_conn) g_aa_voice_conn(on);
+    if (conn == voice_conn() && g_aa_voice_conn) g_aa_voice_conn(on);
     if (conn == SPEECH_CONN_MIC && g_aa_mic_conn) g_aa_mic_conn(on);
 }
 static void speech_granted() {

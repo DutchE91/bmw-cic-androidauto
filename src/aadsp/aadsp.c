@@ -644,6 +644,7 @@ out:
 /* Issue 44: the audio manager is CicHighEceUsaSecond on ECE/USA units and CicHighAsnSecond
  * on Japan/Asia units. Any executable named CicHigh*Second is taken. */
 #define PROC_NAME   "CicHigh*Second"
+#define SECOND_FILE "/dev/shmem/aap_second"
 #define PROC_HEAD   "CicHigh"
 #define PROC_TAIL   "Second"
 static int proc_match(const char *path)
@@ -693,6 +694,10 @@ static int find_pid(void)
             if (proc_match(x)) {
                 pid = p; n++;
                 lg("process %s: pid %d path %s", PROC_NAME, p, x);
+                {   /* the plugin picks the AA voice connection by it (Asn: 0x33) */
+                    int sf = open(SECOND_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (sf >= 0) { write(sf, x, strlen(x)); close(sf); }
+                }
             }
         }
         close(fd);
