@@ -51,7 +51,8 @@ else
 fi
 for ALT in /mnt/hbuser/*/ro/Plugins/AAP; do
  [ -d "$ALT" ] || continue
- rm -f "$ALT"/* && rmdir "$ALT" && { echo "ALT_REMOVED $ALT"; CHANGED=1; } || echo "ALT_REMOVE_FAILED $ALT"
+ # also the installer's backup folder .install-prev
+ rm -rf "$ALT" && { echo "ALT_REMOVED $ALT"; CHANGED=1; } || echo "ALT_REMOVE_FAILED $ALT"
 done
 
 # ---- 3. HDD folder ----
