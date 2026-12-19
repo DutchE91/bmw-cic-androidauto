@@ -28,9 +28,14 @@ static int post(void) {
 #define LG(...) ((void)0)
 
 #define mono_ms() 99
-#define usbd_urb_status(u,s,g) (*(s)=1,*(g)=16384)
-#define USBD_URB_STATUS_MASK 255
-#define USBD_STATUS_CMP 1
+static unsigned status=0x01000000u, amount=16384;
+static int present=1, g_dead;
+#define accessory_present() present
+#define USBD_STATUS_CMP_ERR 0x02000000
+#define USBD_STATUS_DEV_NOANSWER 5
+#define usbd_urb_status(u,s,g) (*(s)=status,*(g)=amount)
+#define USBD_URB_STATUS_MASK 0xFF000000u
+#define USBD_STATUS_CMP 0x01000000u
 """ + source[source.index("static int post_in("):source.index("/* Is the phone")] + r"""
 int main(void) {
     unsigned char data[16384];
@@ -52,6 +57,19 @@ int main(void) {
     assert(t_recv(0,data,16384,3)==16384 && data[0]==3 && !g_in_pending);
     assert(!input_wake);
     assert(t_recv(0,data,16384,5)==16384 && posts==5 && g_in_pending && data[16383]==4);
+    completed=1; status=0x02000005u; amount=0;
+    assert(t_recv(0,data,16384,5)==0 && posts==6 && g_in_retried);
+    completed=1; status=USBD_STATUS_CMP; amount=8;
+    assert(t_recv(0,data,16384,5)==8 && !g_in_retried);
+    status=0x02000005u; amount=0; completed=1;
+    assert(t_recv(0,data,16384,5)==0 && g_in_retried);
+    completed=1; assert(t_recv(0,data,16384,5)==-1);
+    g_in_retried=0; present=0;
+    assert(!post_in()); completed=1; assert(t_recv(0,data,16384,5)==-1);
+    present=1; amount=1;
+    assert(!post_in()); completed=1; assert(t_recv(0,data,16384,5)==-1);
+    amount=0; status=0x04000000;
+    assert(!post_in()); completed=1; assert(t_recv(0,data,16384,5)==-1);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

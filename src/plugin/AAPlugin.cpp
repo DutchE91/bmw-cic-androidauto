@@ -1007,11 +1007,10 @@ static int iba_queue(int task) {
  *    connection 0x31 comes up and the first opener wins.
  *  - Steering PTT anticipates the mic request. The phone then selects 0x2E for
  *    listening or 0x58 for playback. Restore AA media after speech if needed.
- *  - autoconnect: 10 s after the plugin start, then every 2 s while no AA session runs, the
- *    Connect button is pressed for the user (only when Autoconnect is on in the menu, not after Disconnect).
+ *  - autoconnect: wait for boot and a stable USB candidate (AutoWatch below).
  * The connection calls must run on the HMI thread: one shared runnable for display and audio. */
 static bool onConnect(void* obj, const bmw::Parcel&);
-static unsigned long g_aux_parcel[16];
+
 static int g_speech_have = 0;
 static volatile int g_aux_job_connect = 0;
 /* Audio connection for each speech want level, from the CicHighEceUsaSecond connection table
@@ -1350,35 +1349,131 @@ static void dsess_apply() {
     if (dspaux_poll() == -1) return;                         /* dec2 or aux1 still running */
     if (g_dspaux_set && !g_dsess_old) dspaux_start("aux1");  /* writer gone: AUX1 back */
 }
-static int autoconnect_ready();
-static int recover_ready();
+static volatile int g_aux_stop = 0;
+#include "aa_autoconnect.h"
+#define AA_USB_NODE "/dev/io-usb/io-usb"
+#define AA_AUTO_MARK AAP_DIR "/autostart.run"
+#define AA_AUTO_RETRY AAP_DIR "/autostart.retry"
+typedef int (*WatchFn)(int);
+static WatchFn g_watch;
+static fn_int g_idle_ms;
+static volatile int g_auto_session, g_auto_shown, g_auto_ended, g_auto_reset;
+static volatile unsigned g_recover_since, g_job_since;
+static int connect_ready() {
+    return !g_aa_polling && !g_user_off && !g_live_disp && !g_l1_shown &&
+           !auto_busy_control() && (!g_aa_busy || !g_aa_busy()) && file_exists(AAP_LIB);
+}
+static void auto_clear_marks() {
+    unlink(AA_AUTO_MARK); unlink(AA_AUTO_RETRY);
+}
+static void auto_end(int shown) {
+    if (g_auto_session) auto_clear_marks();
+    g_auto_shown = shown;
+    ++g_auto_ended;
+}
+static bool connect_aa(bmw::PluginApp*, int);
 static void aux_tick() {
-    if (g_aux_job_connect) {
-        g_aux_job_connect = 0;
-        if (g_app && autoconnect_ready()) { alog("autoconnect"); onConnect(g_app, *reinterpret_cast<const bmw::Parcel*>(g_aux_parcel)); }
-        else if (g_app && recover_ready()) {
-            --g_recover_n; alog_val("reconnect after a broken session, attempts left", g_recover_n);
-            onConnect(g_app, *reinterpret_cast<const bmw::Parcel*>(g_aux_parcel));
+    int token = g_aux_job_connect;
+    if (token) {
+        if (g_app && connect_ready() && (g_recover_n || file_exists(AAP_AUTO_ON)) &&
+            (unsigned)mono_ms() - g_job_since < 20000u && file_exists(AA_USB_NODE) &&
+            g_watch && g_watch(2) == token) {
+            g_auto_session = 1;
+            put_file(AA_AUTO_MARK, "1");
+            if (g_recover_n) { --g_recover_n; alog_val("AA recovery, attempts left", g_recover_n); }
+            else alog("autoconnect: USB stable");
+            connect_aa(g_app, 1);
+            if (!g_aa_polling) auto_end(0);
         }
+        g_aux_job_connect = 0;
     }
     speech_apply();
     dsess_apply();
 }
-/* Autoconnect presses Connect only when that would really start a session: not while the
- * previous video is still closing or libcicaa is missing (onConnect would only rewrite the
- * status line every 2 s), not after Disconnect, and only when enabled in the menu. */
-static int connect_ready() {
-    return !g_aa_polling && !g_user_off && !g_live_disp && file_exists(AAP_LIB) &&
-           !auto_busy_control() && !g_l1_shown;
-}
-static int autoconnect_ready() { return file_exists(AAP_AUTO_ON) && connect_ready(); }
-static int recover_ready() { return g_recover_n > 0 && connect_ready(); }
+/* Like CP auto-open: arm a passive watcher, settle arrivals, bound retries.
+ * Only aux_thread opens/closes the watcher. HMI checks the epoch at dispatch. */
+struct AutoWatch {
+    AaAuto state;
+    unsigned tick, usb_since;
+    int watching, usb_up, ended, reset, blocked, checked;
+    void init(unsigned now) {
+        state.init(now); tick = now; usb_since = 0;
+        watching = usb_up = blocked = checked = 0;
+        ended = g_auto_ended; reset = g_auto_reset;
+    }
+    void close() {
+        g_aux_job_connect = 0;
+        if (watching) g_watch(0);
+        watching = 0; state.reset_watch();
+    }
+    void poll(unsigned now) {
+        if (now - tick < 500) return;
+        tick = now;
+        if (reset != g_auto_reset) {
+            reset = g_auto_reset; blocked = state.paused = state.failures = 0;
+            state.reset_watch();
+        }
+        if (ended != g_auto_ended) {
+            ended = g_auto_ended;
+            state.ended(now, g_auto_shown, g_auto_session, g_recover_n != 0);
+            if (state.paused) alog("autoconnect: waiting for unplug or manual Connect");
+        }
+        if (g_aa_polling || g_user_off || g_aux_stop) {
+            if (watching) close();
+            return;
+        }
+        if (g_recover_n && now - g_recover_since >= 600000u) {
+            g_recover_n = g_recover_hidden = 0; alog("AA recovery window expired");
+        }
+        if (blocked || (!g_recover_n && !file_exists(AAP_AUTO_ON))) { close(); return; }
+        if (!checked) {
+            checked = 1;
+            if (file_exists(AA_AUTO_MARK)) {
+                if (file_exists(AA_AUTO_RETRY)) {
+                    blocked = 1; alog("autoconnect paused: two interrupted starts"); return;
+                }
+                put_file(AA_AUTO_RETRY, "1"); unlink(AA_AUTO_MARK);
+                alog("autoconnect: retry after interrupted start");
+            }
+        }
+        if (!file_exists(AA_USB_NODE)) { usb_up = 0; close(); return; }
+        if (!usb_up) { usb_since = now; usb_up = 1; }
+        if (now - usb_since < 2000u || !state.can_watch(now)) return;
+        if (!g_watch) {
+            static void* lib = 0;
+            if (!lib) lib = dlopen(AAP_LIB, 2);
+            if (lib) {
+                g_idle_ms = (fn_int)dlsym(lib, "cicaa_idle_ms");
+                g_watch = (WatchFn)dlsym(lib, "cicaa_watch");
+            }
+            if (!g_watch) { state.observe(now, -1, false); alog("autoconnect: USB watch unavailable"); return; }
+        }
+        if (!state.ready && !g_recover_n) {
+            if (now - state.sample < 1000u) return;
+            int idle = g_idle_ms ? g_idle_ms() : -1;
+            if (!state.boot(now, idle)) return;
+            alog(idle < 0 ? "autoconnect: boot timer fallback" : "autoconnect: CPU settled");
+        }
+        if (!connect_ready()) return;
+        int token = g_watch(1);
+        if (token == -2) { watching = 1; return; }
+        if (token < 0) alog("autoconnect: USB watch failed");
+        else watching = 1;
+        if (!state.observe(now, token, g_recover_n != 0)) { g_aux_job_connect = 0; return; }
+        if (g_aux_job_connect && now - g_job_since >= 20000u) {
+            g_aux_job_connect = 0; state.paused = 1; alog("autoconnect: HMI timeout"); return;
+        }
+        if (!g_aux_job_connect) {
+            g_job_since = now; g_aux_job_connect = token; iba_queue(TASK_AUX);
+        }
+    }
+};
 static volatile int g_ptt_state = 0;
-static volatile int g_aux_stop = 0;
+
 static int g_aux_tid = 0, g_aux_tid_ok = 0;
 static void* aux_thread(void*) {
     struct timespec t = {0, 100000000};
-    long start = mono_ms(), last_try = 0; int disp = 0, shown_once = 0, reclaim_armed = 0;
+    long start = mono_ms(); AutoWatch watch; watch.init((unsigned)start); int disp = 0, shown_once = 0, reclaim_armed = 0;
     int find_pid = 0, find_done = 0;
     while (!g_aux_stop && g_app) {
         nanosleep(&t, 0);
@@ -1403,12 +1498,9 @@ static void* aux_thread(void*) {
         if (!g_aa_polling) shown_once = reclaim_armed = 0;
         if (want || !d || !g_aa_polling) g_ptt_at = 0;
         iba_queue((g_aux_job_connect || speech_needs_tick() || dsess_dirty() || g_dsess_reclaim) ? TASK_AUX : 0);
-        long now = mono_ms();
-        if (now - last_try >= 3000 && recover_ready()) { last_try = now; g_aux_job_connect = 1; iba_queue(TASK_AUX); }
-        else if (now - start >= 10000 && now - last_try >= 2000 && autoconnect_ready()) {
-            last_try = now; g_aux_job_connect = 1; iba_queue(TASK_AUX);
-        }
+        watch.poll((unsigned)mono_ms());
     }
+    watch.close();
     if (disp && g_aa_mic_hold) g_aa_mic_hold(0);
     return 0;
 }
@@ -1457,7 +1549,7 @@ struct NativeBackend {
     const char* last_message() { return g_iba_msg[0] ? g_iba_msg : "Could not complete the operation."; }
     void message(const char* s) {
         /* AA video on screen -> open our TerminalUI page (iDrive keys come to us). */
-        if (str_eq(s, "Player started.")) { g_live_disp = 1; g_live_disp_ms = mono_ms(); g_recover_n = 0; alog("display ON"); app->triggerEvent(EVENT_OPEN_AA); }
+        if (str_eq(s, "Player started.")) { g_live_disp = 1; g_live_disp_ms = mono_ms(); alog("display ON"); app->triggerEvent(EVENT_OPEN_AA); }
         else if (g_live_disp && (str_eq(s, "Stopped.") || str_eq(s, "Error; resources released.") || str_eq(s, "Stopping and releasing resources..."))) {
             g_live_disp = 0; alog("display OFF");
             if (g_live_user) app->triggerEvent(EVENT_MAIN);
@@ -1638,18 +1730,23 @@ static void aa_poll_body() {
     char st[96];
     int live_req = 0;
     g_live_user = 1; keymap_load();
-    if (g_recover_n && g_recover_hidden) { g_live_user = 0; g_focus_left = 1; }   /* reconnect in the background */
+    if (g_auto_session && g_recover_hidden) { g_live_user = 0; g_focus_left = 1; }   /* reconnect in the background */
     alog("=== AA session ===");
     show_step(app, "Waiting for phone 20%");
     const unsigned long initial_flips = aal1_flips(); /* cumulative across reconnects */
     const int patch_ok = dsp_patch_ensure();
-    bool picture = false;
+    bool picture = false; unsigned picture_ms = 0;
     while (app && !g_poll_quit) {
         struct timespec delay = {0, 50000000};
         for (int i = 0; i < 20 && !g_poll_quit; ++i) nanosleep(&delay, 0);
         if (g_poll_quit) break;
         if (!g_aa_busy()) break;
-        if (!picture && g_l1_shown && aal1_flips() != initial_flips) picture = true;
+        if (!picture && g_l1_shown && aal1_flips() != initial_flips) {
+            picture = true; picture_ms = (unsigned)mono_ms();
+        }
+        if (picture && g_auto_session && picture_ms && (unsigned)mono_ms() - picture_ms >= 10000u) {
+            auto_clear_marks(); picture_ms = 0;
+        }
         snap(g_aa_status(), st, sizeof st);
         if (!picture && (!patch_ok || (live_req && !g_live_disp && !auto_busy_control())))
             show_step(app, "Unable to show AA");
@@ -1673,10 +1770,18 @@ static void aa_poll_body() {
     }
     if (g_poll_quit) { g_aa_polling = 0; alog("AA poll thread: plugin unloading, stopped"); return; }   /* no UI: app is going */
     if (live_req) { if (g_park_want) g_park_drop = 1; g_park_want = 0; unlink(AAP_PARK_FLAG); alog("AA ended -> stop display"); auto_request(4); }
-    if (g_aa_lost && g_aa_lost() && !g_user_off) {
-        if (!g_recover_n) { g_recover_n = 3; g_recover_hidden = !live_req; }
+    int lost = g_aa_lost && g_aa_lost() && !g_user_off;
+    if (lost && g_auto_session && picture_ms) picture = false; /* short flaps count as failed starts */
+    if (lost) {
+        if (picture || !g_auto_session) {
+            g_recover_n = 2; g_recover_since = (unsigned)mono_ms(); g_recover_hidden = !live_req;
+        }
         alog_val("session broke -> reconnect by itself, attempts left", g_recover_n);
-    } else g_recover_n = 0;
+    } else if (picture || !g_auto_session || g_user_off) {
+        g_recover_n = 0; g_recover_hidden = 0;
+    }
+    if (!g_recover_n) g_recover_hidden = 0;
+    auto_end(picture);
     snap(g_aa_status(), st, sizeof st);
     show_step(app, g_user_off ? "AA disconnected" : g_recover_n ? "Reconnecting phone" :
                    str_eq(st, "No phone") ? "Check the phone cable" :
@@ -1687,8 +1792,11 @@ static void aa_poll_body() {
 static void location_activate(bmw::PluginApp* app);
 static void keys_install();
 static bool onConnect(void* obj, const bmw::Parcel&) {
-    bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
-    g_user_off = 0;
+    g_aux_job_connect = 0; g_user_off = 0; g_recover_n = g_recover_hidden = 0;
+    ++g_auto_reset; auto_clear_marks();
+    return connect_aa(static_cast<bmw::PluginApp*>(obj), 0);
+}
+static bool connect_aa(bmw::PluginApp* app, int automatic) {
     language_activate(app);
     status_line(app);
     location_activate(app);
@@ -1729,6 +1837,7 @@ static bool onConnect(void* obj, const bmw::Parcel&) {
         if (!(g_aa_start && g_aa_busy && g_aa_status && g_aa_result)) { g_aa_start = 0; show_step(app, "Unable to start AA"); return true; }
     }
     if (g_logs) mkdir(AAP_LOGDIR, 0755);
+    g_auto_session = automatic;
     int rc = g_aa_start();
     if (rc != 0) { show_step(app, "Unable to start AA"); return true; }
     g_aa_polling = 1; g_poll_quit = 0;
@@ -1772,7 +1881,7 @@ static bool onDisconnect(void*, const bmw::Parcel&) {
 }
 /* The Disconnect button (not Switch Audio, which also ends the session): no autoconnect
  * until Connect is pressed again. */
-static bool onDisconnectButton(void* obj, const bmw::Parcel& p) { g_user_off = 1; g_recover_n = 0; return onDisconnect(obj, p); }
+static bool onDisconnectButton(void* obj, const bmw::Parcel& p) { g_user_off = 1; g_aux_job_connect = 0; g_recover_n = g_recover_hidden = 0; return onDisconnect(obj, p); }
 /* Switch Audio: BT Audio <-> AA Audio (aaaudio.on: PCM on the music DSP, see dsess_apply).
  * The media channel is only announced at service discovery, so a running session is ended
  * (like Disconnect); the next Connect uses the new mode. */
@@ -1784,7 +1893,8 @@ static bool onSwitchAudio(void* obj, const bmw::Parcel& p) {
 }
 /* Autoconnect on/off (autoconnect.on, default off). */
 static bool onAuto(void* obj, const bmw::Parcel&) {
-    if (file_exists(AAP_AUTO_ON)) unlink(AAP_AUTO_ON);
+    ++g_auto_reset; g_aux_job_connect = 0; auto_clear_marks();
+    if (file_exists(AAP_AUTO_ON)) { unlink(AAP_AUTO_ON); g_recover_n = 0; }
     else { int f = open(AAP_AUTO_ON, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (f >= 0) close(f); g_user_off = 0; }
     status_line(static_cast<bmw::PluginApp*>(obj));
     return true;
