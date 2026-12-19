@@ -24,12 +24,27 @@ import subprocess
 import sys
 import time
 import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'src'
 sys.path.insert(0, str(ROOT / 'tools'))
 from encdec_sh import transform  # noqa: E402
+
+
+def compact_descriptor(path):
+    """Remove layout whitespace only in the packaged CIC descriptors."""
+    source = path.read_bytes()
+    data = re.sub(rb'>[ \t]*\r?\n\s*<', b'><', source).strip().replace(b' />', b'/>')
+    if path.suffix == '.manifest':
+        # The USB installer replaces the whole line containing the MOST id.
+        if data.count(b'<id>') != 1 or b'<id>0</id>' not in data:
+            raise ValueError(f'Unexpected connector in {path}')
+        data = data.replace(b'<id>0</id>', b'\n<id>0</id>\n') + b'\n'
+    if ET.canonicalize(source, strip_text=True) != ET.canonicalize(data, strip_text=True):
+        raise ValueError(f'Compaction changed {path}')
+    return data
 
 
 def version():
@@ -346,7 +361,7 @@ def main():
         shutil.copyfile(path, pay / name)
         print(f'  {name:14s} {path.stat().st_size:8d} bytes')
     for name in ('AAPlugin.xml', 'AAPlugin.manifest'):
-        shutil.copyfile(SRC / 'plugin' / name, pay / name)
+        (pay / name).write_bytes(compact_descriptor(SRC / 'plugin' / name))
     # The DSP decoder: src/c64avc (the CarPlay port's c64avc + our CAVLC), linked into the DVD DSP image by the
     # port's dspload (third_party/cpl/dspload) at install time.
     (pay / 'cpldsp').mkdir()

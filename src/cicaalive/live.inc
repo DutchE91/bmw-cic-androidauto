@@ -364,6 +364,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
     pid_t parent = getppid();
     d.h = d.dbg = d.cmd = d.strm = 0; d.have_mem = 0;
     d.buf_back = d.started = d.stopped = d.errors = d.fatal = 0; d.mra = 0;
+    d.start_sent = d.pending = d.stream_exhausted = 0;
     g_vonly_idr_us = 0;
     g_vid_gap_us = 33333u; g_vid_last_us = 0; fc.have = 0; vf_reset(now_us());
     g_clk = 0; g_afull = 0; g_apts = 0; g_aframes = 0;
@@ -579,6 +580,11 @@ static int live_session(ring_hdr *r, uint32_t vlead)
 {
     for (;;) {
         int rc = live_once(r, vlead);
+        if (d.stream_exhausted) {
+            lg("DSP stream 0x20 rc=29 after 20 attempts; skip AAC retries");
+            return 3;
+        }
+        if (d.pending && stop_requested()) return 0;
         if (!d.fatal || stop_requested()) return rc;
         lg("DSP error -> new DSP session");
     }
@@ -631,7 +637,14 @@ static int live(int secs_unused)
     for (i = 0; i < n && !stop_requested(); i++) {
         g_fmt = order[i];
         rc = live_session(r, vlead);
-        if (rc == 1 && g_fmt == FMT_AAC) { int k; for (k = 0; k < 3 && rc == 1 && !stop_requested(); k++) { lg("AAC init retry %d", k + 1); sleep(1); rc = live_session(r, vlead); } }
+        if (rc == 1 && g_fmt == FMT_AAC) {
+            int k;
+            for (k = 0; k < 3 && rc == 1 && !stop_requested(); k++) {
+                lg("AAC init retry %d", k + 1);
+                sleep(1);
+                if (!stop_requested()) rc = live_session(r, vlead);
+            }
+        }
         if (rc != 2) break;
         usleep(300000);
     }

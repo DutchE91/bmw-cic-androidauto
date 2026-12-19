@@ -82,6 +82,7 @@ static struct {
     pthread_mutex_t mu; pthread_cond_t cv;
     volatile int buf_back, started, stopped, errors, fatal;
     uint32_t mra;
+    int start_sent, pending, stream_exhausted;
 } d = { 0, 0, 0, 0, {-1, 0, 0}, 0, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
 
 /* v48d: DSP callbacks run on libdspipc's own threads (small stack, unknown size
@@ -232,9 +233,16 @@ static int dsp_open(void)
     d.have_mem = 1; memset(d.mem.ptr, 0xff, 0x840c);
     rc = dspipc_opencommandchannel_prio(d.h, 0x15, on_cmd, &d, &d.dbg, 10); lg("open dbg 0x15 rc=%d", rc);
     rc = dspipc_opencommandchannel_prio(d.h, 0x14, on_cmd, &d, &d.cmd, 10); lg("open cmd 0x14 rc=%d", rc); if (rc) return -1;
-    { int t; for (t = 0; t < 20; t++) {   /* v54b: previous session may still hold stream 0x20 */
+    { int t, busy = 0; for (t = 0; t < 20; t++) {
+        if (stop_requested()) return -1;
         rc = dspipc_openstreamchannel_prio(d.h, 0x20, on_strm, on_buf, &d, &d.strm, 10); lg("open stream 0x20 rc=%d try=%d", rc, t);
-        if (!rc) break; d.strm = 0; usleep(250000); } }
+        if (!rc) break;
+        d.strm = 0;
+        if (rc == 29) ++busy;
+        if (t < 19) usleep(250000);
+      }
+      if (busy == 20) d.stream_exhausted = 1;
+    }
     if (rc) return -1;
     send_cmd("SetDbgLvl", 0x82, lvl, 4);
     send_cmd("GetBinInfo", 0x80, 0, 0);
@@ -246,7 +254,8 @@ static int dsp_start(void)
     cmd_u32("MuteRampUp", 0xa2, 0x40000);
     cmd_u32("MuteRampDown", 0xa3, 10);
     cmd_u32("MuteTrigger", 0xa4, 0);
-    send_cmd("Start", 0xe1, 0, 0);
+    if (send_cmd("Start", 0xe1, 0, 0)) return -1;
+    d.start_sent = 1;
     clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += 2;
     pthread_mutex_lock(&d.mu);
     while (!d.started) if (pthread_cond_timedwait(&d.cv, &d.mu, &t)) break;
@@ -258,12 +267,30 @@ static int dsp_start(void)
 }
 static void dsp_close(void)
 {
-    if (d.cmd) { send_cmd("Stop", 0xe2, 0, 0); usleep(300000); if (d.strm) dspipc_drain(d.strm); }
-    if (d.strm) dspipc_closechannel(d.strm);
-    if (d.cmd) dspipc_closechannel(d.cmd);
-    if (d.dbg) dspipc_closechannel(d.dbg);
-    if (d.have_mem) dspipc_free(d.h, &d.mem);
-    if (d.h) dspipc_destroy(&d.h);
+    int drain = 0, stream = 0, cmd = 0, dbg = 0, mem = 0, destroy = 0;
+    /* A failed open of 0x20 does not own playback. Never Stop another session.
+       A STOPPED event can also arrive during Start: discard that stale state. */
+    if (d.cmd && d.start_sent) {
+        pthread_mutex_lock(&d.mu); d.stopped = 0; pthread_mutex_unlock(&d.mu);
+        send_cmd("Stop", 0xe2, 0, 0);
+        usleep(300000);
+        if (d.pending) {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until); ++until.tv_sec;
+            pthread_mutex_lock(&d.mu);
+            while (!d.buf_back)
+                if (pthread_cond_timedwait(&d.cv, &d.mu, &until)) break;
+            pthread_mutex_unlock(&d.mu);
+        }
+        if (d.strm) drain = dspipc_drain(d.strm);
+    }
+    if (d.strm) stream = dspipc_closechannel(d.strm);
+    if (d.cmd) cmd = dspipc_closechannel(d.cmd);
+    if (d.dbg) dbg = dspipc_closechannel(d.dbg);
+    if (d.have_mem) mem = dspipc_free(d.h, &d.mem);
+    if (d.h) destroy = dspipc_destroy(&d.h);
+    lg("DSP release start=%d stopped=%d pending=%d returned=%d drain=%d stream=%d cmd=%d dbg=%d free=%d destroy=%d",
+       d.start_sent, d.stopped, d.pending, d.buf_back, drain, stream, cmd, dbg, mem, destroy);
     d.h = d.dbg = d.cmd = d.strm = 0; d.have_mem = 0;
     lg("DSP closed");
 }
@@ -295,11 +322,30 @@ static int pkt_flush(void)
     pthread_mutex_lock(&d.mu); d.buf_back = 0; pthread_mutex_unlock(&d.mu);
     rc = dspipc_senddata(d.strm, &desc);
     if (rc) { lg("senddata mra=%u rc=%d", (unsigned)d.mra, rc); return -1; }
-    clock_gettime(CLOCK_REALTIME, &t); t.tv_sec += 10;
-    pthread_mutex_lock(&d.mu);
-    while (!d.buf_back) if (pthread_cond_timedwait(&d.cv, &d.mu, &t)) break;
-    ok = d.buf_back; pthread_mutex_unlock(&d.mu);
-    if (!ok) { lg("buffer return TIMEOUT mra=%u", (unsigned)d.mra); return -1; }
+    /* Check for a disconnect only on slow returns, off the normal frame path. */
+    d.pending = 1;
+    clock_gettime(CLOCK_REALTIME, &t);
+    {
+        int ticks;
+        for (ticks = 0; ticks < 40; ++ticks) {
+            t.tv_nsec += 250000000L;
+            if (t.tv_nsec >= 1000000000L) { t.tv_nsec -= 1000000000L; ++t.tv_sec; }
+            pthread_mutex_lock(&d.mu);
+            rc = 0;
+            while (!d.buf_back && !d.fatal && !rc)
+                rc = pthread_cond_timedwait(&d.cv, &d.mu, &t);
+            ok = d.buf_back;
+            pthread_mutex_unlock(&d.mu);
+            if (ok || d.fatal || rc != ETIMEDOUT || stop_requested()) break;
+        }
+    }
+    if (!ok) {
+        lg("buffer return %s mra=%u entries=%u data=%u wait_rc=%d",
+           stop_requested() ? "STOP" : d.fatal ? "FATAL" : rc == ETIMEDOUT ? "TIMEOUT" : "ERROR",
+           (unsigned)d.mra, (unsigned)pk.n, (unsigned)pk.dlen, rc);
+        return -1;
+    }
+    d.pending = 0;
     if (d.mra <= 3 || d.mra % 300 == 0) lg("PKT mra=%u entries=%u data=%u", (unsigned)d.mra, (unsigned)pk.n, (unsigned)pk.dlen);
     pkt_reset();
     return 0;

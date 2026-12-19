@@ -2354,7 +2354,56 @@ static void keys_restore() {
 typedef void (*AddMap1)(bmw::PluginApp*, unsigned, const KeyHandler&);
 typedef void (*AddMap2)(bmw::PluginApp*, unsigned, unsigned, const KeyHandler&);
 static bool onPageParcel(void* obj, const bmw::Parcel&) { status_line(static_cast<bmw::PluginApp*>(obj)); return false; }
-static bool onTuiParcel(void*, const bmw::Parcel&) { alog("terminalUI parcel event (no map framework)"); return false; }
+static unsigned long* g_tui_slot = 0;  /* C13 direct key path, installed after map_handlers_init */
+
+/* Legacy TerminalUI format observed by Pandza on 0947B (#42). Read without
+ * advancing the shared Parcel cursor. Select by capabilities and wire format. */
+typedef unsigned (*ParcelSize)(const bmw::Parcel*);
+typedef const unsigned char* (*ParcelRaw)(const bmw::Parcel*);
+static ParcelSize parcel_size = 0;
+static ParcelRaw parcel_raw = 0;
+static void parcel_reader_init() {
+    if (parcel_size && parcel_raw) return;
+    for (int i = 0; i < 2; ++i) {
+        void* h = dlopen(i ? "libCoreFramework.A.so" : 0, 2);
+        if (!h) continue;
+        parcel_size = (ParcelSize)dlsym(h, "_ZNK3bmw6Parcel4sizeEv");
+        parcel_raw = (ParcelRaw)dlsym(h, "_ZNK3bmw6Parcel10getRawDataEv");
+        if (parcel_size && parcel_raw) { alog("TerminalUI parcel reader ready"); return; }
+    }
+    alog("TerminalUI parcel reader unavailable");
+}
+static bool onLegacyParcel(const bmw::Parcel& p, bool focus) {
+    if (!g_aa_polling || !parcel_size || !parcel_raw) return false;
+    if (!focus && (g_tui_slot || g_cam_view)) return false;
+    const unsigned len = parcel_size(&p);
+    const unsigned char* b = len == (focus ? 5u : 6u) ? parcel_raw(&p) : 0;
+    if (!b || b[0] || b[1] != (focus ? AA_SCREEN : AA_KEYS) || b[2] ||
+        b[3] != (focus ? 1 : 0) || (b[4] && !(focus && b[4] == 255))) {
+        alog_val("TerminalUI ignored parcel, length", len);
+        return false;
+    }
+    unsigned v[16] = {0};
+    if (focus) {
+        /* key_dispatch toggles visibility. Ignore repeated focus notifications. */
+        if ((!b[4] && g_live_disp && g_live_user) ||
+            (b[4] && !g_live_disp && g_focus_left && !g_live_user))
+            key_dispatch(1, v, 0);
+        return false;
+    }
+    const unsigned key = b[5];
+    if (key != 2 && (key < 8 || key > 14)) { alog_val("TerminalUI ignored key", key); return false; }
+    const unsigned valid = (1u << 11) | (1u << 12);
+    v[11] = key; v[12] = 1;
+    /* The first action after losing focus only restores the display. */
+    if (g_focus_left && !g_live_user) { key_dispatch(0, v, valid); return false; }
+    if (!g_live_disp || !g_live_user) return false;
+    key_dispatch(0, v, valid);
+    if (key < 13) { v[12] = 0; key_dispatch(0, v, valid); }
+    return false;
+}
+static bool onLegacyAction(void*, const bmw::Parcel& p) { return onLegacyParcel(p, false); }
+static bool onLegacyFocus(void*, const bmw::Parcel& p) { return onLegacyParcel(p, true); }
 static void add2(bmw::PluginApp* app, unsigned id, unsigned sub, bool (*stub)(void*, const bmw::Parcel&)) {
     Handler h; h.object = app; h.stub = stub; app->addHandler(id, sub, h);
 }
@@ -2379,8 +2428,9 @@ static void map_handlers_init(bmw::PluginApp* app, const KeyHandler& keys, const
         return;
     }
     alog("no addHandlerWithMap (2010 framework): parcel handlers");
-    add(app, AA_KEYS, &onTuiParcel);
-    add2(app, AA_SCREEN, 1, &onTuiParcel);
+    parcel_reader_init();
+    add(app, AA_KEYS, &onLegacyAction);
+    add2(app, AA_SCREEN, 1, &onLegacyFocus);
     add2(app, PAGE_MAIN, 1, &onPageParcel);
     add2(app, PAGE_MAIN_FIRST, 1, &onPageParcel);
 }
@@ -2394,7 +2444,6 @@ static void map_handlers_init(bmw::PluginApp* app, const KeyHandler& keys, const
  * the C13 profile and only if the GOT entry and the first 32 bytes of the function
  * match; otherwise nothing is touched. */
 typedef void (*TuiKeyFn)(void*, void*, int, int, int);
-static unsigned long* g_tui_slot = 0;
 static unsigned long g_tui_orig = 0;
 static const unsigned char kTuiKeySig[32] = {
     0x86,0x2f,0x96,0x2f,0xa6,0x2f,0xb6,0x2f,0xc6,0x2f,0xd6,0x2f,0xe6,0x2f,0xcb,0xff,
