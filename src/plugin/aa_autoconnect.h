@@ -16,11 +16,11 @@ struct AaAuto {
         sample = now;
         unsigned delta = (unsigned)idle_ms - last_idle;
         last_idle = (unsigned)idle_ms;
-        if (idle_ms < 0 || !sampled || elapsed > 2500 || delta > elapsed + 100 || delta < elapsed / 5)
+        if (idle_ms < 0 || !sampled || elapsed > 2500 || delta > elapsed + 100 || delta < elapsed * 2 / 5)
             quiet = 0;
         else quiet += elapsed;
         sampled = idle_ms >= 0;
-        if ((now - start >= 15000 && quiet >= 5000) ||
+        if ((now - start >= 30000 && quiet >= 5000) ||
             (now - start >= 60000 && idle_ms < 0)) ready = 1;
         return ready != 0;
     }

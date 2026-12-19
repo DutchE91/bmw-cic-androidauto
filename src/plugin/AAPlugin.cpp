@@ -125,7 +125,7 @@ enum {
     ACTION_BACK_MAIN = 3,          /* hmiAction -> page 10 */
     ACTION_CONNECT = 181, ACTION_LOGS = 204, ACTION_DISCONNECT = 187,
     ACTION_AUDIO = 189, ACTION_AUTO = 191,
-    MODEL_STATUS = 186, MODEL_AUDIO_ON = 246, MODEL_LOGS_ON = 247,
+    MODEL_STATUS = 186, MODEL_AUDIO_ON = 246, MODEL_LOGS_ON = 247, MODEL_AUTO_ON = 248,
     BTN_DISCONNECT = 15,           /* AAPlugin.xml button id of Disconnect */
     MODEL_BTN_FIRST = 240,
     PAGE_MAIN = 10, PAGE_MAIN_FIRST = 11,
@@ -1359,6 +1359,9 @@ static WatchFn g_watch;
 static fn_int g_idle_ms;
 static volatile int g_auto_session, g_auto_shown, g_auto_ended, g_auto_reset;
 static volatile unsigned g_recover_since, g_job_since;
+/* Boot gate also for a manual Connect: a CIC still loading starves audio and video. */
+static volatile int g_boot_ready, g_manual_wait, g_manual_go;
+#define AA_BOOT_MAX_MS 120000u
 static int connect_ready() {
     return !g_aa_polling && !g_user_off && !g_live_disp && !g_l1_shown &&
            !auto_busy_control() && (!g_aa_busy || !g_aa_busy()) && file_exists(AAP_LIB);
@@ -1373,6 +1376,10 @@ static void auto_end(int shown) {
 }
 static bool connect_aa(bmw::PluginApp*, int);
 static void aux_tick() {
+    if (g_manual_go) {
+        g_manual_go = 0;
+        if (g_app && connect_ready()) { alog("manual Connect: CIC ready, starting"); connect_aa(g_app, 0); }
+    }
     int token = g_aux_job_connect;
     if (token) {
         if (g_app && connect_ready() && (g_recover_n || file_exists(AAP_AUTO_ON)) &&
@@ -1392,6 +1399,15 @@ static void aux_tick() {
 }
 /* Like CP auto-open: arm a passive watcher, settle arrivals, bound retries.
  * Only aux_thread opens/closes the watcher. HMI checks the epoch at dispatch. */
+static void load_lib() {
+    static void* lib = 0;
+    if (lib || !file_exists(AAP_LIB)) return;
+    lib = dlopen(AAP_LIB, 2);
+    if (lib) {
+        g_idle_ms = (fn_int)dlsym(lib, "cicaa_idle_ms");
+        g_watch = (WatchFn)dlsym(lib, "cicaa_watch");
+    }
+}
 struct AutoWatch {
     AaAuto state;
     unsigned tick, usb_since;
@@ -1409,6 +1425,18 @@ struct AutoWatch {
     void poll(unsigned now) {
         if (now - tick < 500) return;
         tick = now;
+        if (!state.ready) {
+            load_lib();
+            int idle = g_idle_ms ? g_idle_ms() : -1;
+            if (state.boot(now, idle) || now - state.start >= AA_BOOT_MAX_MS) {
+                state.ready = 1;
+                alog(idle < 0 ? "boot gate: timer fallback" : "boot gate: CPU settled");
+            }
+        }
+        g_boot_ready = state.ready;
+        if (g_manual_wait && g_boot_ready) {
+            g_manual_wait = 0; g_manual_go = 1; iba_queue(TASK_AUX);
+        }
         if (reset != g_auto_reset) {
             reset = g_auto_reset; blocked = state.paused = state.failures = 0;
             state.reset_watch();
@@ -1440,20 +1468,10 @@ struct AutoWatch {
         if (!usb_up) { usb_since = now; usb_up = 1; }
         if (now - usb_since < 2000u || !state.can_watch(now)) return;
         if (!g_watch) {
-            static void* lib = 0;
-            if (!lib) lib = dlopen(AAP_LIB, 2);
-            if (lib) {
-                g_idle_ms = (fn_int)dlsym(lib, "cicaa_idle_ms");
-                g_watch = (WatchFn)dlsym(lib, "cicaa_watch");
-            }
+            load_lib();
             if (!g_watch) { state.observe(now, -1, false); alog("autoconnect: USB watch unavailable"); return; }
         }
-        if (!state.ready && !g_recover_n) {
-            if (now - state.sample < 1000u) return;
-            int idle = g_idle_ms ? g_idle_ms() : -1;
-            if (!state.boot(now, idle)) return;
-            alog(idle < 0 ? "autoconnect: boot timer fallback" : "autoconnect: CPU settled");
-        }
+        if (!state.ready && !g_recover_n) return;
         if (!connect_ready()) return;
         int token = g_watch(1);
         if (token == -2) { watching = 1; return; }
@@ -1794,7 +1812,14 @@ static void keys_install();
 static bool onConnect(void* obj, const bmw::Parcel&) {
     g_aux_job_connect = 0; g_user_off = 0; g_recover_n = g_recover_hidden = 0;
     ++g_auto_reset; auto_clear_marks();
-    return connect_aa(static_cast<bmw::PluginApp*>(obj), 0);
+    bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
+    if (!g_aa_polling && !g_boot_ready && !g_manual_wait) {   /* 2nd press while waiting: start now */
+        g_manual_wait = 1; alog("manual Connect: waiting for the CIC to finish loading");
+        show_step(app, "Waiting for the CIC...");
+        return true;
+    }
+    g_manual_wait = 0;
+    return connect_aa(app, 0);
 }
 static bool connect_aa(bmw::PluginApp* app, int automatic) {
     language_activate(app);
@@ -1853,13 +1878,12 @@ static void status_line(bmw::PluginApp* app) {
     ui(app, MODEL_BTN_FIRST + 1, "Disconnect");
     ui(app, MODEL_BTN_FIRST + 3, "AA Audio");
     ui(app, MODEL_BTN_FIRST + 4, "Logging");
-    char label[96]; unsigned n = put_str(label, 0, tr("Autoconnect"));
-    n = put_str(label, n, file_exists(AAP_AUTO_ON) ? ": ON" : ": OFF"); label[n] = 0;
-    ui(app, MODEL_BTN_FIRST + 5, label);
+    ui(app, MODEL_BTN_FIRST + 5, "Autoconnect");
     {   /* Disconnect only while AA is connected. RHMI component property 3 = visible. */
         UiGuard g;
         app->updateModel(MODEL_AUDIO_ON, g_dra_mode != 0);
         app->updateModel(MODEL_LOGS_ON, g_logs != 0);
+        app->updateModel(MODEL_AUTO_ON, file_exists(AAP_AUTO_ON) != 0);
         bmw::Parcel visible(g_aa_polling != 0);
         app->setProperty(BTN_DISCONNECT, 3, visible);
     }

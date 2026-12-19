@@ -14,6 +14,7 @@
     <models>
       <raBoolModel id="246" value="FALSE" />
       <raBoolModel id="247" value="FALSE" />
+      <raBoolModel id="248" value="FALSE" />
       <raDataModel id="186" />
       <raDataModel id="240" />
       <raDataModel id="241" />
@@ -30,7 +31,7 @@
           <button id="15" action="187" text="Disconnect" model="241" />
           <radiobutton id="16" action="189" text="AA Audio" model="246" textModel="243" />
           <radiobutton id="14" action="204" text="Logging" model="247" textModel="244" />
-          <button id="17" action="191" text="Autoconnect" model="245" />
+          <radiobutton id="17" action="191" text="Autoconnect" model="248" textModel="245" />
           <label id="13" text="" model="186" />
         </components>
       </hmiState>
