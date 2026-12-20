@@ -60,24 +60,24 @@ int main(){
     a.init(0);for(int i=0;i<3;i++){assert(a.can_watch(i*10000));a.observe(i*10000,-1,false);}
     assert(!a.can_watch(60000));
     AutoWatch w;w.init(0);pressure=1;token=1;
-    for(now=500;now<=30000;now+=500)w.poll(now);
+    for(now=1000;now<=30000;now+=1000)w.poll(now);
     assert(!watch_calls && !g_aux_job_connect);
     pressure=0;
-    for(;now<=38000;now+=500)w.poll(now);
+    for(;now<=38000;now+=1000)w.poll(now);
     assert(g_aux_job_connect);
     token=0;aux_tick();assert(!run);
     w.poll(now);token=2;
-    for(;now<=42000;now+=500)w.poll(now);
+    for(;now<=42000;now+=1000)w.poll(now);
     assert(g_aux_job_connect);g_user_off=1;aux_tick();assert(!run);
-    g_user_off=0;w.poll(now+=500);aux_tick();assert(run==1 && mark);
-    w.poll(now+=500);auto_end(1);g_aa_polling=0;enabled=0;
+    g_user_off=0;w.poll(now+=1000);aux_tick();assert(run==1 && mark);
+    w.poll(now+=1000);auto_end(1);g_aa_polling=0;enabled=0;
     g_recover_n=2;g_recover_since=now;
-    for(int i=0;i<12;i++){w.poll(now+=500);aux_tick();}assert(run==1);
-    w.poll(now+=500);aux_tick();assert(run==2 && g_recover_n==1);
+    for(int i=0;i<6;i++){w.poll(now+=1000);aux_tick();}assert(run==1);
+    w.poll(now+=1000);aux_tick();assert(run==2 && g_recover_n==1);
     g_aa_polling=0;g_recover_n=0;enabled=1;mark=retry=1;
-    w.init(now);w.poll(now+=500);assert(w.blocked);
-    ++g_auto_reset;auto_clear_marks();w.poll(now+=500);assert(!w.blocked);
-    usb=0;w.poll(now+=500);assert(!w.watching && !g_aux_job_connect);
+    w.init(now);w.poll(now+=1000);assert(w.blocked);
+    ++g_auto_reset;auto_clear_marks();w.poll(now+=1000);assert(!w.blocked);
+    usb=0;w.poll(now+=1000);assert(!w.watching && !g_aux_job_connect);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

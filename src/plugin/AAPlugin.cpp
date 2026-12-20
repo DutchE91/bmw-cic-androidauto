@@ -1494,7 +1494,7 @@ struct AutoWatch {
         watching = 0; state.reset_watch();
     }
     void poll(unsigned now) {
-        if (now - tick < 500) return;
+        if (now - tick < 1000) return;
         tick = now;
         if (!state.ready) {
             load_lib();
