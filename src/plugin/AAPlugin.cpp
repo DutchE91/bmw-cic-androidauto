@@ -110,6 +110,7 @@ int* __get_errno_ptr(void);
 #define EINTR 4
 #define P_NOWAIT 1
 #define WNOHANG 0x0040
+#define O_RDONLY 0x0000
 #define O_WRONLY 0x0001
 #define O_APPEND 0x0008
 #define O_CREAT  0x0100
