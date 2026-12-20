@@ -20,6 +20,16 @@
 PATH=/bin:/usr/bin:/sbin:/usr/sbin:/opt/bin:/mnt/EFS_RO/opt/bin:/mnt/EFS_RO/bin:/proc/boot
 export PATH
 umask 022
+# Some CICs have no rmdir in PATH (car 2026-12-20: "rmdir: not found" -> BACKUP_DIR_FAILED). Same meaning:
+# remove only an empty directory.
+if ! type rmdir >/dev/null 2>&1; then
+ rmdir() {
+  for RD in "$@"; do
+   for RF in "$RD"/* "$RD"/.[!.]*; do [ -e "$RF" ] && { echo "rmdir: $RD: not empty"; return 1; }; done
+   rm -r "$RD" || return 1
+  done
+ }
+fi
 USB=/fs/usb0
 # Some units mount the stick elsewhere (/fs/usb1, /mnt/usb0, /fs/umass*): use the folder this
 # script was started from, else the first mount that holds the AAP payload.
@@ -34,18 +44,6 @@ TARGET="$PLUG/AAP"
 LEGACY="$PLUG/CMD"
 V=/tmp/aap_dspload
 [ -d "$PAY" ] || exit 0
-# Two simultaneous runs would share the DSP scratch files and rollback state.
-LOCK=/tmp/aap_install.lock
-if ! mkdir "$LOCK" 2>/dev/null; then
- OLD_PID=
- read OLD_PID < "$LOCK/pid" || exit 89
- case "$OLD_PID" in ''|*[!0-9]*) exit 89;; esac
- kill -0 "$OLD_PID" 2>/dev/null && exit 89
- rm -f "$LOCK/pid" && rmdir "$LOCK" && mkdir "$LOCK" || exit 89
-fi
-unlock() { rm -f "$LOCK/pid"; rmdir "$LOCK"; }
-trap 'unlock' EXIT
-echo "$$" > "$LOCK/pid" || exit 89
 echo "AAPlugin installer @VERSION@ (verified rollback v1)" > "$LOG" || exit 80
 exec >> "$LOG" 2>&1
 flush() { /bin/sync 2>/dev/null; sync 2>/dev/null; }
@@ -82,7 +80,6 @@ finish() {
   prog "ERR ERROR $RC - SEE AAINSTALL.TXT"; sleep 3
  fi
  flush
- unlock
 }
 trap 'finish $?' EXIT
 trap 'exit 89' HUP INT TERM
@@ -176,7 +173,7 @@ backups() {
   for X in xml manifest; do previous "$D" "$D/.install-prev" "AAPlugin.$X" 644 || BAD=1; done
   rmdir "$D/.install-prev" || BAD=1
  done
- for X in libcicaa.so cicaalive dspload aadsp hu.crt hu.key h264blob.bin dvd_dm642_aa.bin hd.on; do
+ for X in libcicaa.so texts.bin cicaalive dspload aadsp hu.crt hu.key h264blob.bin dvd_dm642_aa.bin hd.on; do
   case "$X" in hu.*) MODE=600;; cicaalive|dspload|aadsp) MODE=755;; *) MODE=644;; esac
   previous "$DIR" "$PREV" "$X" "$MODE" || BAD=1
  done
@@ -204,6 +201,9 @@ mkd "$PREV" && chmod 700 "$PREV" && backups 0 && : > "$PREV/pending" || { echo B
 TX=1
 flush
 prog "20 INSTALLING LIBCICAA"
+if [ -f "$PAY/texts.bin" ]; then
+ inst "$PAY/texts.bin" "$DIR/texts.bin" 644 || echo "Translations unavailable, English fallback"
+fi
 inst "$PAY/libcicaa.so" "$DIR/libcicaa.so" 644 || { flush; exit 82; }
 prog "30 INSTALLING CICAALIVE"
 inst "$PAY/cicaalive" "$DIR/cicaalive" 755 || { flush; exit 82; }
