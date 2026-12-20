@@ -380,6 +380,31 @@ static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
 }
 static bool onKeys(void*, const KeyMap& map) { key_sample(0, &map); return false; }
 static bool onFocus(void*, const KeyMap& map) { key_sample(1, &map); return false; }
+/* Visibility of the AA page (component AA_SCREEN, event 11, parameter 23 = bool visible), as the CarPlay port
+ * (its page 410): emitted by CAbstractContainer::onContainerVisible, also when B1107 withholds the focus event.
+ * Car 2026-12-18: a phone call took the focus, after hanging up the AA page was in front again but no focus
+ * event came, so AA stayed hidden until Connect. Only the "resume" half is used here. */
+enum { AA_EVENT_VISIBLE = 11, AA_PARAM_VISIBLE = 23 };
+static void visible_event(int vis) {
+    if (g_logs) alog_val("AA page visible (-1 not known)", vis);
+    if (vis != 1) return;
+    if (g_cam_view || (g_cam_gone_ms && (unsigned long)(mono_ms() - g_cam_gone_ms) < 2000UL)) return;   /* camera guard's */
+    if (g_focus_left && !g_live_disp && g_aa_polling) { g_focus_left = 0; g_live_user = 1; alog("AA page visible -> resume AA display"); }
+}
+static bool onVisible(void*, const KeyMap& map) {
+    int vis = -1;
+    if (reinterpret_cast<const unsigned*>(&map)[1] != 0) {
+        unsigned hash = 0;
+        const unsigned char* node = static_cast<const unsigned char*>(map.getAssocAt(AA_PARAM_VISIBLE, hash));
+        if (node) {
+            const bmw::Variant* value = reinterpret_cast<const bmw::Variant*>(node + 12);
+            const unsigned* container = *reinterpret_cast<const unsigned* const*>(value);
+            if (container && value->type() == 19) vis = reinterpret_cast<const unsigned char*>(container)[4] != 0;
+        }
+    }
+    visible_event(vis);
+    return false;
+}
 
 /* ======================= native HMI video route ======================= */
 #include "iba_state.h"
@@ -798,6 +823,10 @@ static void cam_tick() {
     static int last_v = -1;
     cam_arm();
     int app = cam_app();
+    {   /* diagnostic: every change of the active application (which one is the telephone's?) */
+        static int last_app = -2;
+        if (app != last_app) { last_app = app; alog_val("active application now", app); }
+    }
     int view = (app >= 11 && app <= 13) || aal1_state() == 3;   /* PDC / camera app, or L1 blocked by cid 28 */
     if (view != last_v) { last_v = view; alog_val("camera guard: view on screen", view); alog_val("  active application", app); }
     if (view) {
@@ -2063,6 +2092,9 @@ static bool onLanguage(void* obj, const bmw::Parcel& parcel) {
         g_lang_raw = (int)v;
         alog_val("CIC language (mmi.language)", (int)v);
         int l = aap_lang_from_cic((int)v);
+#ifdef AAP_TEXT_SIZE
+        if (l != AAP_EN && !aap_load_texts()) alog("Translations unavailable, using English");
+#endif
         if (l != g_lang) { g_lang = l; if (obj) status_line(static_cast<bmw::PluginApp*>(obj)); }
     }
     return true;
@@ -2503,6 +2535,7 @@ static void map_handlers_init(bmw::PluginApp* app, const KeyHandler& keys, const
     if (m1 && m2) {
         m1(app, AA_KEYS, keys);
         m2(app, AA_SCREEN, 1, focus);
+        { KeyHandler vis = {app, &onVisible}; m2(app, AA_SCREEN, AA_EVENT_VISIBLE, vis); }
         m2(app, PAGE_MAIN, 1, page);          /* page opened -> fresh status line */
         m2(app, PAGE_MAIN_FIRST, 1, page);
         return;

@@ -248,12 +248,27 @@ def check_utf8(path):
         raise SystemExit(f'{path}: not valid UTF-8 ({e}); save it as UTF-8 without BOM')
 
 
+def build_translations(b):
+    source = (SRC / 'plugin/aap_i18n.h').read_text(encoding='utf8')
+    rows = [json.loads('[' + line.strip()[8:-2] + ']')
+            for line in source.splitlines() if line.strip().startswith('AAP_ROW(')]
+    if not rows or any(len(row) != 8 or any(not s or '\0' in s for s in row) for row in rows):
+        raise ValueError('Invalid translation row')
+    data = b''.join(s.encode('utf8') + b'\0' for row in rows for s in row)
+    checksum = 2166136261
+    for byte in data:
+        checksum = ((checksum ^ byte) * 16777619) & 0xffffffff
+    (b / 'texts.bin').write_bytes(data)
+    return ['-DAAP_TEXT_SIZE=' + str(len(data)), '-DAAP_TEXT_HASH=' + hex(checksum) + 'U']
+
+
 def build_plugin(t, b):
     check_utf8(SRC / 'plugin/aap_i18n.h')
     stubs = b / 'stubs'
     stubs.mkdir(exist_ok=True)
     o = b / 'AAPlugin.o'
     t.run('ntosh-g++-3.3.5', ['-m4', '-ml', '-fPIC', '-Os', '-Wall', '-fno-exceptions', '-fno-rtti', '-fcheck-new',
+                              *build_translations(b),
                               '-I' + str(SRC / 'plugin'), '-I' + str(SRC / 'common'),
                               '-c', SRC / 'plugin/AAPlugin.cpp', '-o', o])
     objs = [o]
@@ -329,6 +344,13 @@ def c64avc_blob(b, image):
     return struct.pack('<5I', 0x42504141, 1, addr, len(data), fnv1a(data)) + data, info
 
 
+def package_binary(t, path, dest):
+    # Keep the linked plugin intact for offline symbolication.
+    shutil.copyfile(path, dest)
+    if dest.name == 'AAPlugin.so':
+        t.run('ntosh-strip', ['--strip-unneeded', dest])
+
+
 def main():
     global HD
     ap = argparse.ArgumentParser()
@@ -361,10 +383,11 @@ def main():
     pay = usb / 'AAP'
     pay.mkdir(parents=True)
     for name, path in files.items():
-        shutil.copyfile(path, pay / name)
-        print(f'  {name:14s} {path.stat().st_size:8d} bytes')
+        package_binary(t, path, pay / name)
+        print(f'  {name:14s} {(pay / name).stat().st_size:8d} bytes')
+    shutil.copyfile(b / 'texts.bin', pay / 'texts.bin')
     for name in ('AAPlugin.xml', 'AAPlugin.manifest'):
-        (pay / name).write_bytes(compact_descriptor(SRC / 'plugin' / name))
+        shutil.copyfile(SRC / 'plugin' / name, pay / name)   # as the CarPlay port: compacted ones lost the menu (car 2026-12-20)
     # The DSP decoder: src/c64avc (the CarPlay port's c64avc + our CAVLC), linked into the DVD DSP image by the
     # port's dspload (third_party/cpl/dspload) at install time.
     (pay / 'cpldsp').mkdir()
