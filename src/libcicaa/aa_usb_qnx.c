@@ -129,6 +129,8 @@ static int find_inst(int vid_acc_only, usbd_device_instance_t *out)
     return found;
 }
 
+#include "aa_watch.inc"
+
 static int aoa_switch(usbd_device_instance_t *in)
 {
     static const char *ids[6] = {"Android", "Android Auto", "Android Auto", "2.0.1",
@@ -350,6 +352,7 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
     usbd_device_instance_t in;
     int rc, s, switched = 0;
     LG = lg;
+    take_bus();   /* the autoconnect watcher's connection is closed here, never reused */
     if (g_conn && dead_restart() != 0) return -1;
     memset(&cp, 0, sizeof cp);
     cp.vusb = USB_VERSION; cp.vusbd = USBD_VERSION;
@@ -421,6 +424,7 @@ void aa_usb_close(void)
                        the next open, which restarts io-usb or closes it (dead_restart) */
         if (LG) LG("USB close: dead link, pipes and connection left for the io-usb restart");
         g_pin = g_pout = 0; g_acc = 0; g_urb_in = g_urb_out = 0; g_bin = g_bout = 0; g_in_pending = 0; g_rem_len = 0;
+        release_bus();
         return;
     }
     if (g_in_pending && g_pin) { usbd_abort_pipe(g_pin); xw_wait(&g_win, 500); g_in_pending = 0; }
@@ -434,5 +438,6 @@ void aa_usb_close(void)
     g_pin = g_pout = 0; g_acc = 0; g_urb_in = g_urb_out = 0; g_bin = g_bout = 0;
     if (g_conn) usbd_disconnect(g_conn);
     g_conn = 0;
-    g_ninst = 0;
+    forget_devices();
+    release_bus();
 }
