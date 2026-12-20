@@ -323,26 +323,88 @@ fi
 
 # ---- 2b. plugin on flash ----
 prog "70 INSTALLING PLUGIN"
-# Optional MOST connector id for the plugin manifest (default 0). Some firmwares (HmiMain
-# B1003-500-0947B Build 51: E82/E90/E91) only list the menu entry with 124: put a file
-# connector.txt with that number in the stick root. The manifest is rewritten from the payload.
+# MOST connector id of the plugin manifest (payload: 0). Some firmwares (HmiMain B1003-500-0947B
+# Build 51: E82/E90/E91) only list the menu entry with 124. Order: connector.txt in the stick root,
+# else the id this installer found working before ($AUTO), else the payload's.
+# $AUTO holds "<id> <state>": ok, try:<id before> (the other id is on test), gave_up (neither loaded).
+AUTO="$DIR/connector_auto.txt"
+CR=$(printf '\r')
+set_id() {
+ while IFS= read -r L || [ -n "$L" ]; do
+  case "$L" in *"<id>"*) echo "${L%%<id>*}<id>$1</id>${L#*</id>}";; *) echo "$L";; esac   # only the number changes
+ done < "$PAY/AAPlugin.manifest" > /tmp/aap_manifest || exit 84
+ grep "<id>$1</id>" /tmp/aap_manifest >/dev/null || { echo CONNECTOR_FAILED; exit 84; }
+ MAN=/tmp/aap_manifest
+}
+manifest_id() {
+ MI=
+ [ -f "$1" ] || return 1
+ while IFS= read -r L || [ -n "$L" ]; do
+  case "$L" in *"<id>"*) MI=${L#*<id>}; MI=${MI%%</id>*}; break;; esac
+ done < "$1"
+ case "$MI" in ''|*[!0-9]*) return 1;; esac
+}
+remote_hmi() {
+ RCT=
+ for C in /opt/bin/codingtool /mnt/EFS_RO/opt/bin/codingtool; do [ -x "$C" ] && { RCT=$C; break; }; done
+ [ -n "$RCT" ] || { echo no_codingtool; return; }
+ case "$("$RCT" get gHMI fREMOTE_HMI 2>&1)" in
+ *NICHT_AKTIV*|*nicht_aktiv*) echo nicht_aktiv;;
+ *RESTRICTED*|*restricted*) echo restricted;;
+ *AKTIV*|*aktiv*) echo aktiv;;
+ *) echo unknown;;
+ esac
+}
 MAN="$PAY/AAPlugin.manifest"
+CN=; CN_SRC=
 for C in "$USB/connector.txt" "$USB/CONNECTOR.TXT"; do
  [ -f "$C" ] || continue
- CN=; read CN < "$C"
- CR=$(printf '\r')
+ read CN < "$C"
  CN=${CN%"$CR"}
- case "$CN" in
- ''|*[!0-9]*) echo "CONNECTOR_IGNORED '$CN' (digits only)";;
- *)
-  while IFS= read -r L || [ -n "$L" ]; do
-   case "$L" in *"<id>"*) echo "<id>$CN</id>";; *) echo "$L";; esac
-  done < "$PAY/AAPlugin.manifest" > /tmp/aap_manifest || exit 84
-  grep "<id>$CN</id>" /tmp/aap_manifest >/dev/null || { echo CONNECTOR_FAILED; exit 84; }
-  MAN=/tmp/aap_manifest; echo "CONNECTOR $CN";;
- esac
+ case "$CN" in ''|*[!0-9]*) echo "CONNECTOR_IGNORED '$CN' (digits only)"; CN=;; *) CN_SRC=stick;; esac
  break
 done
+AID=; AST=
+[ -f "$AUTO" ] && read AID AST < "$AUTO"
+case "$AID" in ''|*[!0-9]*) AID=; AST=;; esac
+if [ -z "$CN_SRC" ] && [ -n "$AID" ]; then CN=$AID; CN_SRC=auto; fi
+[ -n "$CN" ] && { set_id "$CN"; echo "CONNECTOR $CN ($CN_SRC)"; }
+# Did this plugin load in this boot? Only asked when the flash already holds this payload, so a
+# missing menu is not a pending install. The plugin writes $LOADED at start (RAM: gone at reboot).
+LOADED=/dev/shmem/aap.loaded
+if [ "$CN_SRC" != stick ] && "$V" verify "$TARGET/AAPlugin.so" "$PAY/AAPlugin.so" &&
+   "$V" verify "$TARGET/AAPlugin.xml" "$PAY/AAPlugin.xml" && manifest_id "$TARGET/AAPlugin.manifest"; then
+ CUR=$MI
+ I=0
+ while [ ! -f "$LOADED" ] && [ "$I" -lt 60 ]; do
+  [ "$I" = 0 ] && { prog "70 WAITING FOR THE PLUGIN"; echo "PLUGIN_WAIT up to 60 s"; }
+  sleep 1; I=$((I+1))
+ done
+ if [ -f "$LOADED" ]; then
+  echo "PLUGIN_LOADED connector $CUR"
+  [ "$AST" = ok ] && [ "$AID" = "$CUR" ] || { echo "$CUR ok" > "$AUTO"; set_id "$CUR"; }
+ else
+  RH=$(remote_hmi)
+  if [ "$RH" != aktiv ]; then
+   echo "PLUGIN_NOT_LOADED REMOTE_HMI=$RH: connector $CUR kept (code REMOTE_HMI=aktiv first)"
+  else
+   case "$AST" in
+   try:*)
+    ORIG=${AST#try:}
+    echo "$ORIG gave_up" > "$AUTO"; set_id "$ORIG"
+    echo "PLUGIN_NOT_LOADED with connector $CUR nor $ORIG: back to $ORIG (check the plugin files, or put connector.txt)";;
+   gave_up)
+    echo "PLUGIN_NOT_LOADED: connector check already gave up with $CUR (connector.txt on the stick to force one)";;
+   *)
+    case "$CUR" in 0) NEW=124;; *) NEW=0;; esac
+    echo "$NEW try:$CUR" > "$AUTO"; set_id "$NEW"
+    echo "PLUGIN_NOT_LOADED with connector $CUR and REMOTE_HMI aktiv: trying $NEW";;
+   esac
+  fi
+ fi
+elif [ "$AST" = gave_up ]; then
+ echo "$AID ok" > "$AUTO"   # new plugin files: the check may run again after them
+fi
 src() { case "$1" in manifest) echo "$MAN";; *) echo "$PAY/AAPlugin.$1";; esac; }
 PCHG=0
 for S in so xml manifest; do "$V" verify "$TARGET/AAPlugin.$S" "$(src $S)" || PCHG=1; done

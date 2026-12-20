@@ -2594,6 +2594,7 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
     if (!name || !*name) return 0;
     bmw::PluginApp* app = new bmw::PluginApp(dispatcher, bmw::BasicString<char>(name), dependencies, parameters);
     if (!app) return 0;
+    put_file(AAP_LOADED, "1");   /* always, logging or not: the installer reads it (MOST connector id) */
     g_logs = file_exists(AAP_LOGS_ON); aal1_logs = g_logs;
     logs_cap();
     add(app, ACTION_CONNECT, &onConnect);
