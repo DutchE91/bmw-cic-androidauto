@@ -151,8 +151,11 @@ def build_libcicaa(t, b, mbedtls):
     for f in srcs:
         o = obj / (f.stem + '.o')
         own = f.parent.name == 'libcicaa'
-        if not o.exists() or o.stat().st_mtime < max(f.stat().st_mtime, cfg) or f in patched.values() or own:
-            t.run('ntosh-gcc-3.3.5', flags + ['-c', f, '-o', o], quiet=not own)
+        # Optimize only the per-block TLS path. Rebuild when flags change.
+        hot = f.name in ('aes.c', 'gcm.c', 'block_cipher.c')
+        opts = ['-O3', '-fomit-frame-pointer', '-fno-strict-aliasing'] if hot else []
+        if hot or not o.exists() or o.stat().st_mtime < max(f.stat().st_mtime, cfg) or f in patched.values() or own:
+            t.run('ntosh-gcc-3.3.5', flags + opts + ['-c', f, '-o', o], quiet=not own)
         objs.append(o)
     lib = b / 'libcicaa.so'
     t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-shared', '-Wl,-z,defs', '-Wl,-soname,libcicaa.so', '-o', lib] + objs + ['-lusbdi', '-lasound', '-lc'])
