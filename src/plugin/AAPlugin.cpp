@@ -283,6 +283,9 @@ static int g_cam_view = 0, g_cam_resume = 0;
 static long g_cam_gone_ms = 0;
 static void auto_request(int command);
 static volatile int g_park_want = 0;
+/* OPTION asked for the plugin's page: once AA is hidden (park_tick) or stopped, EVENT_MAIN opens it from the HMI
+ * tick. Car 2026-12-20: without it the HMI stayed on the empty AA page, the menu drawn half over it. */
+static volatile int g_opt_page = 0;
 static void park_tick(bmw::PluginApp* app);
 static long g_live_disp_ms = 0;
 
@@ -874,16 +877,20 @@ static void cam_tick() {
 /* (g_parked, g_park_drop: above cam_tick) */
 static void park_tick(bmw::PluginApp* app) {
     if (g_park_drop) { g_park_drop = 0; g_parked = 0; g_park_want = 0; unlink(AAP_PARK_FLAG); return; }
+    if (g_opt_page && g_parked && !g_live_disp) {        /* already hidden when OPTION came */
+        g_opt_page = 0; alog("KEY option: plugin page"); app->triggerEvent(EVENT_MAIN);
+    }
     if (g_park_want == g_parked || !g_iba_mgr) return;
     if (g_park_want) {
         if (!g_l1_shown) return;
         int fd = open(AAP_PARK_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0666); if (fd >= 0) close(fd);
         menu_restore();
         g_parked = 1; g_live_disp = 0; alog("fast switch: AA hidden, decoder keeps running");
+        if (g_opt_page) { g_opt_page = 0; alog("KEY option: plugin page"); app->triggerEvent(EVENT_MAIN); }
     } else {
         unlink(AAP_PARK_FLAG);
         menu_hide_for_video();
-        g_parked = 0; g_live_disp = 1; g_live_disp_ms = mono_ms();
+        g_parked = 0; g_live_disp = 1; g_live_disp_ms = mono_ms(); g_opt_page = 0;
         alog("fast switch: AA shown again");
         app->triggerEvent(EVENT_OPEN_AA);
     }
@@ -1641,7 +1648,7 @@ struct NativeBackend {
         if (str_eq(s, "Player started.")) { g_live_disp = 1; g_live_disp_ms = mono_ms(); alog("display ON"); app->triggerEvent(EVENT_OPEN_AA); }
         else if (g_live_disp && (str_eq(s, "Stopped.") || str_eq(s, "Error; resources released.") || str_eq(s, "Stopping and releasing resources..."))) {
             g_live_disp = 0; alog("display OFF");
-            if (g_live_user) app->triggerEvent(EVENT_MAIN);
+            if (g_live_user || g_opt_page) { g_opt_page = 0; app->triggerEvent(EVENT_MAIN); }
         }
         auto_publish(s);
     }
@@ -2328,7 +2335,7 @@ static int hk_key_hook(void* self, unsigned key, int pressed, int is_long, int* 
         } else if (g_opt_held) {
             g_opt_held = 0;
             tui_keys_release("KEY option");
-            g_live_user = 0;
+            g_live_user = 0; g_opt_page = 1;
             alog("KEY option -> AA page (picture hidden, AA keeps running)");
             return 1;
         }
