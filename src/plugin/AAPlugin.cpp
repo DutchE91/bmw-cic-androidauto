@@ -286,6 +286,10 @@ static volatile int g_park_want = 0;
 /* OPTION asked for the plugin's page: once AA is hidden (park_tick) or stopped, EVENT_MAIN opens it from the HMI
  * tick. Car 2026-12-20: without it the HMI stayed on the empty AA page, the menu drawn half over it. */
 static volatile int g_opt_page = 0;
+/* AA stopped (phone's Exit, session end, Disconnect): the plugin page opens only once the hand-back of L1 and the
+ * HMI show list are done (park_tick), not from the "Stopping..." message that comes before them. Car 2026-12-21 (beter):
+ * after the phone's Exit the HMI stayed half drawn, MENU then no longer entered AA. */
+static volatile int g_main_pending = 0;
 static void park_tick(bmw::PluginApp* app);
 static long g_live_disp_ms = 0;
 
@@ -877,6 +881,12 @@ static void cam_tick() {
 /* (g_parked, g_park_drop: above cam_tick) */
 static void park_tick(bmw::PluginApp* app) {
     if (g_park_drop) { g_park_drop = 0; g_parked = 0; g_park_want = 0; unlink(AAP_PARK_FLAG); return; }
+    if (g_main_pending) {
+        if (g_live_disp) g_main_pending = 0;                       /* AA shown again meanwhile */
+        else if (!g_l1_shown && !g_cam_view && g_hmi_show_tries < 0 && !g_dsp_pid) {
+            g_main_pending = 0; alog("AA stopped: plugin page"); app->triggerEvent(EVENT_MAIN);
+        }
+    }
     if (g_opt_page && g_parked && !g_live_disp) {        /* already hidden when OPTION came */
         g_opt_page = 0; alog("KEY option: plugin page"); app->triggerEvent(EVENT_MAIN);
     }
@@ -1648,7 +1658,8 @@ struct NativeBackend {
         if (str_eq(s, "Player started.")) { g_live_disp = 1; g_live_disp_ms = mono_ms(); alog("display ON"); app->triggerEvent(EVENT_OPEN_AA); }
         else if (g_live_disp && (str_eq(s, "Stopped.") || str_eq(s, "Error; resources released.") || str_eq(s, "Stopping and releasing resources..."))) {
             g_live_disp = 0; alog("display OFF");
-            if (g_live_user || g_opt_page) { g_opt_page = 0; app->triggerEvent(EVENT_MAIN); }
+            if (g_live_user || g_opt_page) g_main_pending = 1;
+            g_opt_page = 0;
         }
         auto_publish(s);
     }
@@ -1680,7 +1691,7 @@ static void auto_tick(bmw::PluginApp* app) {
     pthread_mutex_lock(g_auto_mtx);
     /* Also keep ticking while the camera view is on (cam_tick() watches it) and while a
        park / unpark is pending. MENU parks in the focus handler itself (key_dispatch). */
-    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || g_cam_view || g_park_want != g_parked || g_park_drop);
+    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || g_cam_view || g_main_pending || g_park_want != g_parked || g_park_drop);
     pthread_mutex_unlock(g_auto_mtx);
 }
 static void* auto_worker(void*) {
