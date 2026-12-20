@@ -455,7 +455,7 @@ static int iba_event(IbaOp op, unsigned h, int ok) {
 /* Read HighSyncConnectionTableExt only on the owner thread. The validity
  * getter on C13 and C1A reads the word at +100. Never cache the row pointer. */
 static unsigned long g_audio_table_vptr;
-static int audio_listed(unsigned id) {
+static int audio_listed(unsigned id, unsigned* state = 0) {
     if (!g_audio_table_vptr || !g_iba_cm || pthread_self() != g_iba_tid) return -1;
     const unsigned char* table = (const unsigned char*)iba_cm(0x890);
     if (*(const unsigned long*)table != g_audio_table_vptr || !*(const unsigned*)(table+100)) return -1;
@@ -463,7 +463,7 @@ static int audio_listed(unsigned id) {
     const unsigned char* rows = *(const unsigned char* const*)(table+132);
     if (count && (!rows || ((unsigned long)rows & 3))) return -1;
     for (unsigned i=0; i<count; ++i)
-        if (*(const unsigned short*)(rows + i*8) == id) return 1;
+        if (*(const unsigned short*)(rows + i*8) == id) { if (state) *state = *(const unsigned*)(rows + i*8 + 4); return 1; }
     return 0;
 }
 static void audio_table_changed(void*, void*);
@@ -1215,8 +1215,19 @@ static void media_verify() {
     alog_val("dsp audio: no ACK after 8s, listed", listed);
     g_media_status = listed == 1 ? MEDIA_LISTED : MEDIA_UNKNOWN;
 }
+/* CIC about to sleep and woken within seconds (as the CarPlay port, issue 17 there): our connection stays
+ * listed (state 1, mute 0x12 beside it, later state 0) but the head unit has dropped it as its source, so
+ * the picture comes back without sound. Seen here; renewed (remove + build) once the table is quiet. */
+#define AUDIO_CONN_MUTE 0x12
+#define RENEW_QUIET_MS  6000
+static volatile int g_renew_seen; static volatile long g_renew_at;
 static void audio_table_changed(void*, void*) {
     if (pthread_self() != g_iba_tid || !g_dsess_conn) return;
+    unsigned state = 0;
+    if (!g_renew_seen && audio_listed(g_dsess_conn, &state) == 1 && state && audio_listed(AUDIO_CONN_MUTE) == 1) {
+        g_renew_seen = 1; alog("dsp audio: the CIC was about to sleep, our connection will be renewed");
+    }
+    if (g_renew_seen) g_renew_at = mono_ms();
     if (g_media_status == MEDIA_UNKNOWN && audio_listed(g_dsess_conn) == 1) {
         g_media_status = MEDIA_LISTED;
         alog_val("dsp audio: listed after timeout", g_dsess_conn);
@@ -1244,6 +1255,7 @@ static bool route_allowed(unsigned long age, bool shown, bool voice, bool writer
 }
 static int dsess_dirty() {
     if (media_check_due() || route_due(g_start_route_ms, mono_ms())) return 1;
+    if (g_renew_seen && mono_ms() - g_renew_at > RENEW_QUIET_MS) return 1;
     return dsess_want() ? (!g_dsess_conn || g_dspaux_pid || file_exists(DRA_STALL_FLAG))
                         : (g_dsess_pid || g_dsess_conn || g_dsess_old || g_dspaux_pid || g_dspaux_set);
 }
@@ -1299,6 +1311,17 @@ static void dspaux_start(const char* mode) {
 static volatile int g_dsess_reclaim = 0;   /* aux_thread: AA picture back -> take the speakers again */
 static void dsess_apply() {
     media_verify();
+    if (g_renew_seen) {
+        unsigned state = 1;
+        if (!dsess_want() || !g_dsess_conn) g_renew_seen = 0;
+        else if (mono_ms() - g_renew_at > RENEW_QUIET_MS && g_live_disp && !g_speech_have && !speech_in_flight() &&
+                 audio_listed(g_dsess_conn, &state) == 1 && !state && audio_listed(AUDIO_CONN_MUTE) == 0) {
+            g_renew_seen = 0;
+            dsess_rebuild("dsp audio: renew after the CIC woke up");
+        } else if (mono_ms() - g_renew_at > 60000) {
+            g_renew_seen = 0; alog("dsp audio: renew not needed (table never settled as after a wake-up)");
+        }
+    }
     typedef int (*Connection)(void*, unsigned short, unsigned short);
     /* AA shown again: ask for our connection again WITHOUT removing it first. Remove + build
        (dsess_rebuild) cut the music for a moment every time AA came back, also when nothing
