@@ -90,9 +90,6 @@ static int io_usb_pid(void)
     return found;
 }
 
-/* An io-usb that got SIGKILL (bus mastering off) but had not gone when aa_iousb_stop() gave up. 0 = none. */
-static int g_killed_pid;
-
 /* 1 once pid is gone, 0 after ms. */
 static int wait_gone(int pid, int ms)
 {
@@ -233,8 +230,6 @@ int aa_iousb_stop(aa_log_fn lg)
         return -1;
     }
     if (pid == 0) {
-        if (g_killed_pid)                /* the one we killed went away late: reset the controllers first */
-            return aa_iousb_reap(lg, 0) == 1 ? 0 : -1;
         lg("USBREC io-usb does not run");
         return 0;
     }
@@ -262,14 +257,8 @@ int aa_iousb_stop(aa_log_fn lg)
     }
     if (hc_master_off(lg) != 0) {
         rc = -1;                         /* a controller could go on writing: leave things as they are */
-    } else if (kill(pid, SIGKILL) != 0) {
-        lg("USBREC SIGKILL to io-usb (pid %d): errno %d", pid, errno);
-        rc = -1;
-    } else if (!wait_gone(pid, 8000)) {
-        /* The CarPlay port saw it in a car: a killed io-usb can go away a second or two after a 3 s wait.
-         * Bus mastering is off, nothing writes: aa_iousb_reap() finishes the stop once it is gone. */
-        lg("USBREC io-usb (pid %d) does not go away in 8 s: finishing the stop later", pid);
-        g_killed_pid = pid;
+    } else if (kill(pid, SIGKILL) != 0 || !wait_gone(pid, 3000)) {
+        lg("USBREC io-usb (pid %d) does not go away", pid);
         rc = -1;
     } else {
         rc = hc_reset_all(lg);
@@ -278,34 +267,6 @@ int aa_iousb_stop(aa_log_fn lg)
     }
     pci_detach((unsigned)h);
     return rc;
-}
-
-int aa_iousb_reap(aa_log_fn lg, int wait_ms)
-{
-    int pid = g_killed_pid, h, now, rc;
-    if (!pid)
-        return 0;
-    /* gone = no process named io-usb any more (by name: a new process could reuse the pid) */
-    for (; (now = io_usb_pid()) == pid && wait_ms > 0; wait_ms -= 100)
-        sleep_ms(100);
-    if (now == pid || now < 0)
-        return -1;                       /* still there */
-    if (now != 0) {
-        g_killed_pid = 0;
-        lg("USBREC io-usb (pid %d) is gone, but another io-usb (pid %d) runs: controllers left alone", pid, now);
-        return 0;
-    }
-    if ((h = pci_attach(0)) == -1) {
-        lg("USBREC pci_attach errno %d: controllers not reset after io-usb (pid %d) went away", errno, pid);
-        return -1;
-    }
-    rc = hc_reset_all(lg);
-    pci_detach((unsigned)h);
-    if (rc != 0)
-        return -1;                       /* kept: the next call tries the reset again */
-    g_killed_pid = 0;
-    lg("USBREC io-usb (pid %d) went away late, controllers reset", pid);
-    return 1;
 }
 
 int aa_iousb_start(aa_log_fn lg)
@@ -356,5 +317,4 @@ int aa_iousb_start(aa_log_fn lg)
 void aa_ehci_log(aa_log_fn lg, const char *when) { (void)lg; (void)when; }
 int aa_iousb_stop(aa_log_fn lg) { lg("USBREC not the CIC: no io-usb"); return -1; }
 int aa_iousb_start(aa_log_fn lg) { (void)lg; return -1; }
-int aa_iousb_reap(aa_log_fn lg, int wait_ms) { (void)lg; (void)wait_ms; return 0; }
 #endif

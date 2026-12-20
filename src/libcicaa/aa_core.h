@@ -27,10 +27,6 @@ typedef struct aa_pki {
     const char *origin;                         /* for the log */
 } aa_pki_t;
 
-/* Release any queued events from a previous connection before starting a worker. */
-void aa_inputs_begin(void);
-int aa_disconnect_pending(void);
-
 /* Runs version exchange, TLS handshake, AUTH_COMPLETE and waits for the
  * phone's first encrypted control messages. Returns highest stage reached:
  * 0 none, 1 version, 2 TLS, 3 auth, 4 SD answered, 5 input bound, 6 video start, 7 video data. */

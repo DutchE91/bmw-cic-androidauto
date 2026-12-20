@@ -149,17 +149,12 @@ static void *worker(void *arg)
        and then connected by surprise when the phone was plugged in later. */
     {
         extern int g_aa_stale_frames;
+        extern int g_aa_lost;
         int tries;
+        g_aa_lost = 0;
         for (tries = 0; tries < 2; ++tries) {
             g_aa_stale_frames = 0;
-            int opened = aa_usb_open(lg, st, 30, &t);
-            if (aa_disconnect_pending()) {
-                snprintf(g_result, sizeof g_result, "connection cancelled");
-                st("Session ended");
-                aa_usb_close();
-                break;
-            }
-            if (opened != 0) {
+            if (aa_usb_open(lg, st, 30, &t) != 0) {
                 snprintf(g_result, sizeof g_result, "no Android Auto phone detected");
                 st("No phone");
                 aa_usb_close();
@@ -170,7 +165,7 @@ static void *worker(void *arg)
             /* V61 (issue 45): version answered, TLS not, and frames of an old session seen:
                the phone is stuck in the session that broke. USB reset of the phone and one
                more attempt (it enumerates again and starts AA afresh). */
-            if (!aa_disconnect_pending() && tries == 0 && stage == 1 && g_aa_stale_frames > 0) {
+            if (tries == 0 && stage == 1 && g_aa_stale_frames > 0) {
                 lg("V61 phone stuck in an old session (%d stale frames) -> USB reset, retry", g_aa_stale_frames);
                 st("AA: resetting the phone's USB");
                 aa_usb_reset();
@@ -195,7 +190,6 @@ int cicaa_start(void)
     pthread_t t;
     if (g_busy) return 1;
     g_busy = 1;
-    aa_inputs_begin();
     g_result[0] = 0;
     snprintf(g_status, sizeof g_status, "starting...");
     pthread_attr_init(&a);

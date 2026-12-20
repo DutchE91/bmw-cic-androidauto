@@ -323,19 +323,10 @@ static struct { int kind, code, val; unsigned long long queued; } g_inq[32];
 static unsigned g_inw, g_inr;
 static volatile int g_proj = 1;        /* 1 projected (AA on screen), 0 native */
 static volatile int g_proj_req;        /* 1 = plugin asks projection back */
-static volatile int g_disconnect;
-void aa_inputs_begin(void)
-{
-    pthread_mutex_lock(&g_inmu);
-    g_inr = g_inw; g_disconnect = 0; g_aa_lost = 0;
-    pthread_mutex_unlock(&g_inmu);
-}
-int aa_disconnect_pending(void) { return g_disconnect; }
 int cicaa_input(int kind, int code, int value)
 {
     int ok = 0;
     pthread_mutex_lock(&g_inmu);
-    if (kind == CICAA_IN_BYEBYE) { g_disconnect = 1; g_inr = g_inw; }
     if (g_inw - g_inr < 32) { unsigned i = g_inw++ % 32; g_inq[i].kind = kind; g_inq[i].code = code; g_inq[i].val = value; g_inq[i].queued = mono_us(); ok = 1; }
     pthread_mutex_unlock(&g_inmu);
 #ifndef CICAA_HOST_TEST
@@ -1017,7 +1008,7 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
         if (r == 0) { idle += wait_ms; continue; }
         if (r < 0) {
             lg("AA session read rc=%d", r);
-            g_aa_lost = !g_disconnect;
+            g_aa_lost = 1;
             /* V61 (issue 45): a broken record (MAC failure, -4) only ends our read side; the
                write keys are still good. Without a goodbye the phone keeps this session open,
                keeps sending its frames and ignores the next TLS handshake until the cable is
@@ -1043,7 +1034,6 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
             st(m);
         }
     }
-    if (idle >= 60000 && !g_disconnect) { g_aa_lost = 1; lg("AA session idle for 60 s"); }
 out:
     {
         int ch;
