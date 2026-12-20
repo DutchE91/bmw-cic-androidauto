@@ -1964,6 +1964,20 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
     status_line(static_cast<bmw::PluginApp*>(obj));
     return true;
 }
+/* Logs at most ~4 MB each (as the CarPlay port): at plugin start a bigger one becomes <name>.old,
+ * replacing the previous .old. One cicaalive session wrote 3.8 MB. */
+static void logs_cap() {
+    static const char* const kLogs[] = {AAP_LOGDIR "/plugin.log", AAP_LOGDIR "/cicaa.log",
+                                        AAP_LOGDIR "/cicaalive.log", AAP_LOGDIR "/aadsp.log"};
+    for (unsigned i = 0; i < sizeof kLogs / sizeof kLogs[0]; ++i) {
+        int f = open(kLogs[i], O_RDONLY);
+        if (f < 0) continue;
+        off_t n = lseek(f, 0, SEEK_END); close(f);
+        if (n <= 4L * 1024 * 1024) continue;
+        char old[96]; unsigned k = put_str(old, 0, kLogs[i]); k = put_str(old, k, ".old"); old[k] = 0;
+        rename(kLogs[i], old);
+    }
+}
 static bool onLogs(void* obj, const bmw::Parcel&) {
     bmw::PluginApp* app = static_cast<bmw::PluginApp*>(obj);
     if (g_logs) { unlink(AAP_LOGS_ON); g_logs = file_exists(AAP_LOGS_ON); aal1_logs = g_logs; }
@@ -2540,6 +2554,7 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
     bmw::PluginApp* app = new bmw::PluginApp(dispatcher, bmw::BasicString<char>(name), dependencies, parameters);
     if (!app) return 0;
     g_logs = file_exists(AAP_LOGS_ON); aal1_logs = g_logs;
+    logs_cap();
     add(app, ACTION_CONNECT, &onConnect);
     add(app, ACTION_DISCONNECT, &onDisconnectButton);
     add(app, ACTION_AUDIO, &onSwitchAudio);

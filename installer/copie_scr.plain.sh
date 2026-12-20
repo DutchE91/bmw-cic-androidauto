@@ -405,7 +405,11 @@ rmdir "$PREV" 2>/dev/null
 # File on the stick -> installed; not on the stick (or first word "default") -> the
 # copy on the CIC is removed and the built-in default applies.
 # Settings are read at each AA start: they never trigger a reboot.
+# A stick pulled out early must take nothing off the car (as the CarPlay port): every file then
+# looks "not on the stick". Removals only while the stick's payload is still there.
+stick_here() { [ -f "$PAY/AAPlugin.so" ] && [ -f "$PAY/AAPlugin.xml" ]; }
 for N in keymap vlead_ms video driver gps dra300_ms maxfps; do
+ stick_here || { echo "STICK_GONE: settings left as they are"; break; }
  typeset -u U=$N
  F=
  for S in "$USB/$N.txt" "$USB/$N.TXT" "$USB/$U.TXT"; do
@@ -427,7 +431,7 @@ for N in segt; do
  if [ -f "$USB/$N.on" ] || [ -f "$USB/$N.ON" ]; then
   [ -f "$DIR/$N.on" ] && echo "SWITCH_SAME $N.on" || { : > "$DIR/$N.on" && echo "SWITCH_ON $N.on"; }
  else
-  [ -f "$DIR/$N.on" ] && { rm -f "$DIR/$N.on"; echo "SWITCH_OFF $N.on"; }
+  stick_here && [ -f "$DIR/$N.on" ] && { rm -f "$DIR/$N.on"; echo "SWITCH_OFF $N.on"; }
  fi
 done
 # Retired AA files only. Run after the DSP and main plugin checks, even on
