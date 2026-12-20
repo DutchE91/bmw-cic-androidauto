@@ -356,7 +356,9 @@ static int dead_restart(void)
     }
     LG("USB hangs: restarting io-usb");
     aa_ehci_log(LG, "before the restart");
-    if (aa_iousb_stop(LG) != 0) { LG("USB io-usb not stopped: the CIC needs a restart"); return -1; }
+    if (aa_iousb_stop(LG) != 0 && aa_iousb_reap(LG, 10000) != 1) {
+        LG("USB io-usb not stopped: the CIC needs a restart"); return -1;
+    }
     usbd_disconnect(g_conn); g_conn = 0;
     pthread_mutex_lock(&g_mx); g_ninst = 0; pthread_mutex_unlock(&g_mx);
     g_dead = 0;

@@ -9,6 +9,9 @@ void aa_ehci_log(aa_log_fn lg, const char *when);
  * bus mastering off and then a reset of each. 0 = gone and the controllers quiet. Every io-usb connection of
  * this process is dead after it: disconnect them before aa_iousb_start(). */
 int aa_iousb_stop(aa_log_fn lg);
+/* After aa_iousb_stop() gave up on a killed io-usb that had not gone yet: waits up to wait_ms for it to go,
+ * then resets the controllers. 1 = done now, 0 = nothing pending (or another io-usb runs), -1 = still there. */
+int aa_iousb_reap(aa_log_fn lg, int wait_ms);
 /* Starts io-usb as the CIC's starter does and waits for its name. 0 or -1. */
 int aa_iousb_start(aa_log_fn lg);
 #endif
