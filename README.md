@@ -50,7 +50,8 @@ Known issues: occasional short audio cuts or video freezes when the DSP is at 10
 * **Logs ON/OFF**: enables or disables logging. **By default nothing is written
   anywhere.** With logs ON, files go to `/mnt/hbdebug/aap/logs/`; the next time the
   CIC boots with the install stick plugged in, they are copied to the stick
-  (`AALOGS/`) and deleted from the CIC.
+  in numbered folders (`AALOGS/1/`, `AALOGS/2/`, …) and removed from the CIC
+  only after the copy is verified.
 * **Estado** (status): one line describing what is happening.
 
 Status texts follow the language set on the CIC (read from the HMI when the page
@@ -73,6 +74,13 @@ those addresses are added.
 5. The installer copies only what changed and **reboots the CIC by itself** only if
    it installed something. It leaves `AAINSTALL.TXT` on the stick.
 6. Remove the stick (the car has a single USB port, needed for the phone).
+
+If installation fails, check `AAINSTALL.TXT`. The installer backs up the files
+it replaces. `ROLLBACK_OK` means restoration finished. After `ROLLBACK_FAILED`
+or a power interruption, keep the USB stick and run the complete installer
+again. It attempts to restore any pending installation before updating.
+`REMOUNT_RO_FAILED` means the installer could not confirm that flash returned
+to read-only mode.
 
 What gets installed:
 
