@@ -41,7 +41,8 @@ typedef int (*cmd_cb)(void *ch, unsigned size, const unsigned char *data, void *
 typedef int (*buf_cb)(void *ch, unsigned x, void *user);
 typedef struct { int fd; unsigned char *ptr; int id; } dsp_mem;
 int dspipc_create(const char *path, void **h);
-int dspipc_destroy(void **h);
+int dspipc_destroy(void *h);
+int dspipc_reboot(void *h);
 int dspipc_alloc(void *h, unsigned size, dsp_mem *m);
 int dspipc_free(void *h, dsp_mem *m);
 int dspipc_opencommandchannel_prio(void *h, int chan, cmd_cb cb, void *user, void **ch, int prio);
@@ -82,7 +83,8 @@ static struct {
     pthread_mutex_t mu; pthread_cond_t cv;
     volatile int buf_back, started, stopped, errors, fatal;
     uint32_t mra;
-    int start_sent, pending, stream_exhausted;
+    int start_sent, pending, stream_exhausted, ack_timeout;
+    int reboot_used, recovery; /* one reboot per player process, across AAC retries */
 } d = { 0, 0, 0, 0, {-1, 0, 0}, 0, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
 
 /* v48d: DSP callbacks run on libdspipc's own threads (small stack, unknown size
@@ -228,7 +230,7 @@ static int cmd_u32(const char *name, unsigned id, uint32_t v) { return send_cmd(
 static int dsp_open(void)
 {
     int rc; unsigned char lvl[4] = {(unsigned char)g_dbglvl, 0, 0, 0};
-    rc = dspipc_create("/dev/dspipc/dm642.0/", &d.h); lg("dspipc_create rc=%d h=%p", rc, d.h); if (rc) return -1;
+    rc = dspipc_create("/dev/dspipc/dm642.0/", &d.h); lg("dspipc_create rc=%d h=%p", rc, d.h); if (rc) { d.h = 0; return -1; } /* create may leave 2 in the output */
     rc = dspipc_alloc(d.h, 0x840c, &d.mem); lg("dspipc_alloc rc=%d ptr=%p id=%d", rc, (void *)d.mem.ptr, d.mem.id); if (rc) return -1;
     d.have_mem = 1; memset(d.mem.ptr, 0xff, 0x840c);
     rc = dspipc_opencommandchannel_prio(d.h, 0x15, on_cmd, &d, &d.dbg, 10); lg("open dbg 0x15 rc=%d", rc);
@@ -283,12 +285,34 @@ static void dsp_close(void)
             pthread_mutex_unlock(&d.mu);
         }
         if (d.strm) drain = dspipc_drain(d.strm);
+        /* Like writer_dm642 dspIntSendData, act while we still own the stream.
+           A failed open (29) alone gives no authority to reboot the decoder. */
+        if (d.ack_timeout && d.pending && d.strm && d.h && drain == 8) {
+            int stuck;
+            pthread_mutex_lock(&d.mu);
+            stuck = !d.buf_back && !d.stopped && !d.fatal;
+            pthread_mutex_unlock(&d.mu);
+            if (stuck && !stop_requested()) {
+                d.recovery = -1;
+                if (!d.reboot_used) {
+                    int result;
+                    d.reboot_used = 1;
+                    result = dspipc_reboot(d.h);
+                    lg("DM642 buffer timeout: reboot rc=%d", result);
+                    if (!result) d.recovery = 1;
+                } else lg("DM642 reboot budget exhausted");
+            }
+        }
     }
     if (d.strm) stream = dspipc_closechannel(d.strm);
     if (d.cmd) cmd = dspipc_closechannel(d.cmd);
     if (d.dbg) dbg = dspipc_closechannel(d.dbg);
     if (d.have_mem) mem = dspipc_free(d.h, &d.mem);
-    if (d.h) destroy = dspipc_destroy(&d.h);
+    if (d.h) destroy = dspipc_destroy(d.h);
+    if (d.recovery > 0 && (stream || cmd || dbg || mem || destroy)) {
+        lg("DM642 incomplete cleanup after reboot: exit player");
+        d.recovery = -1;
+    }
     lg("DSP release start=%d stopped=%d pending=%d returned=%d drain=%d stream=%d cmd=%d dbg=%d free=%d destroy=%d",
        d.start_sent, d.stopped, d.pending, d.buf_back, drain, stream, cmd, dbg, mem, destroy);
     d.h = d.dbg = d.cmd = d.strm = 0; d.have_mem = 0;
@@ -338,6 +362,7 @@ static int pkt_flush(void)
             pthread_mutex_unlock(&d.mu);
             if (ok || d.fatal || rc != ETIMEDOUT || stop_requested()) break;
         }
+        if (!ok) d.ack_timeout = ticks == 40 && rc == ETIMEDOUT && !d.fatal && !stop_requested();
     }
     if (!ok) {
         lg("buffer return %s mra=%u entries=%u data=%u wait_rc=%d",
