@@ -66,10 +66,13 @@ enum {
     EVENT_OPEN_AA = 202, EVENT_MAIN = 206
 };
 
-// ABI v1. The loader owns PluginApp and the five XML actions.
+// ABI v2 (aap_hmi_v2). The loader owns PluginApp and the five XML actions.
+// run: post fn(arg) to the HMI thread through the executor of ProcUnit pu (captured by the loader at create);
+// any thread; 0 when the build or the executor is not verified (nothing posted).
 struct AapHmi {
     void (*start)(bmw::PluginApp*);
     bool (*stop)(void*);
     bool (*action)(unsigned, void*, const bmw::Parcel&);
+    int (*run)(void (*fn)(void*), void* arg, void* pu);
 };
 #endif

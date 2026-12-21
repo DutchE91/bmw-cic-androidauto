@@ -2669,7 +2669,30 @@ static bool hmi_action(unsigned id, void* app, const bmw::Parcel& p) {
     default: return false;
     }
 }
-extern "C" const AapHmi* aap_hmi_v1() {
-    static const AapHmi api = {hmi_start, hmi_stop, hmi_action};
+/* The loader's retry thread: the HDD was not there at create. One job at a time, on the executor of the ProcUnit the
+ * loader captured on the HMI thread, verified here like iba_capture_pu does (build profile, executor vptr + loop). */
+static unsigned long g_ldr_run[16], g_ldr_run_vt[12];
+static void (*g_ldr_fn)(void*);
+static void* g_ldr_arg;
+static void ldr_cb(void*, int, void* runnable) {
+    void (*fn)(void*) = g_ldr_fn; void* arg = g_ldr_arg;
+    g_ldr_fn = 0;
+    if (fn && runnable == (void*)g_ldr_run) fn(arg);
+}
+static int hmi_run(void (*fn)(void*), void* arg, void* pu) {
+    if (!fn || !pu || g_ldr_fn || !iba_profile_select()) return 0;
+    unsigned off = executor_offset(pu, iba_a(kExecVptr), iba_a(kExecLoop));
+    if (!off) return 0;
+    for (unsigned i = 0; i < 16; ++i) g_ldr_run[i] = 0;
+    for (unsigned i = 0; i < 12; ++i) g_ldr_run_vt[i] = (unsigned long)&iba_run_noop;
+    g_ldr_run[0] = (unsigned long)g_ldr_run_vt;
+    g_ldr_fn = fn; g_ldr_arg = arg;
+    typedef int (*Add)(void*, void*, void*, int, void*);
+    int id = ((Add)iba_a(0x08d5f9a4UL))(iba_off(pu, off), 0, (void*)&ldr_cb, 0, (void*)g_ldr_run);
+    if (id == -1) { g_ldr_fn = 0; return 0; }
+    return 1;
+}
+extern "C" const AapHmi* aap_hmi_v2() {
+    static const AapHmi api = {hmi_start, hmi_stop, hmi_action, hmi_run};
     return &api;
 }
