@@ -78,7 +78,13 @@ int main(int argc,char** argv){
         assert(ptt_resolve(buf,base,valid,decode));
         printf("valid=%x decode=%x\n",valid,decode);
         buf[0]^=1; assert(ptt_resolve(buf,base,valid,decode));
-        for(unsigned i=0;i<128;++i) if(buf[i]==0x757c) buf[i]=0x7578;
+        if(base==0x088a72bc){
+            assert(valid==0x089e6890 && decode==0x088a78f4);
+            buf[0xc0/2]^=2;
+            assert(!ptt_resolve(buf,base,valid,decode));
+            buf[0xc0/2]^=2;
+            buf[0xb2/2]=0x7c;
+        }else for(unsigned i=0;i<128;++i) if(buf[i]==0x757c) buf[i]=0x7578;
         assert(!ptt_resolve(buf,base,valid,decode));
     }
 }
