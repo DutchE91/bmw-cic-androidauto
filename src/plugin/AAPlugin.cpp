@@ -2372,12 +2372,17 @@ static void tui_key_install(void* self) {
     unsigned long* appvt = (unsigned long*)dlsym(self, kAppMgrVtable);
     unsigned long ce = (unsigned long)ctrl_ev;
     if (tui_code_ptr(ce) && appvt && !((unsigned long)appvt & 3UL)) {
-        int arc = tui_key_scan_appmgr((const unsigned char*)ce, TUI_APPMGR_SCAN_BYTES, ce, &get_inst);
+        /* CHmiApplicationManager vptr words setActiveApp / getActiveApp: 5 / 6, but 7 / 8 on B0909-500-0920E
+           (two virtuals more before them, as the CarPlay port's kLayout0920E). */
+        const char* pn = g_iba_profile ? g_iba_profile->name : "";
+        const int b0909 = pn[0] == 'B' && pn[1] == '0' && pn[2] == '9' && pn[3] == '0' && pn[4] == '9';
+        const unsigned set_word = b0909 ? 7u : 5u, get_word = b0909 ? 8u : 6u;
+        int arc = tui_key_scan_appmgr_at((const unsigned char*)ce, TUI_APPMGR_SCAN_BYTES, ce, &get_inst, 4u * get_word);
         if (arc == TUI_SCAN_OK && tui_code_ptr(get_inst)) {
             typedef void* (*GetAppMgr)();
             void* mgr = ((GetAppMgr)get_inst)();
             appmgr_vptr = (unsigned long)(appvt + 2);
-            unsigned long set_fn = mgr && *(unsigned long*)mgr == appmgr_vptr ? appvt[7] : 0;
+            unsigned long set_fn = mgr && *(unsigned long*)mgr == appmgr_vptr ? appvt[2 + set_word] : 0;
             if (tui_code_ptr(set_fn)) appmgr_ok = 1;
             else alog("tui key hook: MENU/OPTION stay stock (application manager not verified)");
         } else alog_val("tui key hook: MENU/OPTION stay stock, appmgr scan rc", arc);
@@ -2496,23 +2501,34 @@ static bool onLegacyParcel(const bmw::Parcel& p, bool focus) {
     if (!g_aa_polling || !parcel_size || !parcel_raw) return false;
     if (!focus && (g_tui_slot || g_cam_view)) return false;
     const unsigned len = parcel_size(&p);
-    const unsigned char* b = len == (focus ? 5u : 6u) ? parcel_raw(&p) : 0;
-    if (!b || b[0] || b[1] != (focus ? AA_SCREEN : AA_KEYS) || b[2] ||
-        b[3] != (focus ? 1 : 0) || (b[4] && !(focus && b[4] == 255))) {
-        alog_val("TerminalUI ignored parcel, length", len);
-        return false;
+    unsigned key = 0;
+    if (!focus && len == 4u) {
+        /* B0909-500-0920E and some B1003-500-0947B: the key alone, a 4-byte big-endian uint32. Rotary 13/14 once
+           per detent; buttons and tilts {2, 8..12} once, on release or long press, with no press of their own;
+           71..75 are skip events (not ours: the panel / steering wheel hooks have them). */
+        const unsigned char* r = parcel_raw(&p);
+        if (!r) return false;
+        key = (unsigned)r[0] << 24 | (unsigned)r[1] << 16 | (unsigned)r[2] << 8 | r[3];
+    } else {
+        const unsigned char* b = len == (focus ? 5u : 6u) ? parcel_raw(&p) : 0;
+        if (!b || b[0] || b[1] != (focus ? AA_SCREEN : AA_KEYS) || b[2] ||
+            b[3] != (focus ? 1 : 0) || (b[4] && !(focus && b[4] == 255))) {
+            alog_val("TerminalUI ignored parcel, length", len);
+            return false;
+        }
+        if (focus) {
+            unsigned v[16] = {0};
+            /* key_dispatch toggles visibility. Ignore repeated focus notifications. */
+            if ((!b[4] && g_live_disp && g_live_user) ||
+                (b[4] && !g_live_disp && g_focus_left && !g_live_user))
+                key_dispatch(1, v, 0);
+            return false;
+        }
+        key = b[5];
     }
-    unsigned v[16] = {0};
-    if (focus) {
-        /* key_dispatch toggles visibility. Ignore repeated focus notifications. */
-        if ((!b[4] && g_live_disp && g_live_user) ||
-            (b[4] && !g_live_disp && g_focus_left && !g_live_user))
-            key_dispatch(1, v, 0);
-        return false;
-    }
-    const unsigned key = b[5];
     if (key != 2 && (key < 8 || key > 14)) { alog_val("TerminalUI ignored key", key); return false; }
     const unsigned valid = (1u << 11) | (1u << 12);
+    unsigned v[16] = {0};
     v[11] = key; v[12] = 1;
     /* The first action after losing focus only restores the display. */
     if (g_focus_left && !g_live_user) { key_dispatch(0, v, valid); return false; }

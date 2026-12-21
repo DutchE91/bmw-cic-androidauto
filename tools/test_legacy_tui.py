@@ -58,6 +58,15 @@ int main(){
     g_live_disp=0; f[4]=255; onLegacyFocus(0,focus); assert(g_live_user && !g_focus_left);
     g_live_user=0; g_focus_left=1; onLegacyAction(0,p);
     assert(g_live_user && !g_focus_left && !calls);
+    /* B0909 / some B1003: the key alone as a 4-byte big-endian uint32 */
+    g_live_disp=1; g_live_user=1; g_focus_left=0;
+    unsigned char k4[]={0,0,0,14}; bmw::Parcel p4={4,k4};
+    expected=14; calls=0; onLegacyAction(0,p4); assert(calls==1);
+    expected=13; k4[3]=13; calls=0; onLegacyAction(0,p4); assert(calls==1);
+    expected=10; k4[3]=10; g_keymap[10]=110; calls=0; onLegacyAction(0,p4); assert(calls==2);
+    k4[3]=72; calls=0; onLegacyAction(0,p4); assert(!calls);            /* skip event: not ours */
+    k4[2]=1; k4[3]=10; calls=0; onLegacyAction(0,p4); assert(!calls);   /* 0x10a: out of range */
+    bmw::Parcel f4={4,k4}; calls=0; onLegacyFocus(0,f4); assert(!calls); /* a 4-byte focus parcel is no key */
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

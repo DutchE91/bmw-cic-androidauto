@@ -97,7 +97,7 @@ static int tui_key_check_handler(const unsigned char* code, unsigned long len) {
  *   jsr @rFn
  *   [mov rObj, r4]   (in delay slot or right before jsr)
  */
-static int tui_is_vcall_18_on_r0(const unsigned char* code, unsigned long len, unsigned start_idx) {
+static int tui_is_vcall_on_r0(const unsigned char* code, unsigned long len, unsigned start_idx, unsigned disp) {
     unsigned k;
     unsigned obj_mask = 1u << 0; /* registers holding the returned object pointer (starts with r0) */
     unsigned vt_mask = 0;        /* registers holding *obj (vptr) */
@@ -125,7 +125,7 @@ static int tui_is_vcall_18_on_r0(const unsigned char* code, unsigned long len, u
             if (is_vt) vt_mask |= (1u << n); else vt_mask &= ~(1u << n);
             continue;
         }
-        if ((op & 0xf00f) == 0x5006) { /* mov.l @(0x18, Rm), Rn (disp = 6 -> 0x18) */
+        if ((op & 0xf00f) == (0x5000u | ((disp >> 2) & 15u))) { /* mov.l @(disp, Rm), Rn (0x18: 0x5nm6) */
             int is_fn = (vt_mask & (1u << m)) != 0;
             obj_mask &= ~(1u << n);
             vt_mask &= ~(1u << n);
@@ -145,9 +145,10 @@ static int tui_is_vcall_18_on_r0(const unsigned char* code, unsigned long len, u
     return 0;
 }
 
-/* Scans CHmiMainMenuL6::controllerEvent at vaddr for CHmiApplicationManager::getInstance(). */
-static int tui_key_scan_appmgr(const unsigned char* code, unsigned long len, unsigned long vaddr,
-                               unsigned long* out_get_inst) {
+/* Scans CHmiMainMenuL6::controllerEvent at vaddr for CHmiApplicationManager::getInstance(), whose result's vtable
+ * +disp (getActiveApp: 0x18; B0909-500-0920E, two virtuals more: 0x20) is called next. */
+static int tui_key_scan_appmgr_at(const unsigned char* code, unsigned long len, unsigned long vaddr,
+                                  unsigned long* out_get_inst, unsigned disp) {
     unsigned long lit[16];
     unsigned char lit_ok[16];
     unsigned i, k;
@@ -181,7 +182,7 @@ static int tui_key_scan_appmgr(const unsigned char* code, unsigned long len, uns
         if (is_call) {
             /* Delay slot is at i + 1; check instructions starting at i + 2. */
             if (have_target && target >= 0x08000000UL && target < 0x0a000000UL && (target & 1UL) == 0 &&
-                tui_is_vcall_18_on_r0(code, len, i + 2)) {
+                tui_is_vcall_on_r0(code, len, i + 2, disp)) {
                 if (matches == 0) found = target;
                 else if (found != target) return TUI_SCAN_AMBIG_APPMGR;
                 ++matches;
@@ -215,6 +216,10 @@ static int tui_key_scan_appmgr(const unsigned char* code, unsigned long len, uns
     if (matches == 0) return TUI_SCAN_NO_APPMGR;
     if (out_get_inst) *out_get_inst = found;
     return TUI_SCAN_OK;
+}
+static int tui_key_scan_appmgr(const unsigned char* code, unsigned long len, unsigned long vaddr,
+                               unsigned long* out_get_inst) {
+    return tui_key_scan_appmgr_at(code, len, vaddr, out_get_inst, 0x18);
 }
 
 #endif
