@@ -408,7 +408,22 @@ static const char* const kIbaNames[] = {"check", "request audio C4", "select fil
 /* HmiMain LayerToolkit helper (enable layer 26), as the factory USB player uses it. */
 static void* iba_off(void* p, unsigned n) { return (char*)p + n; }
 /* A member of the connection master (offsets written for the E9x build, + the profile's pxy_delta). */
-static void* iba_cm(unsigned n) { return iba_off(g_iba_cm, n + (g_iba_profile ? g_iba_profile->pxy_delta : 0)); }
+static bool iba_b0909() { return g_iba_profile && g_iba_profile->xlat == kXlatB0909; }
+/* Build 84 method proxies are wider. Their event members are relative
+   to each individual method, not to the start of ConnectionMaster. */
+static unsigned cm_offset(unsigned n) {
+    if (!iba_b0909()) return n + (g_iba_profile ? g_iba_profile->pxy_delta : 0);
+    switch (n) {
+    case 0x6c8: return 0x145c;          // build
+    case 0x754: return 0x145c + 0x190;  // ack
+    case 0x6f4: return 0x145c + 0x60;   // error
+    case 0x760: return 0x162c;          // remove
+    case 0x7ec: return 0x162c + 0x190;
+    case 0x78c: return 0x162c + 0x60;
+    default: return 0;                 // no validated extended table layout
+    }
+}
+static void* iba_cm(unsigned n) { return iba_off(g_iba_cm, cm_offset(n)); }
 static int iba_before(const char* tag) {
     if (g_logs) { char b[112]; unsigned n = put_str(b, 0, "BEFORE "); n = put_str(b, n, tag); b[n] = 0; alog(b); }
     if (pthread_self() != g_iba_tid) { g_iba.failed = 1; return 0; }
@@ -437,6 +452,8 @@ static int audio_listed(unsigned id, unsigned* state = 0) {
 static void audio_table_changed(void*, void*);
 static int iba_list(void*, unsigned, void*, int);
 static void audio_table_init() {
+    // Older property objects do not use the C13/C1A row offsets.
+    if (iba_b0909()) return;
     void* self = dlopen(0, 2);
     unsigned long sym = self ? (unsigned long)dlsym(self, "_ZTVN20CPxyConnectionMaster27CHighSyncConnectionTableExtE") : 0;
     if (!sym || (sym & 3) || *(unsigned long*)iba_cm(0x890) != sym + 8) {
@@ -466,7 +483,7 @@ static int iba_signatures() {
 static int iba_list(void* proxy, unsigned offset, void* cb, int property = 0) {
     typedef int (*AddListener)(void*, void*, void*, unsigned);
     if (!iba_before("register listener")) return 0;
-    return ((AddListener)(property ? iba_a(0x082c2268UL) : iba_a(0x082c2148UL)))(iba_off(proxy, offset + (g_iba_profile ? g_iba_profile->pxy_delta : 0)), g_iba_target, cb, 0);
+    return ((AddListener)(property ? iba_a(0x082c2268UL) : iba_a(0x082c2148UL)))(iba_off(proxy, cm_offset(offset)), g_iba_target, cb, 0);
 }
 static int iba_check(bmw::PluginApp* app) {
     if (g_iba_checked) return g_iba.ready;
@@ -482,7 +499,8 @@ static int iba_check(bmw::PluginApp* app) {
        picture goes DSP -> Carmine L1 directly. Its services are no longer created, checked or listened to, so the
        profiles of the CarPlay port (which dropped those rows) work here (2026-12-16). */
     if (!g_iba_cm) { iba_ui(app, "CIC connection master missing"); return 0; }
-    if (*(unsigned long*)iba_cm(0x6c8) != iba_a(0x0920cbbcUL)) { iba_ui(app, "Unexpected service layout"); return 0; }
+    if (*(unsigned long*)iba_cm(0x6c8) != iba_a(0x0920cbbcUL) ||
+        (iba_b0909() && *(unsigned long*)iba_cm(0x760) != 0x08c60338UL)) { iba_ui(app, "Unexpected service layout"); return 0; }
 #define IBA_LIST(p, o, f) if (!iba_list(p, o, (void*)&f)) { iba_ui(app, "Could not register listener"); return 0; }
     IBA_LIST(g_iba_cm, 0x754, iba_audio_ack)
     IBA_LIST(g_iba_cm, 0x6f4, iba_audio_err)
@@ -492,9 +510,14 @@ static int iba_check(bmw::PluginApp* app) {
     audio_table_init();
     g_iba.checked(); alog("CHECK_OK"); return 1;
 }
+static unsigned g_b0909_role;
 static unsigned iba_handle() {
     typedef unsigned short (*Role)();
-    unsigned h = ((((Role)iba_a(0x08d6ebbcUL))() & 0xffffU) << 4) | 0xf000U;
+    unsigned h;
+    if (iba_b0909()) {
+        // CurrentPU is thread-local. Use the PU captured on the HMI thread.
+        h = ((g_b0909_role & 0xffffU) << 4) | 0x2000U;
+    } else h = ((((Role)iba_a(0x08d6ebbcUL))() & 0xffffU) << 4) | 0xf000U;
     return (h + (g_iba_sequence++ & 15U)) & 0xffffU;
 }
 static int g_dsp_pid = 0;
@@ -867,7 +890,8 @@ static void iba_do(bmw::PluginApp* app, int stopping) {
         typedef void* (*Manager)(void*); g_iba_mgr = ((Manager)vt[20])(draw);
         if (!g_iba_mgr) { g_iba.failed = 1; return; }
         vt = *(unsigned long**)g_iba_mgr;
-        if (vt[lm_slot(14)] != iba_a(0x08af0210UL) || vt[lm_slot(15)] != iba_a(0x08af0278UL)) { g_iba.failed = 1; return; }
+        if (vt[lm_slot(14)] != iba_a(0x08af0210UL) || vt[lm_slot(15)] != iba_a(0x08af0278UL) ||
+            (iba_b0909() && vt[lm_slot(18)] != 0x0882ef50UL)) { g_iba.failed = 1; return; }
         typedef int (*GetAlpha)(void*, unsigned, unsigned char*);
         g_iba.issue(op, 0, mono_ms());
         g_l1_shown = 1;
@@ -915,6 +939,11 @@ static void iba_capture_pu() {
     g_exec_offset = executor_offset(pu, iba_a(kExecVptr), iba_a(kExecLoop));
     if (!g_exec_offset) { alog("HMI: no verified executor, queue disabled"); return; }
     alog_val("HMI: executor offset", g_exec_offset);
+    if (iba_b0909()) {
+        if (g_exec_offset != 0x438) { alog("B0909: unexpected executor offset"); return; }
+        g_b0909_role = *(unsigned*)iba_off(pu, 0x14c);
+        alog_val("B0909: PU role", g_b0909_role);
+    }
     g_iba_pu = pu; g_iba_marshal_ok = 1;
 }
 enum { TASK_DISPLAY = 1, TASK_AUX = 2 };
@@ -2157,6 +2186,26 @@ static unsigned long g_ptt_orig = 0, g_ptt_valid = 0, g_ptt_dec = 0;
 /* Resolve the five SH4 calls by their arguments, not a firmware-specific
  * hash or fixed literal addresses. Reject ambiguous or incomplete handlers. */
 static bool ptt_resolve(const unsigned short* code, unsigned base, unsigned& valid, unsigned& decode) {
+    // Build 84 loads the three large member offsets from a literal pool.
+    // Check the status branch, call sites, offsets and all five destinations.
+    if (base == 0x088a72bcU) {
+        static const unsigned short status[] = {
+            0xd11c,0x0103,0xe500,0x6483,0x912d,0x6593,0x351c,0xd11a,0x0103,0xe603,
+            0x2008,0x8d1f,0xe000,0x6493,0xd117,0x0103,0xe501,0x9121,0x6493,0x341c,
+            0xd115,0x0103,0x6593,0x911c,0x6493,0x341c,0xd113,0x0103,0x6593
+        };
+        if (code[0x3a/2] != 0x880c || code[0x3c/2] != 0x8906 ||
+            code[0xb2/2] != 0x1b4 || code[0xb4/2] != 0x120 || code[0xb6/2] != 0x174) return false;
+        for (unsigned j = 0; j < sizeof(status)/sizeof(status[0]); ++j)
+            if (code[0x4c/2+j] != status[j]) return false;
+        static const unsigned sites[] = {0x4c,0x5a,0x68,0x74,0x80};
+        static const unsigned targets[] = {0x089e6890,0x088a78f4,0x089e6890,0x08863198,0x08863198};
+        for (unsigned j = 0; j < 5; ++j) {
+            const unsigned short* w = code + 0xc0/2 + j*2;
+            if (base + sites[j] + 6 + w[0] + ((unsigned)w[1] << 16) != targets[j]) return false;
+        }
+        valid = targets[0]; decode = targets[1]; return true;
+    }
     static const unsigned short pattern[] = {
         0xd000,0x0003,0xe500,0x6483,0x6593,0x757c,0xd000,0x0003,0xe603,
         0x2008,0x8d00,0xe000,0x6493,0xd000,0x0003,0xe501,0x6493,0x7450,
@@ -2196,9 +2245,10 @@ static int ptt_hook(void* self, void* msg) {
     if (((unsigned char*)msg)[8] != 12 || !g_live_disp || !g_aa_input || !g_aa_busy || !g_aa_busy())
         return ((MsgHandler)g_ptt_orig)(self, msg);
     ((PttValid)g_ptt_valid)(self, 0);
-    if (!((PttDecode)g_ptt_dec)(msg, (char*)self + 124, 3)) return 0;
+    char* value = (char*)self + (g_ptt_orig == 0x088a72bcUL ? 0x1b4 : 124);
+    if (!((PttDecode)g_ptt_dec)(msg, value, 3)) return 0;
     ((PttValid)g_ptt_valid)(self, 1);
-    int v = *(int*)((char*)self + 124), prev = g_ptt_state;
+    int v = *(int*)value, prev = g_ptt_state;
     g_ptt_state = v;
     if (v == 1 && prev != 1) {                         /* 1 = pressed, 0 = released */
         if (g_aa_speech_want && !g_aa_speech_want()) {
@@ -2217,6 +2267,7 @@ static void ptt_install(void* self) {
     unsigned long fn = slot ? *slot : 0;
     unsigned valid = 0, dec = 0;
     int ok = fn >= 0x08040000UL && fn <= 0x091ffe00UL && !(fn & 1) &&
+             (iba_b0909() == (fn == 0x088a72bcUL)) &&
              ptt_resolve((const unsigned short*)fn, fn, valid, dec);
     if (ok) { g_ptt_orig = fn; g_ptt_valid = valid; g_ptt_dec = dec; g_ptt_slot = slot; *slot = (unsigned long)&ptt_hook; }
     alog_val("keys voice button hook", ok);
