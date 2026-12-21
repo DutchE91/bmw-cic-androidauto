@@ -78,7 +78,7 @@ from your own image and swapped in RAM only. Every CIC restart starts from the o
 
 ## Installation
 
-1. Download `AAPlugin-<version>-…-usb.zip` from [Releases](../../releases).
+1. Download `AAPlugin-<version>.zip` from [Releases](../../releases).
 2. Extract it to the **root** of a FAT32 USB stick (`copie_scr.sh`, `AAP/`, `AAHU.CRT`, `AAHU.KEY`).
 3. Start the car and wait until the CIC has **fully started**.
 4. Plug in the stick. The CIC shows the installer's progress on screen.
@@ -92,9 +92,12 @@ settings it found to `AASETTINGS.TXT`.
 **Requirement:** the CIC coding `REMOTE_HMI` must be `aktiv`, otherwise the CIC does not
 list plugins in the Multimedia menu.
 
-**To update:** do the same with the new version. **To uninstall:** use the uninstaller zip
-from the release (plug it in the same way); it removes the plugin from flash and HDD and
-restarts the CIC.
+**To update:** do the same with the new version.
+
+**To uninstall:** extract `AAPlugin-Uninstaller-<version>.zip` to an otherwise empty FAT32
+stick and plug it in once the CIC has fully started. It copies the plugin logs to the stick,
+removes the plugin from the flash and the HDD (with its settings and certificate) and
+restarts the CIC. Nothing else on the CIC is touched. Report: `AAUNINSTALL.TXT`.
 
 What is installed:
 
@@ -171,9 +174,10 @@ python tools/build.py
 | `QNX_TARGET` | `C:/QNX630/target/qnx6` |
 | `MBEDTLS_DIR` | `third_party/mbedtls` |
 
-Output: `out/usb/` (stick content) and `out/AAPlugin-<version>-…-usb.zip`. A head-unit
+Output: `out/usb/` (stick content) and `out/AAPlugin-<version>.zip`. A head-unit
 certificate in `certs/` (`*.crt` + `*.key`, git-ignored) is added to the stick as
-`AAHU.CRT` / `AAHU.KEY`. `python tools/build_uninstaller.py` stages the uninstaller.
+`AAHU.CRT` / `AAHU.KEY`. `python tools/build_uninstaller.py` (after a build) makes
+`out/AAPlugin-Uninstaller-<version>.zip`.
 The car's libraries are not needed: link stubs are generated from `tools/`.
 
 ## Layout

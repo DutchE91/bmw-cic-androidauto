@@ -421,8 +421,9 @@ def main():
     print(f'USB stick content ready in {usb}')
     # Release zip: extract to the root of the stick. Includes the license texts
     # (libcicaa.so contains mbed TLS, Apache-2.0).
-    variant = '-720p-C1A-C13' if HD else ''
-    rel = out / f'AAPlugin-{ver}{variant}-usb.zip'
+    # The name ends with the version: AAPlugin-1.1.3.zip (AAPlugin-SD-1.1.3.zip for --sd).
+    variant = '' if HD else '-SD'
+    rel = out / f'AAPlugin{variant}-{ver}.zip'
     with zipfile.ZipFile(rel, 'w', zipfile.ZIP_DEFLATED) as z:
         for f in sorted(usb.rglob('*')):
             if f.is_file():

@@ -31,7 +31,7 @@ elif [ -f "$MARK/dspload" ]; then cp "$MARK/dspload" "$V" && chmod 755 "$V"; fi
 
 # ---- 1. logs ----
 if [ -d "$DIR/logs" ]; then
- mkdir -p "$USB/AALOGS"
+ [ -d "$USB/AALOGS" ] || mkdir "$USB/AALOGS"   # no mkdir -p on every CIC
  for F in "$DIR"/logs/*; do
   [ -f "$F" ] || continue
   cp "$F" "$USB/AALOGS/${F##*/}" && echo "LOG_COPIED ${F##*/}"
