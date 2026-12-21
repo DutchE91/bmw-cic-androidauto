@@ -19,6 +19,7 @@ code = r"""
 #define AAP_LOGDIR "logs"
 static int g_logs, g_dspaux_pid, g_dspaux_set, g_dspaux_failed;
 static char g_dspaux_mode;
+static volatile int g_dsp_stale;
 static long now, g_dspaux_ms;
 static int launches, kills, joins, sleeps, quit_at, outcome, status, join_error;
 static void alog(const char*) {}
@@ -65,6 +66,10 @@ int main() {
     g_poll_quit=0;
     assert(!dsp_patch_ensure() && launches==1);
     outcome=1;assert(dsp_patch_ensure() && launches==2 && !g_patch_pid);
+    /* stuck DSP: one "reboot" spawn, cleared; a failed reboot falls through to linked + on */
+    g_dsp_stale=1;assert(dsp_patch_ensure() && launches==3 && !g_dsp_stale);
+    g_dsp_stale=1;status=5<<8;assert(!dsp_patch_ensure() && launches==6 && !g_dsp_stale);
+    status=0;
     g_patch_pid=120;outcome=0;quit_at=2;
     assert(patch_wait(400)==-1 && g_poll_quit && sleeps==2);
     g_poll_tid=8;g_poll_joinable=1;join_error=1;

@@ -246,7 +246,7 @@ static uint32_t aac_take(uint8_t *out, uint32_t max)
     while (k < len) { uint32_t o = (g_ac[0].rpos + 2 + k) & (ARING_CH - 1), m = ARING_CH - o; if (m > len - k) m = len - k; memcpy(out + k, d + o, m); k += m; }
     g_ac[0].rpos += len + 2;
     if (len > 7 && out[0] == 0xff && (out[1] & 0xf6) == 0xf0) {   /* ADTS -> raw AU */
-        uint32_t hl = (out[1] & 1) ? 7 : 9; memmove(out, out + hl, len - hl); len -= hl;
+        uint32_t hl = (out[1] & 1) ? 7 : 9; if (len <= hl) return 0; memmove(out, out + hl, len - hl); len -= hl;
     }
     return len;
 }
@@ -364,7 +364,7 @@ static int live_once(ring_hdr *r, uint32_t vlead)
     pid_t parent = getppid();
     d.h = d.dbg = d.cmd = d.strm = 0; d.have_mem = 0;
     d.buf_back = d.started = d.stopped = d.errors = d.fatal = 0; d.mra = 0;
-    d.start_sent = d.pending = d.stream_exhausted = 0;
+    d.start_sent = d.pending = d.stream_exhausted = d.ack_timeout = d.recovery = 0;
     g_vonly_idr_us = 0;
     g_vid_gap_us = 33333u; g_vid_last_us = 0; fc.have = 0; vf_reset(now_us());
     g_clk = 0; g_afull = 0; g_apts = 0; g_aframes = 0;
@@ -580,6 +580,13 @@ static int live_session(ring_hdr *r, uint32_t vlead)
 {
     for (;;) {
         int rc = live_once(r, vlead);
+        if (d.recovery) {
+            if (stop_requested()) return 0;
+            if (d.recovery < 0) return 3;
+            lg("DM642 rebooted: reopen once and request IDR");
+            continue;
+        }
+        if (d.reboot_used && rc) return stop_requested() ? 0 : 3;
         if (d.stream_exhausted) {
             lg("DSP stream 0x20 rc=29 after 20 attempts; skip AAC retries");
             return 3;

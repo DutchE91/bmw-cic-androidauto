@@ -243,6 +243,9 @@ static volatile int g_stop;
 static void on_term(int s) { (void)s; g_stop = 1; }
 static aring_hdr *g_ring;
 static unsigned g_rpos, g_gen;
+struct mono_mix { unsigned pos, gen, primed, bytes; short last; };
+static struct mono_mix sys_mix, voice_mix;
+static int mix_voice;
 static void ring_attach(void)
 {
     int fd; void *m;
@@ -254,6 +257,8 @@ static void ring_attach(void)
     g_ring = (aring_hdr *)m;
     if (g_ring->magic != ARING_MAGIC || g_ring->chsize != ARING_CH) { munmap(m, ARING_BYTES); g_ring = 0; return; }
     g_rpos = g_ring->wpos[0]; g_gen = g_ring->gen[0];
+    voice_mix.pos = g_ring->wpos[1]; /* never replay a previous session */
+    voice_mix.gen = g_ring->gen[1];
     lg("ring attached wpos=%u gen=%u", g_rpos, g_gen);
 }
 
@@ -270,38 +275,38 @@ static void ring_attach(void)
 
 /* AA system sounds (ch6 -> ring 2, 16 kHz mono S16LE): PF/3 = 168 samples per pack, linear x3
  * upsample, added to both channels with saturation. */
-static unsigned g_srpos, g_sgen, g_sprimed, g_sys_bytes;
-static short g_slast;
-static void mix_system(short *out /* PF stereo frames */)
+static void mix_mono(short *out, int ch, struct mono_mix *q)
 {
     enum { N = PF / 3u, NB = N * 2u };
     short v[N];
     unsigned avail, got = 0, i;
-    if (!g_ring->active[2]) { g_sprimed = 0; g_srpos = g_ring->wpos[2]; return; }
-    if (g_ring->gen[2] != g_sgen) { g_sgen = g_ring->gen[2]; g_srpos = g_ring->wpos[2]; g_sprimed = 0; }
-    avail = g_ring->wpos[2] - g_srpos;
-    if (avail > ARING_CH || avail > 30u * NB) { g_srpos = g_ring->wpos[2] - 6u * NB; avail = 6u * NB; }
-    if (!g_sprimed && avail >= 6u * NB) g_sprimed = 1;   /* 63 ms */
-    if (!g_sprimed) return;
+    if (!g_ring->active[ch] && (ch != 1 || q->pos == g_ring->wpos[ch])) { q->primed = 0; q->pos = g_ring->wpos[ch]; return; }
+    if (g_ring->gen[ch] != q->gen) { q->gen = g_ring->gen[ch];
+        if (ch != 1) q->pos = g_ring->wpos[ch];
+        q->primed = 0; q->last = 0; }
+    avail = g_ring->wpos[ch] - q->pos;
+    if (avail > ARING_CH || avail > 30u * NB) { q->pos = g_ring->wpos[ch] - 6u * NB; avail = 6u * NB; }
+    if (!q->primed && (avail >= 6u * NB || (ch == 1 && avail && !g_ring->active[ch]))) q->primed = 1;   /* 63 ms */
+    if (!q->primed) return;
     got = avail < NB ? avail & ~1u : NB;
     memset(v, 0, sizeof v);
     {
-        const uint8_t *d = aring_data(g_ring, 2);
-        unsigned o = g_srpos & (ARING_CH - 1), k = ARING_CH - o;
+        const uint8_t *d = aring_data(g_ring, ch);
+        unsigned o = q->pos & (ARING_CH - 1), k = ARING_CH - o;
         if (k > got) k = got;
         memcpy(v, d + o, k);
         if (got > k) memcpy((uint8_t *)v + k, d, got - k);
     }
-    g_srpos += got; g_sys_bytes += got;
-    if (got < NB) g_sprimed = 0;
+    q->pos += got; q->bytes += got;
+    if (got < NB) q->primed = 0;
     for (i = 0; i < PF; ++i) {
         unsigned j = i / 3u, k = i % 3u;
-        int a = j ? v[j - 1] : g_slast, b = v[j], x = a + (b - a) * (int)(k + 1u) / 3;
+        int a = j ? v[j - 1] : q->last, b = v[j], x = a + (b - a) * (int)(k + 1u) / 3;
         int l = out[2 * i] + x, r = out[2 * i + 1] + x;
         out[2 * i] = (short)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
         out[2 * i + 1] = (short)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
     }
-    g_slast = v[N - 1];
+    q->last = v[N - 1];
 }
 
 static struct {
@@ -475,7 +480,7 @@ static void stat_line(unsigned span)
        "trims %lu; buffer waits %lu (longest %u ms); returned %u unknown %u; sys %u bytes; media_peak=%u",
        span, F.ln ? fr_ms((unsigned)(F.lsum / F.ln)) : 0, F.ln ? fr_ms(F.lmin) : 0, fr_ms(F.lmax), fr_ms(F.target),
        (int)fr_ms((unsigned)(F.ema > 0 ? F.ema >> 8 : 0)), F.under_p, fr_ms((unsigned)F.silence_p), F.drops_p,
-       F.inserts_p, F.trims_p, F.waits_p, F.wait_max, g_returned, g_unknown_ret, g_sys_bytes, F.media_peak);
+       F.inserts_p, F.trims_p, F.waits_p, F.wait_max, g_returned, g_unknown_ret, sys_mix.bytes, F.media_peak);
     F.media_peak = 0;
     F.under_p = F.drops_p = F.inserts_p = F.trims_p = F.silence_p = F.waits_p = 0;
     F.lmin = 0xffffffffu; F.lmax = 0; F.lsum = F.ln = 0; F.wait_max = 0;
@@ -569,7 +574,10 @@ restart:
                     lg("media first signal peak=%u", peak);
                 }
             }
-            if (g_ring) mix_system((short *)(h + 32));
+            if (g_ring) {
+                mix_mono((short *)(h + 32), 2, &sys_mix);
+                if (mix_voice) mix_mono((short *)(h + 32), 1, &voice_mix);
+            }
             if (sg[0] < SG_MAX) {
                 sg[2 + 3 * sg[0]] = PACK_BYTES; sg[3 + 3 * sg[0]] = fill; sg[4 + 3 * sg[0]] = (unsigned)g_mem[b].id;
                 sg[0]++;
@@ -589,6 +597,7 @@ restart:
         tok -= burst_tok; sent_bufs++; cur ^= 1;
         if (now_ms() - stat_at >= 5000u) { stat_line(now_ms() - stat_at); stat_at = now_ms(); }
     }
+    if (mix_voice) lg("ASN ch5 mixed bytes=%u", voice_mix.bytes);
     lg("RESULT stopped: underruns %lu, drift -%lu/+%lu, trims %lu, silence %u ms", F.under, F.drops, F.inserts, F.trims,
        fr_ms((unsigned)F.silence));
 out:
@@ -907,6 +916,8 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "aux") && argc > 2) rc = aux_main(argv[2]);
     else if (!strcmp(cmd, "ring") && argc > 2) {
         int dec = atoi(argv[2]);
+        mix_voice = argc > 4 && !strcmp(argv[4], "mix-voice");
+        if (mix_voice) lg("ASN: mixing AA ch5 into DSP media");
         if (dec >= 1 && dec <= 3) return ring_main(dec);        /* closes the log itself */
     } else if (!strcmp(cmd, "tone") && argc > 4) {
         int dec = atoi(argv[2]); unsigned beeps = (unsigned)atoi(argv[3]), secs = (unsigned)atoi(argv[4]);

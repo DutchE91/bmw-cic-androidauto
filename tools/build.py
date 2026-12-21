@@ -285,8 +285,13 @@ def build_plugin(t, b):
         libs.append(stub_lib(t, stubs, p['soname'], set(p['symbols'])))
     libs += [t.target / 'shle/lib/libc.so.2',
              t.host / 'usr/lib/gcc-lib/sh-unknown-nto-qnx6.3.0/3.3.5/pic/libgcc.a']
+    runtime = b / 'libaahmi.so'
+    t.run('ntosh-ld', ['-EL', '-shared', '-soname', runtime.name, '-z', 'defs', '-o', runtime] + objs + libs)
+    loader = b / 'loader.o'
+    t.run('ntosh-g++-3.3.5', ['-m4', '-ml', '-fPIC', '-Os', '-Wall', '-fno-exceptions', '-fno-rtti', '-fcheck-new',
+                              '-I' + str(SRC / 'common'), '-c', SRC / 'plugin/loader.cpp', '-o', loader])
     out = b / 'AAPlugin.so'
-    t.run('ntosh-ld', ['-EL', '-shared', '-soname', 'AAPlugin.so', '-z', 'defs', '-o', out] + objs + libs)
+    t.run('ntosh-ld', ['-EL', '-shared', '-soname', 'AAPlugin.so', '-z', 'defs', '-o', out, loader] + libs)
     return out
 
 
@@ -347,7 +352,7 @@ def c64avc_blob(b, image):
 def package_binary(t, path, dest):
     # Keep the linked plugin intact for offline symbolication.
     shutil.copyfile(path, dest)
-    if dest.name == 'AAPlugin.so':
+    if dest.name in ('AAPlugin.so', 'libaahmi.so'):
         t.run('ntosh-strip', ['--strip-unneeded', dest])
 
 
@@ -359,7 +364,7 @@ def main():
     ap.add_argument('--hd', action='store_true', help=argparse.SUPPRESS)   # old flag: HD is the default now
     args = ap.parse_args()
     HD = not args.sd
-    out = Path(args.out)
+    out = Path(args.out).resolve()
     b = out / 'build'
     b.mkdir(parents=True, exist_ok=True)
     mbedtls = Path(os.environ.get('MBEDTLS_DIR', ROOT / 'third_party/mbedtls'))
@@ -375,6 +380,7 @@ def main():
         'aadsp': build_aadsp(t, b),
         'aapsplash': build_aapsplash(t, b),
         'AAPlugin.so': build_plugin(t, b),
+        'libaahmi.so': b / 'libaahmi.so',
     }
     print(f"Warnings: {t.warn['own']} in our code, {t.warn['mbedtls']} in mbed TLS (not shown)")
     usb = out / 'usb'

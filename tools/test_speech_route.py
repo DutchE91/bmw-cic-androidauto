@@ -16,7 +16,7 @@ static int open(const char*, int) { return second ? 3 : -1; }
 static int read(int, char *b, unsigned n) { unsigned l = strlen(second); if (l > n) l = n; memcpy(b, second, l); return (int)l; }
 static int close(int) { return 0; }
 static void alog_val(const char*, int) {}
-static int want, g_live_disp = 1;
+static int g_dra_mode, want, g_live_disp = 1;
 static unsigned long now;
 static long mono_ms() { return now; }
 static int phone() { return want; }
@@ -30,6 +30,9 @@ int main() {
     assert(speech_target() == 0x2e);
     want = 2;
     assert(speech_target() == EXPECT_VOICE);
+    g_dra_mode = 1;
+    assert(speech_target() == (EXPECT_VOICE == 0x33 ? 0 : EXPECT_VOICE));
+    g_dra_mode = 0;
     want = 0;
     g_live_disp = 0;
     assert(speech_target() == 0);

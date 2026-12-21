@@ -6,7 +6,7 @@
 #  1. Copies existing AAPlugin logs from the CIC to the stick (AALOGS/) and
 #     deletes them from the CIC.
 #  2. Installs every file that differs from the stick payload (AAP/):
-#       HDD   /mnt/hbdebug/aap : libcicaa.so cicaalive dspload aadsp hu.crt hu.key
+#       HDD   /mnt/hbdebug/aap : libcicaa.so libaahmi.so cicaalive dspload aadsp hu.crt hu.key
 #                                dvd_dm642_aa.bin (patched from the car's own DSP image)
 #       flash /mnt/EFS_RO/Hmi/data/ro/Plugins/AAP : AAPlugin.so .xml .manifest
 #       alt   /mnt/hbuser/*/ro/Plugins/AAP (if present) : AAPlugin.xml .manifest
@@ -92,6 +92,19 @@ fi
 # Verify the helper before using it for log and payload comparisons.
 cp "$PAY/dspload" "$V" && chmod 755 "$V" || { echo NO_HELPER; exit 81; }
 "$V" verify "$V" "$PAY/dspload" || { echo HELPER_BAD; exit 81; }
+# RAM markers describe this boot, never the payload about to be installed.
+RESTART=/dev/shmem/aap.reboot_pending
+LOADED=/dev/shmem/aap.loaded
+PLUGIN_VER=unknown
+RUNTIME_VER=unknown
+[ -s "$LOADED" ] && read PLUGIN_VER < "$LOADED"
+[ "$PLUGIN_VER" = 1 ] && PLUGIN_VER=legacy
+[ -s /dev/shmem/aap.runtime ] && read RUNTIME_VER < /dev/shmem/aap.runtime
+boot_info() {
+ echo "plugin_seen_this_boot=${PLUGIN_VER:-unknown}"
+ echo "last_libcicaa_started_this_boot=${RUNTIME_VER:-unknown}"
+}
+boot_info
 prog "5 SAVING LOGS"
 # Preserve previous USB collections. A failed or short copy stays on the CIC.
 LOGSET=
@@ -106,11 +119,16 @@ for F in "$DIR"/logs/*; do
   done
   [ -n "$LOGSET" ] || { echo LOG_DIR_FULL; break; }
   echo "LOGS -> AALOGS/$I"
+  boot_info > "$LOGSET/VERSIONS.TXT" || echo LOG_VERSION_WRITE_FAILED
  fi
  B=${F##*/}
  cp "$F" "$LOGSET/$B" && "$V" verify "$LOGSET/$B" "$F" && rm -f "$F" && echo "LOG_COPIED $B" || echo "LOG_RETAINED $B"
 done
 CHANGED=0
+if [ -f "$RESTART" ]; then
+ echo REBOOT_PENDING_RETRY
+ CHANGED=1
+fi
 prog "10 CHECKING FILES"
 # Back up changed files only, outside NOR flash. A .missing marker means
 # this install created the file. Never interpret paths read from disk.
@@ -126,9 +144,25 @@ save_old() {
  flush
  return 0
 }
+# QNX df: available blocks precede Capacity. Unknown output leaves the
+# verified temporary copy as the final check. Never credit the old file.
+flash_room() {
+ FREEKB=; LAST=
+ for TOKEN in $(df -k "$TARGET" 2>/dev/null); do
+  case "$TOKEN" in *%) FREEKB=$LAST;; esac
+  LAST=$TOKEN
+ done
+ BYTES=$(set -- $(ls -ln "$1" 2>/dev/null); echo "$5")
+ case "$FREEKB" in ''|*[!0-9]*) return 0;; esac
+ case "$BYTES" in ''|*[!0-9]*) return 0;; esac
+ NEEDKB=$(((BYTES + 1023) / 1024))
+ echo "FLASH_SPACE $1 need=$NEEDKB free=$FREEKB KB"
+ [ "$FREEKB" -ge "$NEEDKB" ] || { echo "PLUGIN_NO_SPACE $1"; return 1; }
+}
 # apply_one SRC DEST MODE BACKUP_DIR. Settings pass an empty backup dir.
 apply_one() {
  if "$V" verify "$2" "$1"; then echo "SAME $2"; return 0; fi
+ case "$2" in "$TARGET"/AAPlugin.*) flash_room "$1" || return 1;; esac
  if [ -n "$4" ]; then save_old "$2" "$4" "${2##*/}" || { echo "BACKUP_FAILED $2"; return 1; }; fi
  if ! cp "$1" "$2.new" || ! chmod "$3" "$2.new" || ! "$V" verify "$2.new" "$1" ||
     ! mv -f "$2.new" "$2" || ! "$V" verify "$2" "$1"; then
@@ -173,7 +207,7 @@ backups() {
   for X in xml manifest; do previous "$D" "$D/.install-prev" "AAPlugin.$X" 644 || BAD=1; done
   rmdir "$D/.install-prev" || BAD=1
  done
- for X in libcicaa.so texts.bin cicaalive dspload aadsp hu.crt hu.key h264blob.bin dvd_dm642_aa.bin hd.on; do
+ for X in libcicaa.so libaahmi.so texts.bin cicaalive dspload aadsp hu.crt hu.key h264blob.bin dvd_dm642_aa.bin hd.on; do
   case "$X" in hu.*) MODE=600;; cicaalive|dspload|aadsp) MODE=755;; *) MODE=644;; esac
   previous "$DIR" "$PREV" "$X" "$MODE" || BAD=1
  done
@@ -194,7 +228,7 @@ if [ -f "$PREV/pending" ]; then
  rollback || { echo ROLLBACK_FAILED; exit 88; }
  CHANGED=1
 fi
-for REQUIRED in libcicaa.so cicaalive aadsp AAPlugin.so AAPlugin.xml AAPlugin.manifest cpldsp/dspload; do
+for REQUIRED in libcicaa.so libaahmi.so cicaalive aadsp AAPlugin.so AAPlugin.xml AAPlugin.manifest cpldsp/dspload; do
  [ -s "$PAY/$REQUIRED" ] || { echo "PAYLOAD_MISSING $REQUIRED"; exit 81; }
 done
 mkd "$PREV" && chmod 700 "$PREV" && backups 0 && : > "$PREV/pending" || { echo BACKUP_DIR_FAILED; exit 88; }
@@ -205,6 +239,7 @@ if [ -f "$PAY/texts.bin" ]; then
  inst "$PAY/texts.bin" "$DIR/texts.bin" 644 || echo "Translations unavailable, English fallback"
 fi
 inst "$PAY/libcicaa.so" "$DIR/libcicaa.so" 644 || { flush; exit 82; }
+inst "$PAY/libaahmi.so" "$DIR/libaahmi.so" 644 || { flush; exit 82; }
 prog "30 INSTALLING CICAALIVE"
 inst "$PAY/cicaalive" "$DIR/cicaalive" 755 || { flush; exit 82; }
 inst "$PAY/dspload" "$DIR/dspload" 755 || { flush; exit 82; }
@@ -328,7 +363,6 @@ prog "70 INSTALLING PLUGIN"
 # else the id this installer found working before ($AUTO), else the payload's.
 # $AUTO holds "<id> <state>": ok, try:<id before> (the other id is on test), gave_up (neither loaded).
 AUTO="$DIR/connector_auto.txt"
-CR=$(printf '\r')
 set_id() {
  while IFS= read -r L || [ -n "$L" ]; do
   case "$L" in *"<id>"*) echo "${L%%<id>*}<id>$1</id>${L#*</id>}";; *) echo "$L";; esac   # only the number changes
@@ -360,7 +394,7 @@ CN=; CN_SRC=
 for C in "$USB/connector.txt" "$USB/CONNECTOR.TXT"; do
  [ -f "$C" ] || continue
  read CN < "$C"
- CN=${CN%"$CR"}
+ CN=${CN%[[:space:]]}
  case "$CN" in ''|*[!0-9]*) echo "CONNECTOR_IGNORED '$CN' (digits only)"; CN=;; *) CN_SRC=stick;; esac
  break
 done
@@ -371,8 +405,7 @@ if [ -z "$CN_SRC" ] && [ -n "$AID" ]; then CN=$AID; CN_SRC=auto; fi
 [ -n "$CN" ] && { set_id "$CN"; echo "CONNECTOR $CN ($CN_SRC)"; }
 # Did this plugin load in this boot? Only asked when the flash already holds this payload, so a
 # missing menu is not a pending install. The plugin writes $LOADED at start (RAM: gone at reboot).
-LOADED=/dev/shmem/aap.loaded
-if [ "$CN_SRC" != stick ] && "$V" verify "$TARGET/AAPlugin.so" "$PAY/AAPlugin.so" &&
+if [ ! -f "$RESTART" ] && [ "$CN_SRC" != stick ] && "$V" verify "$TARGET/AAPlugin.so" "$PAY/AAPlugin.so" &&
    "$V" verify "$TARGET/AAPlugin.xml" "$PAY/AAPlugin.xml" && manifest_id "$TARGET/AAPlugin.manifest"; then
  CUR=$MI
  I=0
@@ -455,6 +488,11 @@ for ALT in /mnt/hbuser/*/ro/Plugins; do
  done
  ls -l "$ALT/AAP"
 done
+# Persist across installer invocations, including a failed sysreboot. Only
+# a CIC restart clears RAM. Do this before dropping rollback protection.
+if [ "$CHANGED" = 1 ]; then
+ echo "@VERSION@" > "$RESTART" || { echo REBOOT_MARK_FAILED; exit 88; }
+fi
 # Commit after all required destinations have been verified.
 flush
 rm -f "$PREV/pending" || exit 88
@@ -514,6 +552,8 @@ done
 settings_check() {
  have() { [ -s "$1" ] && echo yes || echo no; }
  echo "SETTINGS_CHECK AAPlugin @VERSION@"
+ boot_info
+ if [ -f "$RESTART" ]; then echo reboot_pending=yes; else echo reboot_pending=no; fi
  echo "plugin_files=$(have "$TARGET/AAPlugin.so")"
  echo "runtime=$(have "$DIR/libcicaa.so")"
  echo "certificate=$(have "$DIR/hu.crt")"

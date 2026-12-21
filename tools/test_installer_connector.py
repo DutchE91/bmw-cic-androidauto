@@ -21,7 +21,7 @@ case "$1" in
  verify) cmp -s "$2" "$3";;
  image) [ "$2" = 2363004 ];;
  patch) echo image > "$2";;
- sysreboot) echo reboot >> reboots;;
+ sysreboot) rm -f dev/shmem/aap.reboot_pending; echo reboot >> reboots;;
  *) exit 0;;
 esac
 """
@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ("dspload", "cpldsp/dspload"):
         (pay/name).write_bytes(helper.encode())
     ct.write_bytes(coding.encode()); ct.chmod(0o755)
-    for name in ("AAPlugin.so","libcicaa.so","aadsp","cicaalive","cpldsp/h264blob_2363004.bin"):
+    for name in ("AAPlugin.so","libcicaa.so","libaahmi.so","aadsp","cicaalive","cpldsp/h264blob_2363004.bin"):
         (pay/name).write_text("new")
     for name in ("AAPlugin.xml", "AAPlugin.manifest"):
         (pay/name).write_bytes((root/"src/plugin"/name).read_bytes())

@@ -130,6 +130,12 @@ static void *worker(void *arg)
     int stage;
     (void)arg;
     g_t0 = now_s();
+    /* Installer diagnostics: record the library actually running this boot. */
+    {
+        static const char version[] = AAP_VERSION "\n";
+        int fd = open("/dev/shmem/aap.runtime", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) { write(fd, version, sizeof(version) - 1); close(fd); }
+    }
     g_logon = access(AAP_LOGS_ON, F_OK) == 0;
     if (g_logon) mkdir(AAP_LOGDIR, 0755);
     lg("=== libcicaa " AAP_VERSION " ===");

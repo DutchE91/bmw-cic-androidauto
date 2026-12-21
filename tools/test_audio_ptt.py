@@ -39,6 +39,7 @@ static unsigned short g_dsess_h;
 static unsigned long mono_ms(){return now;}
 static int pthread_self(){return 1;}
 static void* iba_cm(int){return table;}
+static void alog(const char*){}
 static void alog_val(const char*,int){}
 static int build(void*,unsigned short,unsigned short){return rc;}
 static unsigned long iba_a(unsigned){return (unsigned long)build;}

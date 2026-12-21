@@ -8,7 +8,7 @@ plugin = Path(__file__).resolve().parents[1] / "src/plugin"
 xml = ET.parse(plugin / "AAPlugin.xml")
 controls = xml.findall(".//radiobutton")
 assert [(c.get("action"), c.get("model"), c.get("textModel")) for c in controls] == [
-    ("189", "246", "243"), ("204", "247", "244")]
+    ("189", "246", "243"), ("204", "247", "244"), ("191", "248", "245")]
 for c in controls:
     assert xml.find(f".//raBoolModel[@id='{c.get('model')}']") is not None
     assert xml.find(f".//raDataModel[@id='{c.get('textModel')}']") is not None

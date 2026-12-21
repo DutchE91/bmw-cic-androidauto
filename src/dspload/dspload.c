@@ -4,6 +4,7 @@
  *                              linked c64avc into (see words_file)
  *   dspload on <patched>       pathmgr_symlink(patched -> original) + DSP reboot (a link to another image, e.g. CarPlay's, is removed first)
  *   dspload off                remove the link + DSP reboot (stock image)
+ *   dspload reboot <patched>   DSP reboot only, with our link in place (DSP left stuck)
  *   dspload linked <patched>   exit 0 if the link is active
  *   dspload verify <a> <b>     exit 0 if files are identical
  *   dspload sysreboot          sync + clean CIC reboot (installer)
@@ -265,6 +266,13 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "words") && argc > 2) return words_file(argv[2]);
     if (!strcmp(mode, "hdwords") && argc > 2) return hdwords_file(argv[2], argc > 3 ? argv[3] : "C1A");
     if (!strcmp(mode, "linked") && argc > 2) return linked(argv[2]);
+    /* reboot <patched>: the plugin found the DSP left stuck by cicaalive (exit 3). dev-dspipc keeps the stuck
+       channel until the DSP reboots, and "on" does not reboot an image already linked. Only with our link in
+       place, so the reboot loads ours again. */
+    if (!strcmp(mode, "reboot") && argc > 2) {
+        if (linked(argv[2])) { printf("DSP_NOT_LINKED\n"); return 5; }
+        return dsp_reboot();
+    }
     if (!strcmp(mode, "on") && argc > 2) {
         struct stat a, b;
         char cur[256];
@@ -296,6 +304,6 @@ int main(int argc, char **argv)
         printf("SYSREBOOT in 3 s\n"); sync(); sleep(3); sync();
         return sysmgr_reboot();
     }
-    printf("usage: dspload words|on|off|linked|verify|sysreboot ...\n");
+    printf("usage: dspload words|on|off|reboot|linked|verify|sysreboot ...\n");
     return 1;
 }

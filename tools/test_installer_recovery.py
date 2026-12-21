@@ -16,6 +16,7 @@ src = src.replace("/bin/sync", "sync").replace("./dev/null", "/dev/null")
 mock = r"""
 sleep() { :; }
 sync() { :; }
+df() { if [ "$FAIL" = space ]; then echo "flash 512 512 0 100% /mnt/EFS_RO"; else echo "unknown"; fi; }
 mount() {
  echo "$*" >> mounts
  case "$1" in
@@ -37,7 +38,9 @@ case "$1" in
  verify) cmp -s "$2" "$3";;
  image) [ "$2" = 2363004 ];;
  patch) [ "$FAIL" != dsp ] && echo image > "$2";;
- sysreboot) echo reboot >> reboots;;
+ sysreboot) [ "$FAIL" != restart ] || exit 1
+ rm -f dev/shmem/aap.reboot_pending dev/shmem/aap.runtime dev/shmem/aap.loaded
+ echo reboot >> reboots;;
  *) exit 0;;
 esac
 """
@@ -48,11 +51,11 @@ with tempfile.TemporaryDirectory() as tmp:
     hdd = base / "mnt/hbdebug/aap"
     flash = base / "mnt/EFS_RO/Hmi/data/ro/Plugins/AAP"
     alt = base / "mnt/hbuser/f30/ro/Plugins/AAP"
-    for folder in (pay/"cpldsp", hdd/"logs", flash, alt, base/"tmp"):
+    for folder in (pay/"cpldsp", hdd/"logs", flash, alt, base/"tmp", base/"dev/shmem"):
         folder.mkdir(parents=True)
     for name in ("dspload", "cpldsp/dspload"):
         (pay/name).write_bytes(helper.encode())
-    for name in ("AAPlugin.so","libcicaa.so","aadsp","cicaalive","cpldsp/h264blob_2363004.bin"):
+    for name in ("AAPlugin.so","libcicaa.so","libaahmi.so","aadsp","cicaalive","cpldsp/h264blob_2363004.bin"):
         (pay/name).write_text("new")
     for name in ("AAPlugin.xml", "AAPlugin.manifest"):
         (pay/name).write_bytes(compact_descriptor(root/"src/plugin"/name))
@@ -72,8 +75,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert r.returncode==rc,(fail,r.returncode,r.stderr,log[-1500:])
         print(fail or "install",rc,flush=True)
         return log
-    for fail, rc in (("hdd",82),("dsp",87),("rw",85),("flash",86),("alt",86),("ro",86)):
+    for fail, rc in (("space",86),("hdd",82),("dsp",87),("rw",85),("flash",86),("alt",86),("ro",86)):
         log = run(fail,rc)
+        if fail == "space": assert "PLUGIN_NO_SPACE" in log
+        assert not (hdd/"libaahmi.so").exists()
         assert "ROLLBACK_OK" in log or fail=="ro",log
         assert (hdd/"libcicaa.so").read_text()=="old"
         assert not (hdd/"cicaalive").exists() and not (hdd/"hd.on").exists()
@@ -110,4 +115,24 @@ with tempfile.TemporaryDirectory() as tmp:
     for folder in (flash,alt):
         assert (folder/"AAPlugin.manifest").read_bytes() == (pay/"AAPlugin.manifest").read_bytes()
     assert (base/"reboots").read_text().splitlines()==["reboot","reboot"]
-print("PASS rollback, recovery, connector, logs, repeat install")
+    shm = base/"dev/shmem"
+    pending = shm/"aap.reboot_pending"
+    (shm/"aap.loaded").write_text("1.1.2\n")
+    (shm/"aap.runtime").write_text("1.1.2\n")
+    (hdd/"logs/cicaa.log").write_text("=== libcicaa 1.1.2 ===")
+    (pay/"libcicaa.so").write_text("updated")
+    log = run("restart",90)
+    assert "REBOOT_FAILED" in log and pending.exists()
+    assert (hdd/"libcicaa.so").read_text()=="updated"
+    versions = next((usb/"AALOGS").glob("*/cicaa.log")).with_name("VERSIONS.TXT").read_text()
+    assert "last_libcicaa_started_this_boot=1.1.2" in versions
+    assert "plugin_seen_this_boot=1.1.2" in versions
+    assert "reboot_pending=yes" in (usb/"AASETTINGS.TXT").read_text()
+    log = run("",0)
+    assert "REBOOT_PENDING_RETRY" in log and "INSTALLED_REBOOTING" in log
+    assert not pending.exists()
+    (hdd/"logs/cicaa.log").write_text("after reboot")
+    assert "UP_TO_DATE_NO_REBOOT" in run("",0)
+    assert "reboot_pending=no" in (usb/"AASETTINGS.TXT").read_text()
+    assert (base/"reboots").read_text().splitlines()==["reboot"]*3
+print("PASS rollback, recovery, connector, logs, failed reboot retry, repeat install")

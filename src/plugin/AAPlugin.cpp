@@ -24,55 +24,7 @@
  * any call; on mismatch nothing is touched. Addresses are written for the E9x build
  * and translated for other known builds (iba_profiles.h). Native HMI services are only used on
  * the HMI ProcUnit thread (marshalled through the HMI executor). */
-namespace bmw {
-class IDispatcher;
-class Bundle;
-class Parcel {
-public:
-    explicit Parcel(bool);          /* libCoreFramework: one bool value (component property) */
-    ~Parcel();                      /* libAppFramework */
-private:
-    unsigned int reserved[64];      /* native object is ~20 bytes */
-};
-class Variant { public: unsigned int type() const; };
-template <class K, class V> class Map {
-public:
-    void* getAssocAt(const K&, unsigned int&) const;
-};
-template <class T> class BasicString {
-public:
-    explicit BasicString(const T*);
-    BasicString(const BasicString&);
-    ~BasicString();
-    const T* c_str() const;
-    unsigned int length() const;
-private:
-    T* data;
-};
-/* Verified layout: operator() == stub(object, parcel). object != 0. */
-template <class R, class A1, class A2, class A3, class A4> class Delegate {
-public:
-    void* object;
-    R (*stub)(void*, A1);
-};
-class PluginApp {
-public:
-    void updateModel(unsigned, bool);
-    void updateModel(unsigned, int);
-    PluginApp(IDispatcher&, BasicString<char>, const Bundle& dependencies, const Bundle& parameters);
-    void addHandler(unsigned, const Delegate<bool, const Parcel&, void, void, void>&);
-    /* addHandlerWithMap is resolved at run time (map_handlers_init): the 2010 framework
-       (E90 C13, B1009) does not have it. */
-    void addHandler(unsigned, unsigned, const Delegate<bool, const Parcel&, void, void, void>&);
-    void updateModel(unsigned, const char*);
-    void updateModel(unsigned, const BasicString<unsigned short>&);
-    void triggerEvent(unsigned);
-    void setProperty(unsigned component, unsigned property, const Parcel&);
-private:
-    unsigned int reserved[128];   /* deliberately oversized (native layout >= 268 B) */
-};
-}
-
+#include "aap_app.h"
 #include <stdio.h>
 #include <unistd.h>
 #include "aap_paths.h"
@@ -117,23 +69,6 @@ int* __get_errno_ptr(void);
 #define O_TRUNC  0x0200
 
 typedef char pointer_must_be_32_bits[sizeof(void*) == 4 ? 1 : -1];
-typedef bmw::Delegate<bool, const bmw::Parcel&, void, void, void> Handler;
-typedef char delegate_must_be_two_words[sizeof(Handler) == 8 ? 1 : -1];
-
-/* IDs must match AAPlugin.xml. 185 and 204 keep their numbers from the first release
- * but have new jobs (185 was Logs, 204 the toolbar Back button of the AA page). */
-enum {
-    ACTION_BACK_MAIN = 3,          /* hmiAction -> page 10 */
-    ACTION_CONNECT = 181, ACTION_LOGS = 204, ACTION_DISCONNECT = 187,
-    ACTION_AUDIO = 189, ACTION_AUTO = 191,
-    MODEL_STATUS = 186, MODEL_AUDIO_ON = 246, MODEL_LOGS_ON = 247, MODEL_AUTO_ON = 248,
-    BTN_DISCONNECT = 15,           /* AAPlugin.xml button id of Disconnect */
-    MODEL_BTN_FIRST = 240,
-    PAGE_MAIN = 10, PAGE_MAIN_FIRST = 11,
-    AA_SCREEN = 210, AA_KEYS = 211,
-    EVENT_OPEN_AA = 202, EVENT_MAIN = 206
-};
-
 /* ---------------- small helpers (no printf in the plugin) ---------------- */
 static unsigned int put_int(char* buf, unsigned int pos, int v) {
     char tmp[12]; unsigned int n = 0;
@@ -563,6 +498,15 @@ static unsigned iba_handle() {
     return (h + (g_iba_sequence++ & 15U)) & 0xffffU;
 }
 static int g_dsp_pid = 0;
+/* cicaalive exit 3: the DSP is left stuck (buffer never returned and the in-process reboot failed or was
+ * used, or stream 0x20 still held after 20 tries). dev-dspipc keeps that channel until the DSP reboots, so
+ * every later session of this boot would fail the same way: the next dsp_patch_ensure reboots it first. */
+static volatile int g_dsp_stale = 0;
+static void live_exit_seen(int st) {
+    if (st != (3 << 8)) return;   /* wait status of exit(3) */
+    g_dsp_stale = 1;
+    alog("dsp.stuck: cicaalive left the DSP stuck, the next session reboots it");
+}
 static int g_dsp_attempted = 0;
 static void put_file(const char* path, const char* text) {
     int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -595,7 +539,7 @@ static int live_prepare(bmw::PluginApp* app) {
     int error = r < 0 ? errno : 0;
     if (r == 0) return 1;
     if (r < 0 && error != ECHILD) { if (error != EINTR) g_iba.failed = 1; return 0; }
-    g_dsp_pid = 0; g_iba.failed = 1; iba_ui(app, "cicaalive ended before showing video"); return 0;
+    g_dsp_pid = 0; live_exit_seen(status); g_iba.failed = 1; iba_ui(app, "cicaalive ended before showing video"); return 0;
 }
 static int live_reap() {
     if (!g_dsp_pid) return 1;
@@ -603,7 +547,7 @@ static int live_reap() {
     int st = 0; int r = waitpid(g_dsp_pid, &st, WNOHANG);
     int error = r < 0 ? errno : 0;
     if (r < 0 && error != ECHILD) return 0;
-    if (r == g_dsp_pid || r < 0) { g_dsp_pid = 0; alog_val("cicaalive exit status", st); return 1; }
+    if (r == g_dsp_pid || r < 0) { g_dsp_pid = 0; alog_val("cicaalive exit status", st); if (r == g_dsp_pid) live_exit_seen(st); return 1; }
     return 0;
 }
 /* The HMI menu (cid 256) sits above the video layer (cid 28): give the logical layer
@@ -1117,6 +1061,8 @@ static volatile unsigned long g_ptt_at;
 static int speech_target() {
     if (!speech_scope() || !g_aa_speech_want) return 0;
     int want = g_aa_speech_want();
+    // ASN refuses TTS 0x33. The AA Audio writer consumes ch5 directly.
+    if (want == 2 && g_dra_mode && voice_conn() == SPEECH_CONN_VOICE_ASN) return 0;
     unsigned long at = g_ptt_at;
     if (!want && at && g_live_disp && (unsigned long)mono_ms() - at < SPEECH_PTT_MS)
         return SPEECH_CONN_MIC;
@@ -1399,7 +1345,8 @@ static void dsess_apply() {
             mkdir(AAP_LOGDIR, 0755);
             unlink(DRA_SIGNAL_FLAG);
             g_dsess_pid = spawnl(P_NOWAIT, AAP_AADSP, AAP_AADSP, "ring", g_dsess_path == 1 ? "3" : "1",
-                                 g_logs ? AAP_LOGDIR "/aadsp.log" : "", (char*)0);
+                                 g_logs ? AAP_LOGDIR "/aadsp.log" : "",
+                                 voice_conn() == SPEECH_CONN_VOICE_ASN ? "mix-voice" : "", (char*)0);
             if (g_dsess_pid < 0) g_dsess_pid = 0;
             g_dsess_ms = mono_ms(); alog_val("dsp audio: writer pid", g_dsess_pid);
             return;
@@ -1776,6 +1723,16 @@ static int patch_wait(int ticks) {
 static int dsp_patch_ensure() {
     if (g_patch_pid > 0) patch_wait(0);
     if (g_poll_quit || g_patch_pid > 0) return 0;
+    if (g_dsp_stale) {   /* one try per stuck exit; not linked (5): "on" below links and reboots anyway */
+        g_dsp_stale = 0;
+        g_patch_pid = spawnl(P_NOWAIT, AAP_DSPLOAD, AAP_DSPLOAD, "reboot", AAP_DSP_IMG, (char*)0);
+        if (g_patch_pid > 0) {
+            int st = patch_wait(400);
+            alog_val("dsp.stuck: DSP reboot status", st);
+            if (st == 0) return 1;
+            if (g_poll_quit || g_patch_pid > 0) return 0;
+        } else alog("dsp.stuck: reboot spawn failed");
+    }
     g_patch_pid = spawnl(P_NOWAIT, AAP_DSPLOAD, AAP_DSPLOAD, "linked", AAP_DSP_IMG, (char*)0);
     if (g_patch_pid > 0 && patch_wait(40) == 0) { alog("DSP patch already linked"); return 1; }
     if (g_poll_quit || g_patch_pid > 0) return 0;
@@ -2600,19 +2557,10 @@ static void tui_hook_restore() {
     if (g_tui_slot) { *g_tui_slot = g_tui_orig; g_tui_slot = 0; }
 }
 
-extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
-                            const bmw::Bundle& dependencies, const bmw::Bundle& parameters) {
-    if (!name || !*name) return 0;
-    bmw::PluginApp* app = new bmw::PluginApp(dispatcher, bmw::BasicString<char>(name), dependencies, parameters);
-    if (!app) return 0;
-    put_file(AAP_LOADED, "1");   /* always, logging or not: the installer reads it (MOST connector id) */
+static void hmi_start(bmw::PluginApp* app) {
+    put_file(AAP_LOADED, AAP_VERSION "\n");   /* always, logging or not: the installer reads it (MOST connector id) */
     g_logs = file_exists(AAP_LOGS_ON); aal1_logs = g_logs;
     logs_cap();
-    add(app, ACTION_CONNECT, &onConnect);
-    add(app, ACTION_DISCONNECT, &onDisconnectButton);
-    add(app, ACTION_AUDIO, &onSwitchAudio);
-    add(app, ACTION_LOGS, &onLogs);
-    add(app, ACTION_AUTO, &onAuto);
     KeyHandler keys = {app, &onKeys}, focus = {app, &onFocus}, page = {app, &onPageFocus};
     map_handlers_init(app, keys, focus, page);
     tui_hook_install();                                  /* E90 C13 only */
@@ -2627,15 +2575,13 @@ extern "C" void* aap_create(bmw::IDispatcher& dispatcher, const char* name,
     g_aux_stop = 0;
     if (!g_aux_tid_ok) g_aux_tid_ok = pthread_create(&g_aux_tid, 0, &aux_thread, 0) == 0;   /* microphone route, autoconnect */
     /* No updateModel here: the adapter is not started yet (XML text= is the prefix). */
-    return app;
 }
 
-extern "C" void aap_destroy(void* app) {
-    if (!app) return;
+static bool hmi_stop(void* app) {
     g_poll_quit = 1;
     g_aux_stop = 1;
     if (g_aux_tid_ok) { pthread_join(g_aux_tid, 0); g_aux_tid_ok = 0; }
-    if (!poll_join()) return;
+    if (!poll_join()) return false;
     keys_restore();
     tui_hook_restore();
     auto_runtime_shutdown();
@@ -2643,17 +2589,20 @@ extern "C" void aap_destroy(void* app) {
         typedef void (*Dtor)(void*); ((Dtor)iba_a(0x08d6ed6cUL))(g_iba_target); g_iba_target_live = 0;
     }
     g_app = 0;
-    typedef void (*DeletingDestructor)(void*);
-    DeletingDestructor* nativeVtable = *reinterpret_cast<DeletingDestructor**>(app);
-    nativeVtable[1](app);   /* native deleting destructor: framework allocator + cleanup */
+    return true;
 }
 
-extern "C" {
-struct CicPluginAppInfo {
-    unsigned int opaque[3];
-    void* (*create)(bmw::IDispatcher&, const char*, const bmw::Bundle&, const bmw::Bundle&);
-    void (*destroy)(void*);
-};
-typedef char descriptor_must_be_20_bytes[sizeof(CicPluginAppInfo) == 20 ? 1 : -1];
-CicPluginAppInfo pluginAppInfo = {{0, 0, 0}, &aap_create, &aap_destroy};
+static bool hmi_action(unsigned id, void* app, const bmw::Parcel& p) {
+    switch (id) {
+    case ACTION_CONNECT: return onConnect(app, p);
+    case ACTION_DISCONNECT: return onDisconnectButton(app, p);
+    case ACTION_AUDIO: return onSwitchAudio(app, p);
+    case ACTION_LOGS: return onLogs(app, p);
+    case ACTION_AUTO: return onAuto(app, p);
+    default: return false;
+    }
+}
+extern "C" const AapHmi* aap_hmi_v1() {
+    static const AapHmi api = {hmi_start, hmi_stop, hmi_action};
+    return &api;
 }
