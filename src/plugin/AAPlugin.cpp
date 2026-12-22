@@ -700,7 +700,7 @@ static void cam_arm() {
     unsigned long* mvt = *(unsigned long**)g_iba_mgr;
     unsigned long* dvt = draw ? *(unsigned long**)draw : 0;
     int ok = appvt && (unsigned long)appvt + 8 == b->app_vptr && *(unsigned long*)b->appmgr == b->app_vptr &&
-             mvt && mvt[18] == b->commit && *(const unsigned long*)b->commit == b->commit_sig0 &&
+             mvt && mvt[lm_slot(18)] == b->commit && *(const unsigned long*)b->commit == b->commit_sig0 &&
              *(const unsigned long*)(b->commit + 4) == b->commit_sig1 &&
              dvt && dvt[11] == b->draw_begin && dvt[9] == b->draw_end;
     alog_val("camera guard armed (CarPlay port's checks)", ok);
