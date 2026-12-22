@@ -1,9 +1,27 @@
 # Changelog
 
-## Unreleased
+## 1.1.4
+
+### New features
+
+- **HmiMain B1107-501-1123O (Build 38) profile.**
+- **`dra300_packs.txt` on the stick** is installed like the other settings (AA Audio latency).
+- **`INSTALL:` line** at the end of `AAINSTALL.TXT`: `OK`, or the step that stopped it.
 
 ### Fixes
 
+- **Menu entry on the 2009 CICs** (B1003-500-0947B, B0909-500-0920E): the installer
+  picks the MOST connector id by build (124 / 137). `connector.txt` still wins.
+- **iDrive dead when AA started during the PDC / camera view**: the AA page is opened
+  again after the view.
+- **MENU during the PDC / camera view** no longer loops between the menu and AA: AA
+  stays hidden, Connect brings it back.
+- **Black "Auto" page** after the phone's Exit, OPTION or a session end: the plugin
+  page opens instead.
+- **Noise near the bottom edge while the picture scrolls.**
+- **Receive path**: records decrypted in place, SH-4 assembler AES-GCM, fewer copies.
+- **`aadsp` frees its dspipc handle** when it stops.
+- **Uninstaller** works on CICs without `rmdir` and waits longer for the hard disk.
 - **AA voice on Asian CICs (`CicHighAsnSecond`): connection 0x33 is no longer
   requested.** Those units refuse it every time (issues 44, 144). AA Audio mixes
   the voice into the music.
@@ -12,6 +30,8 @@
 - **A voice prompt that cannot be played is discarded.** It used to keep the voice
   "wanted" for the rest of the session, so later prompts never asked for their
   connection again.
+
+## 1.1.3 (2026-12-22)
 
 ### New features
 
