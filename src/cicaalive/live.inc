@@ -496,17 +496,10 @@ static int live_once(ring_hdr *r, uint32_t vlead)
                 }
             }
             if (cpr_prefix) {
-                static unsigned char combo[512 * 1024];
+                /* session SEI + SPS + PPS right before the IDR in the same buffer, no staging copy */
                 cpr_prefix = 0;
-                if (cm.sei_n + h.len <= sizeof combo) {
-                    memcpy(combo, cm.sei, cm.sei_n); memcpy(combo + cm.sei_n, rbuf + rp + sizeof h, h.len);
-                    if (video_data(combo, cm.sei_n + h.len) || pkt_flush()) { rc = 1; break; }
-                    goto sent;
-                }
-                if (video_data(cm.sei, cm.sei_n)) { rc = 1; break; }
-            }
-            if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
-sent:
+                if (video_data2(cm.sei, cm.sei_n, rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
+            } else if (video_data(rbuf + rp + sizeof h, h.len) || pkt_flush()) { rc = 1; break; }
             g_fc_sent++;
             vf_sent(frames ? pts : 0, h.len, now_us());
             cpr.rx_us[cpr.sent & 63u] = h.pts_us;
