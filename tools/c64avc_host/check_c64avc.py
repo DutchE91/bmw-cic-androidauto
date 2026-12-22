@@ -19,6 +19,31 @@ CASES = [
     ('cavlc-base-800x480-nodbk', '800x480', ['-profile:v', 'baseline', '-refs', '1', '-x264-params', 'no-deblock=1'], []),
 ]
 
+def check_cut(tmp, srcs):
+    '''The DSP's cut of a 1280x720 stream (UI in the top 480 lines, black below) while the UI scrolls: the 480
+    lines shown must match FFmpeg's, also next to the cut. Returns the number of failed speeds.'''
+    exe = tmp / 'c64avc_cut_host.exe'
+    sp.run(['gcc', '-O2', '-std=gnu99', '-I', str(SRC), '-DC64AVC_TEST_720P', '-DC64AVC_CUT_BOTTOM', '-o', str(exe)]
+           + srcs, check=True)
+    src, out, fails = tmp / 'cut.264', tmp / 'cut.yuv', 0
+    top, full, shown = 1280 * 480, 1280 * 720 * 3 // 2, 1280 * 480 * 3 // 2
+    for speed in (-20, 6, 20):
+        sp.run([ffmpeg, '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'mandelbrot=size=1280x2800:rate=30:end_scale=0.3',
+                '-vf', f"select='eq(n,0)',loop=-1:1,setpts=N/30/TB,crop=1280:720:0:'(ih-oh)/2+{speed}*(n-45)',"
+                'drawbox=y=480:w=iw:h=240:color=black:t=fill', '-frames:v', '90', '-pix_fmt', 'yuv420p', '-c:v', 'libx264',
+                '-profile:v', 'baseline', '-refs', '1', '-g', '300', '-sc_threshold', '0', '-qp', '26', str(src)], check=True)
+        ref = sp.check_output([ffmpeg, '-loglevel', 'error', '-i', str(src), '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'])
+        r = sp.run([str(exe), str(src), str(out)], capture_output=True, text=True)
+        got = out.read_bytes()
+        n = len(ref) // full
+        want = b''.join(ref[a:a + top] + ref[a + top * 3 // 2:a + top * 3 // 2 + top // 4]
+                        + ref[a + top * 15 // 8:a + top * 15 // 8 + top // 4] for a in range(0, n * full, full))
+        bad = sum(got[i * shown:(i + 1) * shown] != want[i * shown:(i + 1) * shown] for i in range(n))
+        ok = r.returncode == 0 and len(got) == n * shown and not bad
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'} cut-scroll {speed} lines/frame: {bad}/{n} frames differ")
+    return fails
+
 def main():
     only = sys.argv[sys.argv.index('--only') + 1] if '--only' in sys.argv else ''
     tmp = pathlib.Path(tempfile.mkdtemp())
@@ -59,6 +84,8 @@ def main():
             print(f'FAIL {name}: {r.stdout.strip()} {r.stderr.strip()[:300]} | {len(got)//fs}/{len(ref)//fs} frames, first diff {where}')
         else:
             print(f'PASS {name}: {r.stdout.strip()}')
+    if '--hd' in sys.argv and not only:
+        fails += check_cut(tmp, srcs)
     sys.exit(1 if fails else 0)
 
 main()
