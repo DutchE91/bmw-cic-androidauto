@@ -55,7 +55,8 @@ mkd() {
  mkdir "$1"
  [ -d "$1" ]
 }
-prog() { echo "$*" > /tmp/aap_progress; }
+STEP="0 START"
+prog() { STEP="$*"; echo "$*" > /tmp/aap_progress; }
 RW=0
 TX=0
 PREV="$DIR/.install-prev"
@@ -73,10 +74,17 @@ flash_ro() {
 finish() {
  RC=$1
  trap '' HUP INT TERM
- if [ "$TX" = 1 ]; then rollback || echo "ROLLBACK_FAILED retry with USB"; fi
+ BACK=none
+ if [ "$TX" = 1 ]; then
+  if rollback; then BACK=restored; else BACK=FAILED; echo "ROLLBACK_FAILED retry with USB"; fi
+ fi
  flash_ro || RC=86
- if [ "$RC" != 0 ]; then
+ # Last line of AAINSTALL.TXT: one verdict, whatever happened before.
+ if [ "$RC" = 0 ]; then
+  echo "INSTALL: OK"
+ else
   echo "INSTALL_ERROR rc=$RC"
+  echo "INSTALL: STOPPED rc=$RC step=\"${STEP#* }\" previous_version=$BACK"
   prog "ERR ERROR $RC - SEE AAINSTALL.TXT"; sleep 3
  fi
  flush
