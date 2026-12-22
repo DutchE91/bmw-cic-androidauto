@@ -866,6 +866,16 @@ static void cam_tick() {
     if (g_l1_shown && !g_parked && !g_park_want) menu_hide_for_video();   /* L1 again: our list once a picture is on it */
     /* g_cam_resume: aa_poll_thread starts the display again once the close has finished */
 }
+/* AA is on screen: open its page, the iDrive keys come with it. Car 2026-12-22 (C1A): opened under the PDC view the page
+ * did not come to the front; the picture came back after the view, but no key reached AA. So it is opened again then,
+ * whatever application is in front; a MENU press from before AA was on screen does not count. */
+static void aa_page_open(bmw::PluginApp* app) {
+    if (g_cam_view) {
+        g_cam_took_aa = 1; g_cam_app = -1; g_cam_menu = 0; g_cam_bounced = 0;
+        alog("AA started during the camera / PDC view: its page again after it");
+    }
+    app->triggerEvent(EVENT_OPEN_AA);
+}
 /* Geometry hold + fade-in (HMI thread, every auto_tick ~250 ms while the layer is on).
  * Car finding: right after StartVideo the DVD service sets the sink rectangles back to
  * its own PAL window, sometimes several times during the first second ("full screen for
@@ -899,7 +909,7 @@ static void park_tick(bmw::PluginApp* app) {
         menu_hide_for_video();
         g_parked = 0; g_live_disp = 1; g_live_disp_ms = mono_ms(); g_opt_page = 0;
         alog("fast switch: AA shown again");
-        app->triggerEvent(EVENT_OPEN_AA);
+        aa_page_open(app);
     }
 }
 /* One step of the native flow (HMI thread only). */
@@ -1661,7 +1671,7 @@ struct NativeBackend {
     const char* last_message() { return g_iba_msg[0] ? g_iba_msg : "Could not complete the operation."; }
     void message(const char* s) {
         /* AA video on screen -> open our TerminalUI page (iDrive keys come to us). */
-        if (str_eq(s, "Player started.")) { g_live_disp = 1; g_live_disp_ms = mono_ms(); alog("display ON"); app->triggerEvent(EVENT_OPEN_AA); }
+        if (str_eq(s, "Player started.")) { g_live_disp = 1; g_live_disp_ms = mono_ms(); alog("display ON"); aa_page_open(app); }
         else if (g_live_disp && (str_eq(s, "Stopped.") || str_eq(s, "Error; resources released.") || str_eq(s, "Stopping and releasing resources..."))) {
             g_live_disp = 0; alog("display OFF");
             if (g_live_user || g_opt_page) g_main_pending = 1;

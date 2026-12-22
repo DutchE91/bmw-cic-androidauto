@@ -10,7 +10,8 @@ code = r"""
 #include <cassert>
 enum { O_WRONLY=1, O_CREAT=2, O_TRUNC=4, EVENT_OPEN_AA=1 };
 #define AAP_CAM_FLAG "x"
-struct App { int opened; void triggerEvent(int){ ++opened; } } the_app, *g_app=&the_app;
+namespace bmw { struct PluginApp { int opened; void triggerEvent(int){ ++opened; } }; }
+static bmw::PluginApp the_app, *g_app=&the_app;
 static long now_ms=1000; static long mono_ms(){return now_ms;}
 static int front=15; static int cam_app(){return front;}
 static void cam_arm(){} static int aal1_state(){return 0;}
@@ -40,6 +41,17 @@ int main(){
     /* view back at once, but not the main menu after it: AA comes back */
     reset(); run(9,1000); run(11,2000); run(9,1000); run(11,1000); run(9,1000);
     assert(the_app.opened==2 && g_live_user);
+    /* AA started under the view (the car's first start): its page again after it, whatever application follows */
+    reset(); g_live_disp=0; run(11,1000); g_live_disp=1; aa_page_open(&the_app); assert(the_app.opened==1);
+    run(11,1000); run(9,1000); assert(the_app.opened==2 && g_live_user && !g_park_want && hides==1);
+    run(9,5000); assert(the_app.opened==2);
+    /* MENU before AA was on screen does not hide it, MENU after it does */
+    reset(); g_live_disp=0; run(11,1000); g_cam_menu=1; g_live_disp=1; aa_page_open(&the_app); run(15,1000);
+    assert(the_app.opened==2 && g_live_user);
+    reset(); g_live_disp=0; run(11,1000); g_live_disp=1; aa_page_open(&the_app); g_cam_menu=1; run(15,1000);
+    assert(the_app.opened==1 && !g_live_user && g_park_want);
+    /* no view: opened once */
+    reset(); aa_page_open(&the_app); run(9,2000); assert(the_app.opened==1);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:
@@ -48,4 +60,4 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = path.with_suffix(".exe")
     subprocess.run(["g++", "-std=c++98", str(path), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
-print("PASS camera guard: reverse, MENU during the view, bounced view, later view, other application")
+print("PASS camera guard: reverse, MENU during the view, bounced view, later view, other application, AA started under the view")
