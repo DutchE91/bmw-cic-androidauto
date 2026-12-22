@@ -40,7 +40,10 @@ static int mbedtls_ssl_read(int *ssl, unsigned char *p, size_t cap) {
     return bio_recv(&a,p,cap>1024?1024:cap);
 }
 static void mbedtls_strerror(int r, char *s, size_t n) { *s=0; }
-""" + section(core, "static int read_msg(", "static int verify_any") + r"""
+enum { AA_TLS_RX_FALLBACK = 1, AA_TLS_RX_OVERFLOW = -1, AA_TLS_RX_BAD_MAC = -2 };
+static int aa_tls_rx_direct(int *ssl, const unsigned char *in, size_t n, unsigned char *out,
+                            size_t cap, size_t *outn, size_t *used) { *outn=*used=0; return AA_TLS_RX_FALLBACK; }
+""" + section(core, "static void rx_consume(", "static int verify_any") + r"""
 static struct { volatile uint32_t *mbx; uint32_t session; } cpr;
 static unsigned long g_pts_clamped;
 """ + section("cicaalive/cpr.inc", "static int cpr_clock(", "/* pictures the DSP skipped") + section(
@@ -48,8 +51,8 @@ static unsigned long g_pts_clamped;
 ) + r"""
 static void frame(int ch, int fl, size_t n, unsigned char value) {
     size_t hdr=(fl&3)==F_FIRST ? 8:4;
-    unsigned char *p=a.rx+a.rxn;
-    assert(n<=65535 && a.rxn+hdr+n<=RXCAP);
+    unsigned char *p=a.rx+a.rxr+a.rxn;
+    assert(n<=65535 && a.rxr+a.rxn+hdr+n<=RXCAP);
     p[0]=ch; p[1]=fl; p[2]=n>>8; p[3]=n;
     memset(p+hdr,value,n); a.rxn+=hdr+n;
 }

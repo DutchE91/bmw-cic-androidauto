@@ -28,6 +28,7 @@
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/error.h"
+#include "aa_tls_rx.h"
 
 enum { CH_CONTROL = 0, CH_INPUT = 1, CH_SENSOR = 2, CH_VIDEO = 3 };
 enum { F_FIRST = 1, F_LAST = 2, F_COMPLETE = 3, F_CONTROL = 4, F_ENC = 8 };
@@ -43,12 +44,17 @@ enum { AV_MEDIA_TS = 0x0000, AV_MEDIA = 0x0001, AV_SETUP_REQ = 0x8000, AV_START 
        INPUT_BINDING_REQ = 0x8002, INPUT_BINDING_RESP = 0x8003 };
 
 #define RXCAP 262144
+/* Largest USB frame: 8-byte header + 16-bit payload length. rx is consumed by
+ * advancing rxr; the unread tail is moved to the front only when less than
+ * one such frame (plus one 16 KiB URB) still fits behind it. */
+#define RX_FRAME_MAX (8 + 65535)
+#define RX_COMPACT_AT (RX_FRAME_MAX + 16384)
 typedef struct {
     aa_transport_t *t;
     aa_log_fn lg;
     mbedtls_ssl_context *ssl;       /* set after TLS: frames then encrypted */
     int enc;
-    unsigned char rx[RXCAP]; size_t rxn;
+    unsigned char rx[RXCAP]; size_t rxr, rxn;   /* unread bytes: rx[rxr .. rxr+rxn) */
     unsigned char single[65536], *msg;
     size_t msgn;
     /* Only fragmented streams need storage beyond one read_msg call. */
@@ -58,6 +64,10 @@ typedef struct {
     unsigned long long video_first, frag_first, tls_us, frag_tls_us;
     unsigned long long big_span, big_tls, big_push;
     unsigned long big_count, big_bytes;
+    /* Bytes moved per VRX window: decrypted straight from rx, decrypted by
+     * mbedtls_ssl_read (BIO copy + in-place + copy out), rx compaction,
+     * TLS leftovers copied into tin. */
+    unsigned long long mv_direct, mv_mbed, mv_rxmove, mv_tin, mv_compact_n;
     unsigned long input_count, input_max_us;
     int msg_ch, msg_flags, hd;
     const unsigned char *tin_view; /* borrowed only during synchronous ssl_read */
@@ -130,9 +140,14 @@ static int bio_recv(void *ctx, unsigned char *b, size_t n)
 }
 static void tin_push(aa_t *a, const unsigned char *p, size_t n)
 {
-    if (a->tin_r) { memmove(a->tin, a->tin + a->tin_r, a->tin_w - a->tin_r); a->tin_w -= a->tin_r; a->tin_r = 0; }
+    if (a->tin_r) {
+        memmove(a->tin, a->tin + a->tin_r, a->tin_w - a->tin_r);
+        a->mv_tin += a->tin_w - a->tin_r;
+        a->tin_w -= a->tin_r; a->tin_r = 0;
+    }
     if (a->tin_w + n > sizeof a->tin) n = sizeof a->tin - a->tin_w;
     memcpy(a->tin + a->tin_w, p, n);
+    a->mv_tin += n;
     a->tin_w += n;
 }
 
@@ -168,6 +183,13 @@ static int send_msg(aa_t *a, int ch, int ctrl, int msgid, const unsigned char *b
 static unsigned long long mono_us(void);
 #include "aa_audio.h"
 
+static void rx_consume(aa_t *a, size_t k)
+{
+    a->rxr += k;
+    a->rxn -= k;
+    if (!a->rxn) a->rxr = 0;
+}
+
 /* 1 complete message, 0 timeout, <0 error. Short live polls can also
  * return 2 at a video fragment boundary to service input and ACKs. */
 static int read_msg(aa_t *a, int timeout_ms)
@@ -178,8 +200,9 @@ static int read_msg(aa_t *a, int timeout_ms)
         mono_us() + 1000ULL * timeout_ms : 0;
     for (;;) {
         while (a->rxn >= 4) {
-            int ch = a->rx[0], fl = a->rx[1];
-            size_t sz = ((size_t)a->rx[2] << 8) | a->rx[3];
+            const unsigned char *f = a->rx + a->rxr;
+            int ch = f[0], fl = f[1];
+            size_t sz = ((size_t)f[2] << 8) | f[3];
             size_t hdr = ((fl & F_COMPLETE) == F_FIRST) ? 8 : 4;
             int single = (fl & F_COMPLETE) == F_COMPLETE;
             size_t cap = single ? sizeof a->single - 1 : RXCAP;
@@ -189,8 +212,7 @@ static int read_msg(aa_t *a, int timeout_ms)
                     /* Connect again after Disconnect without re-plugging: the phone may
                        still send encrypted frames of the old session. Drop them instead of
                        failing the new session. */
-                    memmove(a->rx, a->rx + hdr + sz, a->rxn - hdr - sz);
-                    a->rxn -= hdr + sz;
+                    rx_consume(a, hdr + sz);
                     a->lg("V60 skipped stale encrypted frame before TLS");
                     g_aa_stale_frames++;
                     continue;
@@ -231,28 +253,47 @@ static int read_msg(aa_t *a, int timeout_ms)
             }
             if (fl & F_ENC) {
                 unsigned long long t0 = ch == CH_VIDEO ? mono_us() : 0;
-                /* Let the TLS BIO read directly from the assembled USB frame.
-                   The handshake and any leftover bytes still use owned storage. */
+                const unsigned char *pl = f + hdr;
+                size_t left = sz;
                 if (!a->tin_w) {
-                    a->tin_view = a->rx + hdr;
-                    a->tin_w = sz;
-                } else tin_push(a, a->rx + hdr, sz);
-                for (;;) {
-                    int r = mbedtls_ssl_read(a->ssl, a->msg + a->msgn, cap + 1 - a->msgn);
-                    if (r > 0) {
-                        a->msgn += (size_t)r;
-                        if (a->msgn > cap) { a->tin_view = NULL; a->lg("AA rx overflow ch=%d", ch); return -2; }
-                        continue;
-                    }
-                    if (r == MBEDTLS_ERR_SSL_WANT_READ) {
-                        if (a->tin_view && a->tin_w > a->tin_r)
-                            memcpy(a->tin + a->tin_r, a->tin_view + a->tin_r, a->tin_w - a->tin_r);
+                    /* Whole GCM records: decrypt straight from rx into the message. */
+                    size_t outn, used;
+                    int d = aa_tls_rx_direct(a->ssl, pl, left, a->msg + a->msgn, cap + 1 - a->msgn, &outn, &used);
+                    a->msgn += outn;
+                    a->mv_direct += outn;
+                    if (d == AA_TLS_RX_OVERFLOW || a->msgn > cap) { a->lg("AA rx overflow ch=%d", ch); return -2; }
+                    if (d < 0) { a->lg("AA decrypt direct: bad record MAC ch=%d", ch); return -4; }
+                    pl += used;
+                    left -= used;
+                }
+                if (left) {
+                    size_t before = a->msgn;
+                    /* Let the TLS BIO read directly from the assembled USB frame.
+                       The handshake and any leftover bytes still use owned storage. */
+                    if (!a->tin_w) {
+                        a->tin_view = pl;
+                        a->tin_w = left;
+                    } else tin_push(a, pl, left);
+                    for (;;) {
+                        int r = mbedtls_ssl_read(a->ssl, a->msg + a->msgn, cap + 1 - a->msgn);
+                        if (r > 0) {
+                            a->msgn += (size_t)r;
+                            if (a->msgn > cap) { a->tin_view = NULL; a->lg("AA rx overflow ch=%d", ch); return -2; }
+                            continue;
+                        }
+                        if (r == MBEDTLS_ERR_SSL_WANT_READ) {
+                            if (a->tin_view && a->tin_w > a->tin_r) {
+                                memcpy(a->tin + a->tin_r, a->tin_view + a->tin_r, a->tin_w - a->tin_r);
+                                a->mv_tin += a->tin_w - a->tin_r;
+                            }
+                            a->tin_view = NULL;
+                            break;
+                        }
                         a->tin_view = NULL;
-                        break;
+                        { char e[96]; mbedtls_strerror(r, e, sizeof e); a->lg("AA decrypt -0x%04x %s", -r, e); }
+                        return -4;
                     }
-                    a->tin_view = NULL;
-                    { char e[96]; mbedtls_strerror(r, e, sizeof e); a->lg("AA decrypt -0x%04x %s", -r, e); }
-                    return -4;
+                    a->mv_mbed += a->msgn - before;
                 }
                 if (ch == CH_VIDEO) {
                     if (single) a->tls_us = mono_us() - t0;
@@ -260,11 +301,10 @@ static int read_msg(aa_t *a, int timeout_ms)
                 }
             } else {
                 if (a->msgn + sz > cap) { a->lg("AA rx overflow"); return -2; }
-                memcpy(a->msg + a->msgn, a->rx + hdr, sz);
+                memcpy(a->msg + a->msgn, f + hdr, sz);
                 a->msgn += sz;
             }
-            memmove(a->rx, a->rx + hdr + sz, a->rxn - hdr - sz);
-            a->rxn -= hdr + sz;
+            rx_consume(a, hdr + sz);
             a->msg_ch = ch; a->msg_flags = fl;
             if (single) return 1;
             if (fl & F_LAST) {
@@ -290,7 +330,13 @@ static int read_msg(aa_t *a, int timeout_ms)
                 if (now >= deadline) return 0;
                 slice = ((unsigned)(deadline - now) + 999u) / 1000u;
             }
-            r = a->t->recv(a->t->ctx, a->rx + a->rxn, (int)(sizeof a->rx - a->rxn), slice);
+            if (a->rxr && RXCAP - a->rxr - a->rxn < RX_COMPACT_AT) {
+                memmove(a->rx, a->rx + a->rxr, a->rxn);
+                a->mv_rxmove += a->rxn;
+                a->mv_compact_n++;
+                a->rxr = 0;
+            }
+            r = a->t->recv(a->t->ctx, a->rx + a->rxr + a->rxn, (int)(RXCAP - a->rxr - a->rxn), slice);
             if (r < 0) { a->lg("AA transport recv error %d", r); return -1; }
             if (r == 0) {
                 if (deadline) return 0;
@@ -594,11 +640,18 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
         a->big_tls += a->tls_us;
         a->big_bytes += n;
         if (++a->big_count == 20) {
-            a->lg("VRX >=16KiB n=20 avg_bytes=%lu first_frag_to_dispatch_us=%lu tls_us=%lu push_us=%lu",
+            a->lg("VRX >=16KiB n=20 avg_bytes=%lu first_frag_to_dispatch_us=%lu tls_us=%lu push_us=%lu tls_ns_per_byte=%lu",
                   a->big_bytes/20, (unsigned long)(a->big_span/20),
-                  (unsigned long)(a->big_tls/20), (unsigned long)(a->big_push/20));
+                  (unsigned long)(a->big_tls/20), (unsigned long)(a->big_push/20),
+                  a->big_bytes ? (unsigned long)(a->big_tls * 1000ULL / a->big_bytes) : 0UL);
+            /* All channels since the previous line, in KiB. */
+            a->lg("VMOVE KiB direct=%lu mbedtls=%lu rx_compact=%lu (%lu times) tin=%lu",
+                  (unsigned long)(a->mv_direct >> 10), (unsigned long)(a->mv_mbed >> 10),
+                  (unsigned long)(a->mv_rxmove >> 10), (unsigned long)a->mv_compact_n,
+                  (unsigned long)(a->mv_tin >> 10));
             a->big_count = a->big_bytes = 0;
             a->big_push = a->big_span = a->big_tls = 0;
+            a->mv_direct = a->mv_mbed = a->mv_rxmove = a->mv_compact_n = a->mv_tin = 0;
         }
     }
     if (rc == -2 || rc == -3) {
