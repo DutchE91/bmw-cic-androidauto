@@ -653,7 +653,7 @@ out:
 /* Issue 44: the audio manager is CicHighEceUsaSecond on ECE/USA units and CicHighAsnSecond
  * on Japan/Asia units. Any executable named CicHigh*Second is taken. */
 #define PROC_NAME   "CicHigh*Second"
-#define SECOND_FILE "/dev/shmem/aap_second"
+#define SECOND_FILE AAP_SECOND
 #define PROC_HEAD   "CicHigh"
 #define PROC_TAIL   "Second"
 static int proc_match(const char *path)
@@ -703,7 +703,7 @@ static int find_pid(void)
             if (proc_match(x)) {
                 pid = p; n++;
                 lg("process %s: pid %d path %s", PROC_NAME, p, x);
-                {   /* the plugin picks the AA voice connection by it (Asn: 0x33) */
+                {   /* the plugin picks the AA voice route by it (Asn: none, mixed here) */
                     int sf = open(SECOND_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
                     if (sf >= 0) { write(sf, x, strlen(x)); close(sf); }
                 }
@@ -852,10 +852,11 @@ static int aux_main(const char *mode)
 {
     unsigned long a[MAX_BODIES], s[MAX_BODIES];
     int pid, fd, n, ns, spid = 0, rc = 0;
-    if (strcmp(mode, "probe") && strcmp(mode, "dec2") && strcmp(mode, "aux1") && strcmp(mode, "find")) return 2;
+    if (strcmp(mode, "probe") && strcmp(mode, "dec2") && strcmp(mode, "aux1") && strcmp(mode, "find") && strcmp(mode, "who")) return 2;
     lg("aux %s", mode);
     pid = find_pid();
     if (pid <= 0) { lg("RESULT 3 no single %s", PROC_NAME); return 3; }
+    if (!strcmp(mode, "who")) { lg("RESULT 0"); return 0; }   /* only SECOND_FILE: which CIC this is */
     ns = state_read(&spid, s);
     if (ns >= 0 && spid != pid) { lg("state file of pid %d (Second restarted): stale, removed", spid); unlink(STATE_FILE); ns = -1; }
     {
@@ -923,7 +924,7 @@ int main(int argc, char **argv)
         int dec = atoi(argv[2]); unsigned beeps = (unsigned)atoi(argv[3]), secs = (unsigned)atoi(argv[4]);
         if (dec >= 1 && dec <= 3 && beeps <= 9 && secs <= 30) return tone_main(dec, beeps, secs);
     }
-    if (rc == 2 && !g_log) fprintf(stderr, "usage: aadsp aux probe|find|dec2|aux1 [log] | ring <dec> [log] | tone <dec> <beeps> <s> [log]\n");
+    if (rc == 2 && !g_log) fprintf(stderr, "usage: aadsp aux probe|who|find|dec2|aux1 [log] | ring <dec> [log] | tone <dec> <beeps> <s> [log]\n");
     if (g_log) fclose(g_log);
     return rc;
 }

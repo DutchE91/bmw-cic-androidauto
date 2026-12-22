@@ -129,9 +129,18 @@ static int g_usb_media;
 /* v56 AAC1: media ch4 announced as AAC-LC (codec 2) so the phone encodes; raw AUs go
  * to the DSP M4AC path exactly like the working MP4 test video. aac.off -> PCM again. */
 static int g_aac;
+/* Japan/Korea/Asia CIC (CicHighAsnSecond): no connection plays the AA voice there (issues 44/144). */
+static int asn_cic(void)
+{
+    char b[128]; int n, f = open(AAP_SECOND, O_RDONLY);
+    if (f < 0) return 0;                                /* not known: as the other CICs */
+    n = read(f, b, sizeof b - 1); close(f);
+    b[n > 0 ? n : 0] = 0;
+    return strstr(b, "Asn") != 0;
+}
 static void audio_discovery(pb_t *sd)
 {
-    int i;
+    int i, bt_voice;
     /* "Switch Audio" button of the plugin: default (no aaaudio.on) = BT Audio, media ch4 is
        NOT announced, so the phone plays music over Bluetooth A2DP and the CIC keeps its own
        entertainment source. That is the only mode in which the steering-wheel/panel keys,
@@ -139,11 +148,15 @@ static void audio_discovery(pb_t *sd)
        audio over USB -> DSP (as in 1.0). Read at every service discovery, so a change takes
        effect at the next Connect (the plugin disconnects when the button is pressed). */
     g_usb_media=access(AAP_AAUDIO_ON,0)==0;
+    /* Asian CIC in BT Audio: the voice channel ch5 is not announced either, so the phone can play
+       prompts and the Assistant over Bluetooth with the music. */
+    bt_voice=!g_usb_media && asn_cic();
     /* media as PCM: AAPlugin's aadsp ring writer plays it on the music DSP (dra300) */
     g_aac=0;
     for(i=0;i<3;++i) {
         pb_t ch,sub,cfg;
         if(i==0 && !g_usb_media) continue;
+        if(i==1 && bt_voice) continue;
         memset(&ch,0,sizeof ch); memset(&sub,0,sizeof sub);memset(&cfg,0,sizeof cfg);
         pb_u(&cfg,1,i==0?48000:16000);pb_u(&cfg,2,16);pb_u(&cfg,3,i==0?2:1);
         pb_u(&sub,1,(i==0&&g_aac)?2:1);pb_u(&sub,2,i==0?3:i==1?1:2);pb_msg(&sub,3,&cfg);

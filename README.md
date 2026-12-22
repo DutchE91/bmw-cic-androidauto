@@ -121,6 +121,20 @@ What is installed:
 * **Logs**: off by default. With logs on, files are kept on the CIC and moved to the stick
   (`AALOGS/1`, `AALOGS/2`, …) the next time the install stick is plugged in.
 
+### Where the sound comes out
+
+| Mode | Sound | ECE / USA | Asia (Japan, Korea, China) |
+|---|---|---|---|
+| **AA Audio** | Music | CIC's music DSP | CIC's music DSP |
+| | Navigation voice, Assistant | CIC's navigation voice output | Mixed into the music |
+| | System sounds | Mixed into the music | Mixed into the music |
+| **BT Audio** (default) | Music | Bluetooth | Bluetooth |
+| | Navigation voice, Assistant | CIC's navigation voice output | Bluetooth |
+| | System sounds | Not played | Not played |
+
+What plays over Bluetooth is only heard while Bluetooth is the selected audio source on the
+CIC. In BT Audio on ECE / USA units, the voice plays only while AA is on the screen.
+
 Leaving AA (MENU, a car button, the AA exit icon) only hides the picture: the session keeps
 running and comes back at once.
 
