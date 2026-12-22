@@ -64,11 +64,12 @@ An empty file in `AAPSET/` on the stick; the installer copies it to `/mnt/hbdebu
 
 - the P3b decoder, since FULL7;
 - with FULL11d: AA returning after PDC (3 of 3), the fast AES-GCM, AA Audio, 28 to 29 fps. The first picture took 32.6 s,
-  of which 24 s was waiting for the CIC's USB.
+  of which 24 s was waiting for the CIC's USB;
+- FULL11f: the author reports that everything works, on 2026-12-22. No logs were collected, so there are no measurements, and it
+  is not known whether the repeated main menu jump was ever needed. FULL11d's BACK had failed in 5 of 6 tries.
 
 **Not tested in a car:**
 
-- FULL11f itself, so its new BACK handling and the repeated main menu jump. FULL11d's BACK failed in 5 of 6 tries;
 - every other HmiMain version, and the other four DSP images. Their address tables were only compared with upstream's and the
   CarPlay port's;
 - the TUI video guard on other builds, and the installer's rollback on a real CIC (only simulated on a PC).
