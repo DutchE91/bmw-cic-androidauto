@@ -28,6 +28,7 @@ code = r'''
 #include "mbedtls/pk.h"
 #include "test/certs.h"
 #include "aa_tls_rx.h"
+#include "aa_gcm_fast.h"
 
 typedef struct { unsigned char b[4 << 20]; size_t r, w; } pipe_t;
 static pipe_t c2s, s2c;
@@ -124,6 +125,8 @@ int main(void) {
       assert(aa_tls_rx_direct(&cli, wire, n, out, 100, &o, &u) == 0 && o == 100 && u == n);
       n = record(plain, 100); memcpy(wire, s2c.b, n); s2c.r = s2c.w = 0; wire[n - 1] ^= 1;
       assert(aa_tls_rx_direct(&cli, wire, n, out, sizeof out, &o, &u) == AA_TLS_RX_BAD_MAC && u == 0); }
+    printf("kernel %s\n", aa_gcm_kernel());
+    assert(!strcmp(aa_gcm_kernel(), "c"));
     printf("PASS direct GCM: whole, batched, split-to-mbedTLS-and-back, overflow, bad tag\n");
 
     /* Host timing only (not SH4): 200 pre-encrypted 16 KiB records per path. The
@@ -154,8 +157,8 @@ with TemporaryDirectory() as tmp:
            if f.name not in ('net_sockets.c', 'timing.c')]
     cfg = root / 'src/libcicaa'
     # The project config has no platform entropy: the test seeds the DRBG itself.
-    subprocess.run(['gcc', '-std=c99', '-O2', '-w', '-I' + str(cfg), '-I' + str(m / 'include'),
+    subprocess.run(['gcc', '-std=c99', '-O2', '-w', '-static', '-I' + str(cfg), '-I' + str(m / 'include'),
                     '-I' + str(m / 'library'), '-I' + str(m / 'tests/include'),
-                    '-DMBEDTLS_CONFIG_FILE=<cicaa_config.h>', 't.c', str(cfg / 'aa_tls_rx.c'),
+                    '-DMBEDTLS_CONFIG_FILE=<cicaa_config.h>', 't.c', str(cfg / 'aa_tls_rx.c'), str(cfg / 'aa_gcm_fast.c'),
                     str(m / 'tests/src/certs.c'), *map(str, lib), '-o', 't.exe'] + (['-lws2_32'] if os.name == 'nt' else []), cwd=t, check=True, capture_output=True)
     subprocess.run([t / 't.exe'], check=True)

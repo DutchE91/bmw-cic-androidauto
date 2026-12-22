@@ -29,6 +29,7 @@
 #include "mbedtls/pk.h"
 #include "mbedtls/error.h"
 #include "aa_tls_rx.h"
+#include "aa_gcm_fast.h"
 
 enum { CH_CONTROL = 0, CH_INPUT = 1, CH_SENSOR = 2, CH_VIDEO = 3 };
 enum { F_FIRST = 1, F_LAST = 2, F_COMPLETE = 3, F_CONTROL = 4, F_ENC = 8 };
@@ -1071,6 +1072,8 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
     if (rc != 0) { lg("AA TLS did not finish"); goto out; }
     lg("AA TLS_OK %s %s verify=0x%x", mbedtls_ssl_get_version(&ssl), mbedtls_ssl_get_ciphersuite(&ssl),
        (unsigned)mbedtls_ssl_get_verify_result(&ssl));
+    (void)aa_gcm_fast_init();
+    lg("AA GCM receive kernel: %s", aa_gcm_kernel());
     stage = 2;
     snprintf(summary, sn, "TLS OK %s", mbedtls_ssl_get_ciphersuite(&ssl));
 

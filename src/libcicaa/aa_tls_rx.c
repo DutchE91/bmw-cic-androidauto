@@ -8,6 +8,7 @@
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #include <string.h>
 #include "aa_tls_rx.h"
+#include "aa_gcm_fast.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/gcm.h"
 #include "ssl_misc.h"
@@ -37,6 +38,7 @@ int aa_tls_rx_direct(mbedtls_ssl_context *ssl, const unsigned char *in, size_t n
 {
     mbedtls_gcm_context *g = direct_gcm(ssl);
     size_t o = 0, w = 0;
+    int fast = aa_gcm_fast_init() == 0;
     *outn = *used = 0;
     if (!g) return AA_TLS_RX_FALLBACK;
     while (n - o >= REC_HDR) {
@@ -56,9 +58,13 @@ int aa_tls_rx_direct(mbedtls_ssl_context *ssl, const unsigned char *in, size_t n
         memcpy(aad, ssl->in_ctr, 8);
         aad[8] = r[0]; aad[9] = r[1]; aad[10] = r[2];
         aad[11] = (unsigned char)(plen >> 8); aad[12] = (unsigned char)plen;
-        rc = mbedtls_gcm_auth_decrypt(g, plen, nonce, 12, aad, 13,
-                                      r + REC_HDR + EXPLICIT_IV + plen, TAG,
-                                      r + REC_HDR + EXPLICIT_IV, out + w);
+        if (fast)
+            rc = aa_gcm_fast_decrypt(g, nonce, aad, 13, r + REC_HDR + EXPLICIT_IV, plen,
+                                     r + REC_HDR + EXPLICIT_IV + plen, out + w);
+        else
+            rc = mbedtls_gcm_auth_decrypt(g, plen, nonce, 12, aad, 13,
+                                          r + REC_HDR + EXPLICIT_IV + plen, TAG,
+                                          r + REC_HDR + EXPLICIT_IV, out + w);
         if (rc) { *outn = w; *used = o; return AA_TLS_RX_BAD_MAC; }
         for (i = 8; i > 0; i--) if (++ssl->in_ctr[i - 1]) break;
         w += plen;
