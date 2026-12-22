@@ -11,6 +11,16 @@
 # Report: AAUNINSTALL.TXT on the stick. Nothing else on the CIC is touched.
 PATH=/bin:/usr/bin:/sbin:/usr/sbin:/opt/bin:/mnt/EFS_RO/opt/bin:/mnt/EFS_RO/bin:/proc/boot
 export PATH
+# Some CICs have no rmdir in PATH (car 2026-12-20: "rmdir: not found" -> BACKUP_DIR_FAILED). Same meaning:
+# remove only an empty directory.
+if ! type rmdir >/dev/null 2>&1; then
+ rmdir() {
+  for RD in "$@"; do
+   for RF in "$RD"/* "$RD"/.[!.]*; do [ -e "$RF" ] && { echo "rmdir: $RD: not empty"; return 1; }; done
+   rm -r "$RD" || return 1
+  done
+ }
+fi
 USB=/fs/usb0
 MARK="$USB/AAPUNINST"
 LOG="$USB/AAUNINSTALL.TXT"
@@ -24,6 +34,13 @@ flush() { /bin/sync 2>/dev/null; sync 2>/dev/null; }
 trap 'flush' EXIT
 date 2>/dev/null
 CHANGED=0
+
+# The HDD can be mounted later than the stick is run.
+I=0
+while [ ! -d /mnt/hbdebug ] && [ "$I" -lt 60 ]; do
+ [ "$I" = 0 ] && echo "HDD_WAIT up to 60 s"
+ sleep 1; I=$((I+1))
+done
 
 # reboot helper: keep a copy in /tmp before the HDD folder goes away
 if [ -f "$DIR/dspload" ]; then cp "$DIR/dspload" "$V" && chmod 755 "$V"

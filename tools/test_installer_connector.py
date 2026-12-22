@@ -1,4 +1,4 @@
-"""Installer's automatic MOST connector id (0 <-> 124), in an isolated tree with mocked CIC tools."""
+"""Installer's MOST connector id: by build on the 2009 CICs, automatic (0 <-> 124) on the others, in an isolated tree with mocked CIC tools."""
 from pathlib import Path
 import tempfile
 import subprocess
@@ -19,7 +19,7 @@ mount() { case "$1" in -uw|-ur) return 0;; -u) return 1;; *) echo EFS_RO;; esac;
 helper = """#!/bin/sh
 case "$1" in
  verify) cmp -s "$2" "$3";;
- image) [ "$2" = 2363004 ];;
+ image) [ "$2" = "${DSP:-2363004}" ];;
  patch) echo image > "$2";;
  sysreboot) rm -f dev/shmem/aap.reboot_pending; echo reboot >> reboots;;
  *) exit 0;;
@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ("dspload", "cpldsp/dspload"):
         (pay/name).write_bytes(helper.encode())
     ct.write_bytes(coding.encode()); ct.chmod(0o755)
-    for name in ("AAPlugin.so","libcicaa.so","libaahmi.so","aadsp","cicaalive","cpldsp/h264blob_2363004.bin"):
+    for name in ("AAPlugin.so","libcicaa.so","libaahmi.so","aadsp","cicaalive","cpldsp/h264blob_2363004.bin","cpldsp/h264blob_2026684.bin"):
         (pay/name).write_text("new")
     for name in ("AAPlugin.xml", "AAPlugin.manifest"):
         (pay/name).write_bytes((root/"src/plugin"/name).read_bytes())
@@ -50,10 +50,10 @@ with tempfile.TemporaryDirectory() as tmp:
     def reboots():
         f = base/"reboots"
         return len(f.read_text().splitlines()) if f.exists() else 0
-    def run(rh="AKTIV", is_loaded=False):
+    def run(rh="AKTIV", is_loaded=False, dsp="2363004"):
         loaded.unlink(missing_ok=True)
         if is_loaded: loaded.write_text("1")
-        r = subprocess.run([bash], input=(mock+"export RH="+rh+"\n"+src).encode(),
+        r = subprocess.run([bash], input=(mock+"export RH="+rh+" DSP="+dsp+"\n"+src).encode(),
                            cwd=base, capture_output=True, timeout=120)
         log = (usb/"AAINSTALL.TXT").read_text()
         assert r.returncode == 0, (r.returncode, r.stderr, log[-1500:])
@@ -83,4 +83,27 @@ with tempfile.TemporaryDirectory() as tmp:
     (usb/"connector.txt").write_bytes(b"0\r\n")
     log = run()                                    # connector.txt on the stick always wins, no check
     assert "CONNECTOR 0 (stick)" in log and "PLUGIN_WAIT" not in log and flash_id() == "0" and reboots() == 7
-print("PASS connector auto id: wait, REMOTE_HMI gate, try, give up, re-arm, keep found id, stick override")
+    # 2009 CICs: loaded with 0 but not listed (issue 159), "0 ok" of 1.1.3 kept on the HDD
+    (usb/"connector.txt").unlink()
+    auto.write_text("0 ok\n")
+    old = dict(is_loaded=True, dsp="2026684")
+    prof = hdd/"hmi_profile.txt"
+    log = run(**old)                               # profile not known yet: the DSP image decides
+    assert "CONNECTOR 124 (build)" in log and flash_id() == "124" and reboots() == 8
+    prof.write_text("B1003-500-0947B (Build 51)\n")
+    log = run(**old)
+    assert "CONNECTOR 124 (build)" in log and flash_id() == "124" and reboots() == 8
+    prof.write_text("B0909-500-0920E (Build 84)\n")
+    log = run(**old)
+    assert "CONNECTOR 137 (build)" in log and flash_id() == "137" and reboots() == 9
+    log = run(**old)                               # settled: no more restarts
+    assert flash_id() == "137" and reboots() == 9
+    (usb/"connector.txt").write_bytes(b"99\r\n")
+    run(**old); (usb/"connector.txt").unlink()
+    log = run(**old)                               # an id forced once stays without the file
+    assert "CONNECTOR 99 (build)" in log and flash_id() == "99" and reboots() == 10
+    prof.write_text("B1107-501-1123L (Build 32)\n")
+    auto.write_text("0 ok\n")
+    log = run(is_loaded=True)                      # other builds, as before: the id that loads is kept
+    assert "PLUGIN_LOADED connector 99" in log and "(build)" not in log and flash_id() == "99" and reboots() == 11   # hd.on is back
+print("PASS connector auto id: wait, REMOTE_HMI gate, try, give up, re-arm, keep found id, stick override, 2009 builds")

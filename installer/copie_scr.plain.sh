@@ -349,6 +349,7 @@ fi
 # HmiMain is not a file on the CIC (it lives in the second boot image), so the raw flash
 # is copied (read only): tools/hmi_profile.py --extract fs0.img HmiMain
 # hmi_profile.txt (written by the plugin) says which profile matched at its last run.
+HP=
 [ -f "$DIR/hmi_profile.txt" ] && { read HP < "$DIR/hmi_profile.txt"; echo "HMI_PROFILE $HP"; }
 # Slow (minutes): only when the stick asks for it with an AAP/dumpflash file.
 if [ -f "$PAY/dumpflash" ]; then
@@ -358,9 +359,11 @@ fi
 
 # ---- 2b. plugin on flash ----
 prog "70 INSTALLING PLUGIN"
-# MOST connector id of the plugin manifest (payload: 0). Some firmwares (HmiMain B1003-500-0947B
-# Build 51: E82/E90/E91) only list the menu entry with 124. Order: connector.txt in the stick root,
-# else the id this installer found working before ($AUTO), else the payload's.
+# MOST connector id of the plugin manifest (payload: 0). The 2009 HmiMains (B1003-500-0947B Build 51,
+# B0909-500-0920E Build 84) load the plugin with 0 but make no menu entry ("Application had no valid
+# id."), so "loaded" says nothing there: they get a non-zero id, 124 or 137 (cars, issues 42, 95, 130).
+# Order: connector.txt in the stick root, else the build's id, else the id this installer found working
+# before ($AUTO), else the payload's.
 # $AUTO holds "<id> <state>": ok, try:<id before> (the other id is on test), gave_up (neither loaded).
 AUTO="$DIR/connector_auto.txt"
 set_id() {
@@ -401,11 +404,24 @@ done
 AID=; AST=
 [ -f "$AUTO" ] && read AID AST < "$AUTO"
 case "$AID" in ''|*[!0-9]*) AID=; AST=;; esac
+# The profile is only known after the plugin's first run; until then the DSP image tells a 2009 CIC.
+BID=
+case "$HP" in
+ B1003-500-0947B*) BID=124;;
+ B0909-500-0920E*) BID=137;;
+ ''|UNKNOWN*) [ "$DSPSIZE" = 2026684 ] && BID=124;;
+esac
+if [ -z "$CN_SRC" ] && [ -n "$BID" ]; then
+ CN=$BID; CN_SRC=build
+ # a non-zero id already on the flash stays (an earlier connector.txt), but the 124 of a first install
+ # gives way to the build's own once the profile is known
+ if manifest_id "$TARGET/AAPlugin.manifest" && [ "$MI" != 0 ] && [ "$MI" != 124 ]; then CN=$MI; fi
+fi
 if [ -z "$CN_SRC" ] && [ -n "$AID" ]; then CN=$AID; CN_SRC=auto; fi
 [ -n "$CN" ] && { set_id "$CN"; echo "CONNECTOR $CN ($CN_SRC)"; }
 # Did this plugin load in this boot? Only asked when the flash already holds this payload, so a
 # missing menu is not a pending install. The plugin writes $LOADED at start (RAM: gone at reboot).
-if [ ! -f "$RESTART" ] && [ "$CN_SRC" != stick ] && "$V" verify "$TARGET/AAPlugin.so" "$PAY/AAPlugin.so" &&
+if [ ! -f "$RESTART" ] && [ "$CN_SRC" != stick ] && [ "$CN_SRC" != build ] && "$V" verify "$TARGET/AAPlugin.so" "$PAY/AAPlugin.so" &&
    "$V" verify "$TARGET/AAPlugin.xml" "$PAY/AAPlugin.xml" && manifest_id "$TARGET/AAPlugin.manifest"; then
  CUR=$MI
  I=0
