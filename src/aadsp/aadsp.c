@@ -703,7 +703,7 @@ static int find_pid(void)
             if (proc_match(x)) {
                 pid = p; n++;
                 lg("process %s: pid %d path %s", PROC_NAME, p, x);
-                {   /* the plugin picks the AA voice connection by it (Asn: 0x33) */
+                {   /* the plugin picks the AA voice route by it (Asn: none, mixed here) */
                     int sf = open(SECOND_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
                     if (sf >= 0) { write(sf, x, strlen(x)); close(sf); }
                 }

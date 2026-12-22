@@ -1040,24 +1040,27 @@ static volatile int g_aux_job_connect = 0;
  * 0x31 (eSRC_SDS) + FABSDS only reached the speakers with SVS (issues 44/31). Car OK. */
 #define SPEECH_CONN_MIC   0x2E
 #define SPEECH_CONN_VOICE 0x58
-/* Japan/Asia CICs (CicHighAsnSecond): no AFA navigation, so nothing answers 0x58 and FABNavi
- * stays silent (issue 44). 0x33 = eSRC_TTS -> speakers, same CIC source (FBlock 0xCE) as 0x31,
- * which those cars do answer. aadsp writes the Second's path at plugin start. Untested in a car. */
-#define SPEECH_CONN_VOICE_ASN 0x33
-static int voice_conn() {
-    static int c = 0;
-    if (c) return c;
+/* Japan/Korea/Asia CICs (CicHighAsnSecond) have no usable voice connection: nothing answers 0x58
+ * (no AFA navigation, FABNavi stays silent) and 0x33 (eSRC_TTS) is refused every time (issues
+ * 44/144). None is requested there: in AA Audio mode aadsp mixes ch5 into the media, in BT Audio
+ * mode the voice is discarded (voice_unplayable). aadsp writes the Second's path when it looks
+ * for it (AA Audio mode); until then the CIC counts as not Asian. */
+static bool asn_cic() {
+    static int known = 0;                              /* 1 = no, 2 = yes */
+    if (known) return known == 2;
     char b[128] = {0};
     int f = open("/dev/shmem/aap_second", O_RDONLY);
-    if (f < 0) return SPEECH_CONN_VOICE;              /* not known yet: ask again next time */
+    if (f < 0) return false;                           /* not known yet: ask again next time */
     int n = read(f, b, sizeof b - 1); close(f);
-    if (n <= 0) return SPEECH_CONN_VOICE;
-    c = SPEECH_CONN_VOICE;
+    if (n <= 0) return false;
+    int k = 1;
     for (int i = 0; i + 2 < n; ++i)
-        if (b[i] == 'A' && b[i + 1] == 's' && b[i + 2] == 'n') { c = SPEECH_CONN_VOICE_ASN; break; }
-    alog_val("speech: voice connection for this CIC", c);
-    return c;
+        if (b[i] == 'A' && b[i + 1] == 's' && b[i + 2] == 'n') { k = 2; break; }
+    known = k;
+    alog_val("speech: Asian CIC, no voice connection", k == 2);
+    return k == 2;
 }
+static int voice_conn() { return asn_cic() ? 0 : SPEECH_CONN_VOICE; }   /* 0 = none */
 static void dsess_rebuild(const char* why);
 static int speech_conn(int want) {
     return want == 2 ? voice_conn() : want ? SPEECH_CONN_MIC : 0;
@@ -1081,6 +1084,7 @@ static int speech_scope() { return g_dra_mode ? g_aa_polling : g_live_disp; }
 enum { SP_IDLE = 0, SP_REQ, SP_ON, SP_REL };
 static struct { int st, conn, tries; unsigned short h; long since, last_want, retry_at; int want_conn; } g_sp;
 static fn_vint g_aa_voice_conn = 0;            /* libcicaa: cicaa_voice_connection (optional) */
+static fn_vint g_aa_voice_drop = 0;            /* libcicaa: cicaa_voice_drop (optional) */
 static fn_vint g_aa_mic_conn = 0;              /* libcicaa: cicaa_mic_connection (optional): mic voice detection gate */
 static void dsess_rebuild(const char* why);
 static int speech_in_flight() { return g_sp.st == SP_REQ || g_sp.st == SP_REL; }
@@ -1090,18 +1094,21 @@ static volatile unsigned long g_ptt_at;
 static int speech_target() {
     if (!speech_scope() || !g_aa_speech_want) return 0;
     int want = g_aa_speech_want();
-    // ASN refuses TTS 0x33. The AA Audio writer consumes ch5 directly.
-    if (want == 2 && g_dra_mode && voice_conn() == SPEECH_CONN_VOICE_ASN) return 0;
     unsigned long at = g_ptt_at;
     if (!want && at && g_live_disp && (unsigned long)mono_ms() - at < SPEECH_PTT_MS)
         return SPEECH_CONN_MIC;
     return speech_conn(want);
 }
+/* AA voice wanted (2) but no connection will come for it: libcicaa discards it, or the unplayed
+ * PCM keeps the voice "wanted" for the rest of the session (issue 144). */
+static int voice_unplayable(int want) {
+    return want == 2 && (asn_cic() || (g_sp.tries >= SPEECH_TRIES && g_sp.want_conn == voice_conn()));
+}
 /* aux_thread: does aux_tick have speech work to do? */
 static int speech_needs_tick() {
     if (speech_in_flight()) return 1;
     int t = speech_target(), held = g_sp.st == SP_ON ? g_sp.conn : 0;
-    if (t == held) return 0;
+    if (t == held) return g_sp.tries && t != g_sp.want_conn;   /* episode over: speech_apply clears the refusals */
     return !(t && t == g_sp.want_conn && g_sp.tries >= SPEECH_TRIES);   /* given up for this episode */
 }
 static void speech_voice_gate(int conn, int on) {
@@ -1375,7 +1382,7 @@ static void dsess_apply() {
             unlink(DRA_SIGNAL_FLAG);
             g_dsess_pid = spawnl(P_NOWAIT, AAP_AADSP, AAP_AADSP, "ring", g_dsess_path == 1 ? "3" : "1",
                                  g_logs ? AAP_LOGDIR "/aadsp.log" : "",
-                                 voice_conn() == SPEECH_CONN_VOICE_ASN ? "mix-voice" : "", (char*)0);
+                                 asn_cic() ? "mix-voice" : "", (char*)0);
             if (g_dsess_pid < 0) g_dsess_pid = 0;
             g_dsess_ms = mono_ms(); alog_val("dsp audio: writer pid", g_dsess_pid);
             return;
@@ -1572,6 +1579,7 @@ static void* aux_thread(void*) {
         int d = g_live_disp;
         if (d != disp) { disp = d; g_ptt_state = 0; if (g_aa_mic_hold) g_aa_mic_hold(d); }
         int want = speech_scope() && g_aa_speech_want ? g_aa_speech_want() : 0;
+        if (g_aa_voice_drop) g_aa_voice_drop(voice_unplayable(g_aa_speech_want ? g_aa_speech_want() : 0));
         /* AA picture back (not the first one of the session) in AA audio mode: another
            source (radio, CD...) may have taken the speakers meanwhile -> connection again. */
         if (d && !shown_once) shown_once = 1;
@@ -1931,6 +1939,7 @@ static bool connect_aa(bmw::PluginApp* app, int automatic) {
         g_aa_speech_want = (fn_int)dlsym(h, "cicaa_speech_want");
         g_aa_voice_conn = (fn_vint)dlsym(h, "cicaa_voice_connection");  /* optional: FABNavi only under 0x58 */
         if (g_aa_voice_conn) g_aa_voice_conn(0);                         /* arms the gate before the first prompt */
+        g_aa_voice_drop = (fn_vint)dlsym(h, "cicaa_voice_drop");
         g_aa_mic_conn = (fn_vint)dlsym(h, "cicaa_mic_connection");
         if (g_aa_mic_conn) g_aa_mic_conn(0);
         g_aa_lost = (fn_int)dlsym(h, "cicaa_lost");

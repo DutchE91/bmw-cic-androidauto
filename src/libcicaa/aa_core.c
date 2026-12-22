@@ -353,6 +353,13 @@ void cicaa_voice_connection(int on)
     g_voice_gate = 1; if (on && !g_voice_conn) g_voice_conn_ms = mic_ms(); g_voice_conn = on != 0;
     if (g_mic_lg) g_mic_lg("voice: connection 0x58 %s", on ? "granted" : "released");
 }
+/* Plugin: 1 while the AA voice has no connection to play on, so it is discarded instead of kept. */
+void cicaa_voice_drop(int on)
+{
+    if (g_voice_drop == (on != 0)) return;
+    g_voice_drop = on != 0;
+    if (g_mic_lg) g_mic_lg("voice: %s", on ? "no connection for it, FABNavi copy discarded" : "discard off");
+}
 static void pb_s32(pb_t *p, int f, int v)          /* int32 varint, negative = 10 bytes */
 {
     unsigned long lo = (unsigned long)v; int i;

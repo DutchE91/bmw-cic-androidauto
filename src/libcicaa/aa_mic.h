@@ -121,6 +121,7 @@ static volatile unsigned g_voice_route_ms;
  * suspect of a CIC reset at a navigation prompt (2026-12-16, 25 fps load). The PCM waits in
  * the ring meanwhile. g_voice_gate stays 0 with an older plugin that never calls it. */
 static volatile int g_voice_gate, g_voice_conn;
+static volatile int g_voice_drop;   /* plugin: no voice connection will come (refused / Asian CIC) -> discard the PCM */
 static volatile unsigned g_voice_conn_ms;
 static int voice_may_write(void) { return !g_voice_gate || g_voice_conn; }
 
@@ -133,7 +134,7 @@ static void *voice_thread(void *arg)
     (void)arg;
     if (g_voice_gate && !g_voice_conn && g_mic_lg) g_mic_lg("voice: waiting for connection 0x58 before FABNavi");
     while (g_play_run && !voice_may_write()) {                          /* FABNavi untouched until 0x58 */
-        if (g_aring && g_speech_want == 1) g_play_rpos = g_aring->wpos[1];   /* drop the listening beep */
+        if (g_aring && (g_speech_want == 1 || g_voice_drop)) g_play_rpos = g_aring->wpos[1];   /* drop the listening beep / unplayable voice */
         usleep(10000);
     }
     rpos = g_play_rpos;
@@ -171,6 +172,7 @@ static void *voice_thread(void *arg)
             usleep(10000); continue;
         }
         if (!voice_may_write()) {                                       /* 0x58 not granted (yet / any more) */
+            if (g_voice_drop) { rpos = w; g_play_rpos = rpos; }
             g_play_prefill_ms = mic_ms(); usleep(10000); continue;
         }
         if (mic_ms() - g_voice_route_ms < VOICE_ROUTE_MS && !(g_voice_gate && mic_ms() - g_voice_conn_ms >= 100u)) {   /* settling */
@@ -229,6 +231,7 @@ static void speech_tick(void)
     if (g_aring) {
         unsigned w1 = g_aring->wpos[1];
         if (w1 != g_last_w1) { g_last_w1 = w1; g_last_voice_ms = now; }
+        if (g_play_run && !g_play_alive) g_play_rpos = w1;               /* the device did not open: nobody plays this prompt */
         voice = g_aring->active[1] || (g_play_run && w1 != g_play_rpos) ||
                 now - g_last_voice_ms < 1000 || now - g_last_play_ms < 600;
     }
