@@ -14,6 +14,11 @@ int cicaaf_gcm_crypt_and_tag(void *c, int mode, size_t n, const unsigned char *i
 int cicaaf_gcm_auth_decrypt(void *c, size_t n, const unsigned char *iv, size_t ivn, const unsigned char *ad, size_t adn,
                             const unsigned char *tag, size_t tagn, const unsigned char *in, unsigned char *out);
 
+int aa_gcm_fast_init(void);              /* aa_gcm_fast.c, built with the names and layout of the fast copy */
+const char *aa_gcm_kernel(void);
+int aa_gcm_fast_decrypt(const void *g, const uint8_t iv[12], const uint8_t *aad, size_t aadlen, const uint8_t *in, size_t len,
+                        const uint8_t tag[16], uint8_t *out);     /* 0 ok, 1 not for it, -2 wrong tag (out cleared) */
+static int g_kernel = 0;
 static int g_fast = 0;              /* for contexts made from now on; an existing one keeps its own */
 
 void cicaa_gcm_init(cicaa_gcm_context *c)
@@ -59,6 +64,11 @@ int cicaa_gcm_auth_decrypt(cicaa_gcm_context *c, size_t n, const unsigned char *
                            const unsigned char *ad, size_t adn, const unsigned char *tag, size_t tagn,
                            const unsigned char *in, unsigned char *out)
 {
+    if (g_kernel && c->fast && ivn == 12 && tagn == 16) {
+        int rc = aa_gcm_fast_decrypt(c->u.fast, iv, ad, adn, in, n, tag, out);
+        if (rc == 0) return 0;
+        if (rc < 0) return MBEDTLS_ERR_GCM_AUTH_FAILED;
+    }
     return c->fast ? cicaaf_gcm_auth_decrypt(c->u.fast, n, iv, ivn, ad, adn, tag, tagn, in, out)
                    : mbedtls_gcm_auth_decrypt(&c->u.old, n, iv, ivn, ad, adn, tag, tagn, in, out);
 }
@@ -84,8 +94,17 @@ static int fast_check(void)
     cicaa_gcm_free(&o); cicaa_gcm_free(&f);
     return ok;
 }
+const char *cicaa_gcm_kernel(int want)
+{
+    g_kernel = 0;
+    if (!want) return "mbed TLS (sh4crypto.off)";
+    if (!g_fast) return "mbed TLS (fast crypto is off)";
+    g_kernel = aa_gcm_fast_init() == 0;
+    return aa_gcm_kernel();
+}
 int cicaa_gcm_select(int want)
 {
+    g_kernel = 0;
     g_fast = 0;
     if (!want) return 0;
     if (!fast_check()) return -1;

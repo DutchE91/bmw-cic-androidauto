@@ -18,6 +18,9 @@ typedef struct {
 
 /* Before a session. want: 0 old, 1 fast. Returns what is used: 1 fast, 0 old, -1 old because fast failed its check. */
 int cicaa_gcm_select(int want);
+/* FULL11g: open records with upstream's block kernel (aa_gcm_fast.c, SH4 assembler), only in fast sessions and only after it
+ * gave the same as mbed TLS in its self-test. want 0: off. Returns its name for the log. */
+const char *cicaa_gcm_kernel(int want);
 
 void cicaa_gcm_init(cicaa_gcm_context *c);
 void cicaa_gcm_free(cicaa_gcm_context *c);

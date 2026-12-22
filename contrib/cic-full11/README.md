@@ -1,7 +1,9 @@
-# CIC FULL11f: Android Auto on the CarPlay port's picture route, one build for all known CIC HIGH versions
+# CIC FULL11g: Android Auto on the CarPlay port's picture route, one build for all known CIC HIGH versions
 
 A complete, separately built variant of AAPlugin for the BMW CIC HIGH, kept here as **source for reference and
 cherry-picking**. It does not replace or change anything outside `contrib/cic-full11`.
+
+**FULL11g has not been in a car yet.** FULL11f, the version before it, works in the author's car (see "What has been tested").
 
 It started from AAPlugin 1.1.2 and took code from `beterFlowControl` up to 2026-12-21 and from the CarPlay port
 (bmw-cic-mmi). It is **not** rebased onto the current `beterFlowControl` head (loader split, `libaahmi`, B0909 Build 84).
@@ -15,19 +17,32 @@ No binaries, certificates, keys, BMW firmware or DSP images, third-party source 
 | Picture | 1280x720 stream, top 1280x480 shown 1:1 on Carmine layer L1 through `libcicplay`'s RGB route | `src/libcicaa/aa_video_cpl.c`, `src/plugin/AAPlugin.cpp` (`cpl_*`) |
 | HmiMain versions | 22 profiles; the plugin recognises the build itself and calls no address it has not checked | `src/plugin/iba_profiles.h`, `cic_builds.h` |
 | DSP images | 5 DM642 images: 2356132, 2363004, 2362340, 2362232, 2026684 | `decoder/`, `src/cpldspload/dspload.c` |
-| Decoder | P3b: CAVLC slice parsing in C for c64avc, packed two-load VLC lookup, hot loops in L2 | `decoder/patches/` |
+| Decoder | P3b: CAVLC slice parsing in C for c64avc, packed two-load VLC lookup, hot loops in L2. New in FULL11g: upstream's C64x linear assembly for residual blocks and ue(v), and its strip copy for skipped macroblocks, adapted to this decoder's bit reader | `decoder/patches/` |
 | Camera / PDC | AA gives the screen to the reverse camera, PDC or night vision, and comes back by itself | `src/plugin/cic_camguard.h`, `aa_screen.h` |
 | TUI video guard | HmiMain's own video request is dropped while AA runs | `src/plugin/cic_extras.h` |
 | GPS | position with speed, course and altitude to the phone | `src/plugin/cic_extras.h`, `src/libcicaa/aa_core.c` |
 | Leaving AA | BACK held for 0.8 s and let go opens the BMW main menu; the session, sound and decoder go on | `src/plugin/aa_screen.h`, `aa_hardkeys.h` |
 | No picture | the display is started again, at most four times, then the plugin page opens | `src/plugin/AAPlugin.cpp` (`aa_poll_thread`) |
-| Phone link | the faster AES-GCM of `beterFlowControl`, checked against the old one before each session | `src/libcicaa/cicaa_gcm*` |
+| Phone link | the faster AES-GCM of `beterFlowControl`, checked against the old one before each session. New in FULL11g: the SH-4 receive kernel and direct TLS record decryption of upstream PR 147 | `src/libcicaa/cicaa_gcm*`, `aa_gcm_*`, `aa_tls_rx.*` |
+| Fewer copies | new in FULL11g: records are decrypted straight into the message, the receive buffer is no longer moved up after each frame, and a picture is handed to the video queue instead of being copied | `src/libcicaa/aa_core.c`, `aa_video.c` |
 | Sound | BT Audio, or AA Audio through the music DSP | `src/aadsp/aadsp.c`, `src/plugin/aa_dspaudio.h` |
 | USB | recovery of a stuck io-usb and reconnecting by itself | `src/libcicaa/aa_usb_recover.c` |
 | UI | 19 languages, following the CIC's own language | `src/plugin/aap_i18n.h` |
 | Installer | one transaction with backups; a failed or interrupted installation is rolled back | `installer/` |
 
-### BACK in FULL11f
+### New in FULL11g
+
+- **AA Audio leak** (upstream PR 151): `dspipc_destroy` gets the handle itself. This car's log showed `destroy rc=5` before the fix.
+- **SH-4 AES-GCM and direct TLS receive** (upstream PR 147), on top of this build's two selectable AES-GCM copies. The assembler is
+  used only after it gave the same as mbed TLS in its self-test. PR 147's assembly of pictures inside the shared ring and its
+  `cicaalive` changes are not taken over: here `libcicplay.so` owns that ring.
+- **C64x CAVLC** (upstream): blocks the assembly cannot finish (long escapes, the last bytes of a slice, 8x8 transform) are parsed
+  again by the P3b C code.
+
+`cicaa.log` names the kernel in use at each connection and every 300 pictures how much was decrypted directly, the time per byte and
+the copies. `plugin.log` names the decoder.
+
+### BACK, since FULL11f
 
 Until FULL11d the main menu opened while BACK was still held. HmiMain then took the release as "page back" and showed the
 AA page again. Now the key hook (`CTerminalUIInputHandler::handleKeyCode`) keeps both the press and the release from
@@ -54,7 +69,11 @@ An empty file in `AAPSET/` on the stick; the installer copies it to `/mnt/hbdebu
 | `tuikeys.off` | iDrive keys from the TerminalUI parcel on 2010 builds |
 | `usbrec.off` | USB recovery and reconnecting |
 | `aadsp.off` | AA Audio through the music DSP |
-| `fastcrypto.off` | the faster AES-GCM |
+| `fastcrypto.off` | the faster AES-GCM (and with it the SH-4 kernel) |
+| `sh4crypto.off` | the SH-4 assembler kernel (off = the C code of FULL11f) |
+| `zerocopy.off` | direct decryption and handing pictures over (off = the copies of FULL11f) |
+
+The decoder has its own way back: an empty `AAVSET/p3bblob.on` installs FULL11f's decoder from `AAVIDEO/alt_p3b/`.
 
 `hardkeys.on` is off by default and lets NAV, CD/MEDIA and TEL work Android Auto. Autoconnect is a button on the plugin page.
 
@@ -70,14 +89,22 @@ An empty file in `AAPSET/` on the stick; the installer copies it to `/mnt/hbdebu
 
 **Not tested in a car:**
 
+- FULL11g itself: the SH-4 kernel, the direct receive path, the C64x decoder and the AA Audio fix;
 - every other HmiMain version, and the other four DSP images. Their address tables were only compared with upstream's and the
   CarPlay port's;
 - the TUI video guard on other builds, and the installer's rollback on a real CIC (only simulated on a PC).
 
 **On a PC:** `tools/test_screen.ps1` compiles `aa_screen.h` itself and replays leaving and returning against a model of
 HmiMain (83 checks, 9 deliberately broken variants are all caught). `tools/sim_installer.py` plays the installer with
-stubbed CIC commands. `tools/cryptotest` runs the built SH-4 crypto code in an emulator (last run for FULL11d; the crypto
-code has not changed since).
+stubbed CIC commands. For FULL11g:
+
+- `tools/cryptotest` runs the built SH-4 crypto code, with the assembler kernel in use, in an emulator and compares it with Windows' own
+  AES-GCM: 14,316 checks, sealing and opening, in place, all alignments, one wrong bit refused. Opening 16 KB takes 118.7 instructions
+  per byte instead of 190.3; that is not a measurement of time on the CIC;
+- `tools/rxtest` runs the real `aa_core.c` and `aa_video.c` in the same emulator on random messages, fragments, records and chunk sizes, for
+  every combination of the switches: 76 runs on valid data (4,207 messages, 2,105 pictures) all correct, 32 runs with one wrong bit all refused; the deliberate errors in `build_rx.py` are found, except two that a second check makes harmless;
+- `decoder/test` compares the whole decoder with P3b on 48 random streams (4,412 pictures, also damaged ones, all equal), and interprets
+  the scheduled C64x code of the assembly functions for all five images against its source: 6,000 residual blocks, 6,000 ue(v) codes and 612 strip calls per image, no difference. That says nothing about cache or interrupts on the real DSP.
 
 ## Building
 
@@ -106,6 +133,7 @@ python contrib/cic-full11/tools/build.py --out out/full11
 | `0002-cavlc-v5.patch` | CAVLC entropy decoding in C, code tables as a generated LUT |
 | `0003-p3b-parse-and-timing.patch` | P3b: register bit reader, packed VLC lookup, level and trailing-one shortcuts; optional stage timing |
 | `0004-image-2026684.patch` | the CIC 0947B's DSP image, from upstream's shim |
+| `0005-c64x-cavlc.patch` | FULL11g: upstream's C64x CAVLC and skip strips on this decoder; leave it out for FULL11f's decoder |
 
 Needs the TI C6000 code generation tools 7.4.24.
 
@@ -119,15 +147,15 @@ python <contrib>/decoder/dsp_build_img.py src/c64avc build_2356132 -DC64AVC_CAVL
 python <contrib>/decoder/package.py build_2356132/dsp-c64avc h264blob.bin
 ```
 
-Repeat for the other images; their output is called `h264blob_<image>.bin`. Built from this folder, all five gave the files on the stick. Only 2356132 has run in a car:
+Repeat for the other images; their output is called `h264blob_<image>.bin`. None of these five has run in a car yet; FULL11f's decoder for 2356132 has:
 
 | Image | sha256 of the blob |
 |---|---|
-| 2356132 | `facdf8f5dc4e8aa0c12692d6ca95a7dc78ec24a0ca9169d333c8866131552f7e` |
-| 2363004 | `9a5af60dbf9633c8255f742e5a6fa52db6cd60fef73881dffc7b001242b2c6b6` |
-| 2362340 | `9a6d193e5c38a3897527b8da98bd536461aff442e5dca8f84ecf5e20e497d7e4` |
-| 2362232 | `e5bda9f06f4c636029369c6a6ff3f61647c0239cda6463c03001b3b15fb97f93` |
-| 2026684 | `d1ce8e7b916d957929854e93466391986048f3244f54474d3ad470beaff230f5` |
+| 2356132 | `52f0363146ddabb685d962c55dc90ad05589c021cdb22b35b5979c11956b718c` |
+| 2363004 | `482fbfc92fdf37f663584c56d2a41a0f1f6b3852f92f1990d29fe03cce96a958` |
+| 2362340 | `dc7652c1130840623477934770c9375b2d8dffdc37dbfcb591e9e4659319f9be` |
+| 2362232 | `14e85e1c7a9dc41e0df7db6aa473ee09ab8d51428cba87e5f9ff78579fca5db4` |
+| 2026684 | `97734ee30597c7db342874ee980030ac247feea8b35f1f4c3fcd5d1c3e4dc073` |
 
 ### The stick
 
@@ -135,12 +163,12 @@ Repeat for the other images; their output is called `h264blob_<image>.bin`. Buil
 |---|---|
 | root | `copie_scr.sh`: `installer/copie_scr.plain.sh`, encoded with `tools/encdec_sh.py` (`build.py` does this) |
 | `AAP/` | the output of `build.py` |
-| `AAVIDEO/` | `installer/aavideo_install.sh` as `install.sh`, the blobs, `dspload` (`tools/build_cpldspload.py`), and from the CarPlay port's own build: `libcicplay.so`, `cicaalive`, `auxsrc` |
+| `AAVIDEO/` | `installer/aavideo_install.sh` as `install.sh`, the blobs, in `alt_p3b/` FULL11f's blobs, `dspload` (`tools/build_cpldspload.py`), and from the CarPlay port's own build: `libcicplay.so`, `cicaalive`, `auxsrc` |
 | `AAPSET/`, `AAVSET/` | switches |
 
 The stick used in the car still carries two older prebuilt files in `AAP/`, `cicaalive` (`e1f2260b...`) and `dspload`
 (`65d0de72...`); the ones `build.py` makes from this source are not byte-identical to those and were not run in the car.
-The other files `build.py` puts in `AAP/`, and `copie_scr.sh`, come out byte-identical to the FULL11f stick.
+The other files `build.py` puts in `AAP/`, and `copie_scr.sh`, come out byte-identical to the FULL11g stick.
 
 The blob, `libcicplay.so` and its `cicaalive` belong together. Add your own head-unit certificate as `AAHU.CRT` and
 `AAHU.KEY`; never publish those.

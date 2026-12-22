@@ -21,7 +21,32 @@ static int drop_mode;
 static unsigned char sps[AV_PARAM],pps[AV_PARAM];
 static size_t nsps,npps;
 static aa_log_fn logger;
-void av_packet_free(av_packet *p) { free(p->data); memset(p,0,sizeof *p); }
+/* FULL11g: a few buffers kept, so a picture needs no malloc of 256 KB. Own mutex: the backend thread gives them back. */
+static pthread_mutex_t buf_lock=PTHREAD_MUTEX_INITIALIZER;
+static unsigned char *buf_free[3];
+static unsigned buf_n;
+unsigned char *av_buf_get(void)
+{
+ unsigned char *b=0;
+ pthread_mutex_lock(&buf_lock);if(buf_n)b=buf_free[--buf_n];pthread_mutex_unlock(&buf_lock);
+ return b?b:malloc(AV_BUF);
+}
+void av_buf_put(unsigned char *b)
+{
+ if(!b)return;
+ pthread_mutex_lock(&buf_lock);if(buf_n<3) {buf_free[buf_n++]=b;b=0;}pthread_mutex_unlock(&buf_lock);
+ free(b);
+}
+void av_buf_trim(void)
+{
+ for(;;) {
+  unsigned char *b=0;
+  pthread_mutex_lock(&buf_lock);if(buf_n)b=buf_free[--buf_n];pthread_mutex_unlock(&buf_lock);
+  if(!b)return;
+  free(b);
+ }
+}
+void av_packet_free(av_packet *p) { if(p->base)av_buf_put(p->base);else free(p->data); memset(p,0,sizeof *p); }
 /* ---- full2: video ACK ledger ----
  * One entry per accepted AA video message, in arrival order. The session thread sends the
  * ACKs (av_ack_take) strictly in that order:
@@ -151,7 +176,9 @@ int av_open(aa_log_fn log,unsigned w,unsigned h) {
  if(log)log("V13 adapter OPEN %ux%u: Annex-B -> avcC / length4, max queue=%u",w,h,AV_SLOTS);
  return 0;
 }
-int av_push(int id,const unsigned char *in,size_t n) {
+int av_push(int id,const unsigned char *in,size_t n) { return av_push_own(id,0,in,n); }
+int av_push_own(int id,unsigned char **own,const unsigned char *in,size_t n) {
+ size_t first=0,last=0;int fits=own && *own; /* all NALs to keep have a 4-byte start code and follow each other */
  unsigned char tsps[AV_PARAM],tpps[AV_PARAM]; size_t sn,pn,off,prefix,pos,next,np,len,total=0;
  uint64_t pts=0; int changed=0,saw_params=0,vcl=0,idr=0,rc=-1; av_packet config={0},frame={0};
  if(!in || (id!=0 && id!=1) || n>AV_LIMIT) return -1;
@@ -178,6 +205,9 @@ int av_push(int id,const unsigned char *in,size_t n) {
   } else {
    if(len>AV_LIMIT-4 || total>AV_LIMIT-4-len)goto done;
    total+=4+len;
+   if(prefix!=4 || (last && pos!=last))fits=0;
+   if(!last)first=pos;
+   last=begin+len;
    if(type>=1 && type<=5)vcl=1;
    if(type==5)idr=1;
   }
@@ -194,7 +224,19 @@ int av_push(int id,const unsigned char *in,size_t n) {
   memcpy(config.data+11+sn,tpps,pn);
  }
  if(vcl) {
-  size_t used=0;frame.size=total;frame.data=malloc(total);if(!frame.data)goto done;frame.kind=AV_FRAME;frame.pts=pts;
+  size_t used=0;frame.size=total;frame.kind=AV_FRAME;frame.pts=pts;
+  if(fits && !drop_mode && last-first==total && ((uintptr_t)(in+first)&7)==0) {   /* the pictures stay where they are, only the start codes change */
+   unsigned char *w=*own+(in-*own)+first,*e=w+total;
+   if(count+(config.data?1:0)+1>AV_SLOTS)goto done;
+   frame.data=w;frame.base=*own;*own=0;
+   pos=first;prefix=4;
+   while(w<e) {
+    next=startcode(in,n,pos+4,&np);len=next-pos-4;while(len && in[pos+4+len-1]==0)len--;
+    w[0]=(unsigned char)(len>>24);w[1]=(unsigned char)(len>>16);w[2]=(unsigned char)(len>>8);w[3]=(unsigned char)len;
+    w+=4+len;pos=next;
+   }
+  } else {
+  frame.data=malloc(total);if(!frame.data)goto done;
   pos=startcode(in,n,0,&prefix);
   while(pos<n) {
    size_t begin=pos+prefix;unsigned type=in[begin]&31;
@@ -205,6 +247,7 @@ int av_push(int id,const unsigned char *in,size_t n) {
     memcpy(frame.data+used,in+begin,len);used+=len;
    }
    pos=next;prefix=np;
+  }
   }
  }
  if(drop_mode) {
@@ -217,7 +260,7 @@ int av_push(int id,const unsigned char *in,size_t n) {
  memcpy(sps,tsps,sn);nsps=sn;memcpy(pps,tpps,pn);npps=pn;
  if(changed)need_idr=1;
  if(config.data) {queue[(head+count++)%AV_SLOTS]=config;config.data=0;}
- if(frame.data) {frame.ack=ack_add(ACK_QUEUED);queue[(head+count++)%AV_SLOTS]=frame;frame.data=0;need_idr=0;}
+ if(frame.data) {frame.ack=ack_add(ACK_QUEUED);queue[(head+count++)%AV_SLOTS]=frame;frame.data=0;frame.base=0;need_idr=0;}
  else ack_add(ACK_READY);
  pthread_cond_broadcast(&ready);rc=0;
 done:

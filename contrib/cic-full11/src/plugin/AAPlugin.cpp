@@ -2226,14 +2226,23 @@ static void features_log() {
     static const char* const kF[][2] = {
         {"camera/PDC guard", AAP_CAMGUARD_OFF}, {"TUI video guard", AAP_TUIV_OFF}, {"GPS speed/course", AAP_GPSRAW_OFF},
         {"wheel roller", AAP_ROLLER_OFF}, {"voice button", AAP_PTT_OFF}, {"page events", AAP_FOCUS_OFF}, {"2010 iDrive keys", AAP_TUIKEYS_OFF},
-        {"USB recovery", AAP_USBREC_OFF}, {"DSP audio", AAP_AADSP_OFF}, {"fast crypto", AAP_FASTCRYPTO_OFF}};
+        {"USB recovery", AAP_USBREC_OFF}, {"DSP audio", AAP_AADSP_OFF}, {"fast crypto", AAP_FASTCRYPTO_OFF},
+        {"SH4 crypto", AAP_SH4CRYPTO_OFF}, {"zero copy", AAP_ZEROCOPY_OFF}};
     if (!g_logs) return;
-    char b[400]; unsigned n = put_str(b, 0, "FEATURES " AAP_VERSION ":");
+    char b[480]; unsigned n = put_str(b, 0, "FEATURES " AAP_VERSION ":");
     for (unsigned i = 0; i < sizeof kF / sizeof kF[0]; ++i) {
         n = put_str(b, n, " "); n = put_str(b, n, kF[i][0]); n = put_str(b, n, file_exists(kF[i][1]) ? "=OFF" : "=on");
     }
     n = put_str(b, n, file_exists(AAP_HARDKEYS_ON) ? " NAV/MEDIA/TEL to AA=on" : " NAV/MEDIA/TEL to AA=OFF");
     b[n] = 0; alog(b);
+    /* FULL11g: which decoder the installer put on this car (the checksum in the blob's header) */
+    unsigned h[5]; int f = open("/mnt/hbdebug/cpl/h264blob.bin", O_RDONLY);
+    if (f < 0) { alog("DECODER none"); return; }
+    int got = read(f, h, sizeof h); close(f);
+    static const unsigned kNew[] = {0xe89b3f30u, 0x09291fb1u, 0xc38a537du, 0x9aa42142u, 0xee8b30f8u};
+    int isnew = 0;
+    for (unsigned i = 0; got == (int)sizeof h && i < sizeof kNew / sizeof kNew[0]; ++i) if (h[4] == kNew[i]) isnew = 1;
+    alog(isnew ? "DECODER FULL11g (C64x)" : "DECODER other (P3b with p3bblob.on, FULL4L with oldblob.on)");
 }
 /* FULL11d, as beterFlowControl: at plugin start a log over 4 MB becomes <name>.old (the older .old goes). The installer takes
  * every file of the folder to the stick, .old too. */

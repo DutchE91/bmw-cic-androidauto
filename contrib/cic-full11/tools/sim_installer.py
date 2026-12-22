@@ -1,4 +1,4 @@
-"""Play the FULL11f installer on the PC: all CIC paths go to a sandbox, CIC commands are stubs, no car binary runs.
+"""Play the FULL11g installer on the PC: all CIC paths go to a sandbox, CIC commands are stubs, no car binary runs.
 py -3 -I sim_installer.py <stick folder> <sandbox parent>"""
 import re, shutil, subprocess, sys
 from pathlib import Path
@@ -57,6 +57,7 @@ def new(name, image='2356132-20100420', prev=True):
     shutil.copytree(stick, usb, ignore=shutil.ignore_patterns('alt_full4l'))
     for f in list(usb.rglob('*.bin')) + list(usb.rglob('*.so')) + [usb / 'AAP/aapsplash']:
         f.write_bytes(('new ' + f.name).encode())          # small stand-ins: this tests the script, not the files
+    for f in (usb / 'AAVIDEO/alt_p3b').glob('*.bin'): f.write_bytes(('p3b ' + f.name).encode())
     (usb / 'AAP/aapsplash').unlink()
     for d in ('tmp', 'dev/shmem', 'mnt/hbdebug/aap/logs', 'mnt/hbdebug/cpl/logs', 'mnt/EFS_RO/Hmi/data/ro/Plugins/CPL', 'mnt/hbuser/f30/ro/Plugins/AAP'): (b / d).mkdir(parents=True)
     P = b / 'mnt/EFS_RO/Hmi/data/ro/Plugins'
@@ -107,6 +108,16 @@ def s1():
     (b / 'fs/usb0/AAPSET/aadsp.off').unlink(); t, r = run(b); ok('FEATURE_ON aadsp' in t and rb(b) == 3, 'and gone again', t)
     (b / 'fs/usb0/AAPSET/fastcrypto.off').write_text(''); t, r = run(b); ok('FEATURE_OFF fastcrypto' in t and rb(b) == 4, 'fastcrypto.off is taken over, one restart', t)
     (b / 'fs/usb0/AAPSET/fastcrypto.off').unlink(); t, r = run(b); ok('FEATURE_ON fastcrypto' in t and rb(b) == 5, 'and gone again', t)
+@sc
+def s1g():
+    b = new('sw11g'); A = b / 'fs/usb0/AAPSET'; D = b / 'mnt/hbdebug/aap'; BL = 'mnt/hbdebug/cpl/h264blob.bin'; t, r = run(b); n = rb(b)
+    for w in ('sh4crypto', 'zerocopy'):
+        (A / (w + '.off')).write_text(''); t, r = run(b); n += 1; ok('FEATURE_OFF ' + w in t and (D / (w + '.off')).exists() and rb(b) == n, w + '.off is taken over, one restart', t)
+        (A / (w + '.off')).unlink(); t, r = run(b); n += 1; ok('FEATURE_ON ' + w in t and not (D / (w + '.off')).exists() and rb(b) == n, 'and gone again', t)
+    ok(snap(b)[BL] == b'new h264blob.bin', 'the new decoder by default', t)
+    (b / 'fs/usb0/AAVSET/p3bblob.on').write_text(''); t, r = run(b); n += 1; ok('DSP_BLOB_ALT P3B' in t and snap(b)[BL] == b'p3b h264blob.bin' and rb(b) == n, "p3bblob.on: FULL11f's decoder, one restart", t)
+    t, r = run(b); ok('UP_TO_DATE' in t and rb(b) == n, 'same again: no restart', t)
+    (b / 'fs/usb0/AAVSET/p3bblob.on').unlink(); t, r = run(b); n += 1; ok(snap(b)[BL] == b'new h264blob.bin' and rb(b) == n, 'and the new decoder back', t)
 @sc
 def s1b():
     b = new('switch'); D = b / 'mnt/hbdebug/aap'; (D / 'autocalm.off').write_text(''); (D / 'hardkeys.off').write_text('')

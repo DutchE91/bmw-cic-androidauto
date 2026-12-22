@@ -4,7 +4,8 @@
 #include <stdint.h>
 #include "aa_core.h"
 enum { AV_CONFIG=1, AV_FRAME=2 };
-typedef struct { unsigned char *data; size_t size; uint64_t pts; int kind; unsigned ack; } av_packet;
+/* base (FULL11g): data lies in this buffer of av_buf_get() */
+typedef struct { unsigned char *data; size_t size; uint64_t pts; int kind; unsigned ack; unsigned char *base; } av_packet;
 /* full2: video ACK ledger (backpressure). av_push() adds one entry per accepted AA video
  * message; the frame's entry is acked once the DSP side has read it from the ring. */
 typedef struct { unsigned long acked, forced, flushed, ring_unread_aus, ring_unread_kb;
@@ -17,6 +18,14 @@ int  av_ring_consumed(uint32_t end_pos);   /* backend: 1 = the reader passed end
 int  av_ring_unread(unsigned long *bytes); /* backend: 1 = ring mapped, *bytes unread */
 int av_open(aa_log_fn log,unsigned width,unsigned height);
 int av_push(int id,const unsigned char *data,size_t size);
+/* FULL11g: message buffers (AV_BUF bytes) that can go into the queue as they are. av_push_own: data lies in *own. When the
+ * start codes can become lengths where they stand, the queue takes the buffer and *own = 0; else as av_push. */
+#define AV_BUF 262160
+#define AV_BUF_HEAD 6   /* message at +6: id 2 + time 8, so the picture starts 8-aligned, as malloc gave libcicplay before */
+unsigned char *av_buf_get(void);
+void av_buf_put(unsigned char *b);
+void av_buf_trim(void);
+int av_push_own(int id,unsigned char **own,const unsigned char *data,size_t size);
 int av_take(av_packet *packet,int wait);
 void av_packet_free(av_packet *packet);
 void av_close(void);

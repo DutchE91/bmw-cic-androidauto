@@ -4,7 +4,7 @@
  * the plugin's buttons (zoom.on / wide.on, later aaaudio.on). */
 #ifndef AAP_PATHS_H
 #define AAP_PATHS_H
-#define AAP_VERSION   "1.1.2-cpl4-full11f"
+#define AAP_VERSION   "1.1.2-cpl4-full11g"
 /* CarPlay-style test build (C13): picture through libcicplay's RGB route on Carmine L1
  * (CarPlay's DSP image, cicaalive and libcicplay from /mnt/hbdebug/cpl, installed by
  * cic_cpl) instead of the IBA/DVD video route + VP1 capture. 0 = original behaviour. */
@@ -109,6 +109,9 @@
 #define AAP_USBREC_OFF   AAP_DIR "/usbrec.off"      /* USB recovery: io-usb restart, phone reset, reconnect by itself */
 #define AAP_AADSP_OFF    AAP_DIR "/aadsp.off"       /* AA Audio through the music DSP (off = FULL10's AA Audio) */
 #define AAP_FASTCRYPTO_OFF AAP_DIR "/fastcrypto.off" /* FULL11d: faster AES-GCM for the phone link (off = FULL11c's) */
+/* FULL11g kill switches (libcicaa, read at every connection) */
+#define AAP_SH4CRYPTO_OFF AAP_DIR "/sh4crypto.off"  /* SH4 assembler AES-GCM receive kernel (off = FULL11f's C code) */
+#define AAP_ZEROCOPY_OFF AAP_DIR "/zerocopy.off"    /* fewer copies of what the phone sends (off = FULL11f's way) */
 #define AAP_HARDKEYS_ON  AAP_DIR "/hardkeys.on"     /* FULL11b, off by default: NAV / MEDIA / TEL work Android Auto */
 #define AAP_AADSP        AAP_DIR "/aadsp"           /* music DSP (dra300) helper: PCM writer, AUX-in 0x80 -> decoder 3 */
 /* AA Audio chosen under Switch Audio, and the DSP helper there and not switched off. Same test in plugin and libcicaa. */

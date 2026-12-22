@@ -78,6 +78,10 @@ aav_dsp() {
     "$V" image 2362340 && SB="$VPAY/h264blob_2362340.bin"
     "$V" image 2362232 && SB="$VPAY/h264blob_2362232.bin"
     "$V" image 2026684 && SB="$VPAY/h264blob_2026684.bin"
+    # FULL11g: AAVSET/p3bblob.on on the stick -> the decoder of FULL7..FULL11f (P3b) from AAVIDEO/alt_p3b/.
+    if [ -f "$USB/AAVSET/p3bblob.on" ] && [ -f "$VPAY/alt_p3b/${SB##*/}" ]; then
+        SB="$VPAY/alt_p3b/${SB##*/}"; echo "DSP_BLOB_ALT P3B (AAVSET/p3bblob.on)"
+    fi
     # FULL7: AAVSET/oldblob.on on the stick -> the FULL4L decoder from AAVIDEO/alt_full4l/ (same file names),
     # to go back to the old decoder alone. Remove the file and insert again to return to the new one.
     if [ -f "$USB/AAVSET/oldblob.on" ] && [ -f "$VPAY/alt_full4l/${SB##*/}" ]; then

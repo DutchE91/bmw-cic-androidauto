@@ -1,0 +1,933 @@
+diff --git a/shim/blob/blob_c64avc.cmd b/shim/blob/blob_c64avc.cmd
+index 1cfe0d16c6c52a9b97acc8e6a5b2df8473286b69..b8250156da90395cdbd427c2672447478e3f7f8b 100644
+--- a/shim/blob/blob_c64avc.cmd
++++ b/shim/blob/blob_c64avc.cmd
+@@ -63,6 +63,7 @@ SECTIONS
+             c64avc_intra_c64x.obj(.c64avc_hot:_c64avc_intra_pred_8x8)
+         }
+         .const
++        .cavlc_cold     /* FULL11g: our own CAVLC tables, only for the C fallback */
+         .c64avc_cabac_const
+         {
+             c64avc_cabac*.obj(.const*)
+@@ -72,6 +73,7 @@ SECTIONS
+         }
+ #else
+         .const
++        .cavlc_cold
+         .cavlc_const    /* c64avc_cavlc.inc tables (SDRAM; L2CONST has no room) */
+ #endif
+         .switch
+@@ -194,8 +196,11 @@ SECTIONS
+         c64avc_dec.obj(.c64avc_hot:_dec_decode_slice_data_cavlc)
+         c64avc_cabac.obj(.c64avc_hot:_c64avc_parse_mb_cavlc)
+         c64avc_cabac.obj(.c64avc_hot:_cav_residual)
++        c64avc_cavlc_block.obj(.text*)
+         c64avc_cabac.obj(.c64avc_hot:_cav_block)
++        c64avc_cavlc_ue.obj(.text*)
+         c64avc_cabac.obj(.c64avc_hot:_cav_ue)
++        c64avc_cavlc_skip.obj(.text*)
+         c64avc_cabac.obj(.c64avc_hot:_cav_more_data)
+         c64avc_cabac.obj(.c64avc_hot:*)     /* any other CAVLC hot function (inlining decides) */
+         c64avc_dec.obj(.c64avc_hot:*)
+diff --git a/src/c64avc_cavlc.inc b/src/c64avc_cavlc.inc
+index 68bc6f0adcc5538507d5544fbce85db356d9fe2c..9d8a308e1e01f8c2ca1488a3b97f41187980f6aa 100644
+--- a/src/c64avc_cavlc.inc
++++ b/src/c64avc_cavlc.inc
+@@ -19,8 +19,10 @@
+  * linker puts every .const of c64avc_cabac.obj in the 3,840-byte L2CONST, which has no room for them. */
+ #if defined(_TMS320C6X)
+ #define CAV_CONST __attribute__((section(".cavlc_const")))
++#define CAV_COLD  __attribute__((section(".cavlc_cold")))    /* FULL11g: only the C fallback reads these */
+ #else
+ #define CAV_CONST
++#define CAV_COLD
+ #endif
+ #if 0   /* the code tables as in the standard: source of c64avc_cavlc_lut.h (scripts/gen_cavlc_lut.py) */
+ static const CAV_CONST uint8_t cav_ct_len[4][4 * 17] = {
+@@ -123,7 +125,18 @@ CAV_HOT static uint32_t cav_u(c64avc_cabac_t *c, uint32_t n)       /* n = 1..25
+     cav_skip(c, n);
+     return v;
+ }
+-CAV_HOT static uint32_t cav_ue(c64avc_cabac_t *c)
++/* FULL11g: upstream's C64x linear assembly for the residual block and for ue(v), adapted to this reader
++ * (c64x/c64avc_cavlc_block.sa, _ue.sa). They return < 0 and leave the reader alone for escapes, bad codes and the
++ * last bytes of a slice; then the C code (P3b) below runs from the same bit. */
++#if (defined(_TMS320C6X) && !defined(C64AVC_C_ONLY)) || defined(C64AVC_TEST_ASM)
++#define CAV_LINEAR_ASM
++extern int cav_ue_c64x(c64avc_cabac_t *c);
++extern int cav_block_c64x(c64avc_cabac_t *c, int nc, int max, const uint8_t *scan, int16_t *dst, int *levels,
++                          const uint16_t *tokens, const uint8_t *totals, const uint8_t *runs);
++#include "c64avc_vlc.inc"
++#endif
++
++static uint32_t cav_ue_c(c64avc_cabac_t *c)
+ {
+     uint32_t w = cav_peek32(c), lz = 0, v;
+     if (w == 0u) {
+@@ -139,6 +152,16 @@ CAV_HOT static uint32_t cav_ue(c64avc_cabac_t *c)
+     cav_skip(c, 2u * lz + 1u);
+     return v;
+ }
++CAV_HOT static uint32_t cav_ue(c64avc_cabac_t *c)
++{
++#ifdef CAV_LINEAR_ASM
++    const int v = cav_ue_c64x(c);
++    if (v >= 0) {
++        return (uint32_t)v;
++    }
++#endif
++    return cav_ue_c(c);
++}
+ CAV_HOT static int32_t cav_se(c64avc_cabac_t *c)
+ {
+     const uint32_t k = cav_ue(c);
+@@ -212,8 +235,8 @@ static __inline uint32_t cav_lpeek(const uint8_t *p, uint32_t b)
+  * coeffLevel[startIdx + k] goes to dst[scan[k]] (scan already offset by startIdx); every coefficient of the
+  * block is cleared first (nclear values). Returns TotalCoeff or a negative error.
+  */
+-CAV_HOT static int cav_block(c64avc_cabac_t *c, int nc, int max, int16_t *dst, const uint8_t *scan, int nclear, int step,
+-                     int first)
++static int cav_block_c(c64avc_cabac_t *c, int nc, int max, int16_t *dst, const uint8_t *scan, int nclear, int step,
++                       int first)
+ {
+     int level[16], run[16];
+     int tc, t1, i, k, suffix_len, tz, zeros_left, idx;
+@@ -350,6 +373,19 @@ err:
+     return C64AVC_ERR_BITSTREAM;
+ }
+ 
++/* every block but those of the 8x8 transform (other clearing): the assembly clears 16 values (4 for max 4) itself */
++CAV_HOT static int cav_block(c64avc_cabac_t *c, int nc, int max, int16_t *dst, const uint8_t *scan, int nclear)
++{
++#ifdef CAV_LINEAR_ASM
++    int levels[16];
++    const int n = cav_block_c64x(c, nc, max, scan, dst, levels, cv_token[0], cv_total[0], cv_run[0]);
++    if (n >= 0) {
++        return n;
++    }
++#endif
++    return cav_block_c(c, nc, max, dst, scan, nclear, 1, 0);
++}
++
+ CAV_HOT static int cav_nc(int a_ok, int na, int b_ok, int nb)
+ {
+     if (a_ok && b_ok) {
+@@ -373,7 +409,7 @@ CAV_HOT static int cav_residual(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc
+     /* luma */
+     if (is_i16) {
+         const int nc = cav_nc(na != 0, na ? CAV_NB_N(na, ln->y[0]) : 0, nb != 0, nb ? CAV_NB_N(nb, tn->y[0]) : 0);
+-        n = cav_block(c, nc, 16, mb->dc_y, c64avc_zigzag_4x4, 16, 1, 0);
++        n = cav_block(c, nc, 16, mb->dc_y, c64avc_zigzag_4x4, 16);
+         if (n < 0) {
+             return n;
+         }
+@@ -403,11 +439,11 @@ CAV_HOT static int cav_residual(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc
+                 for (i = 0; i < 16; i++) {
+                     scan4[i] = z8[4 * i + (b & 3)];
+                 }
+-                n = cav_block(c, nc, 16, d8, scan4, (b & 3) == 0 ? 64 : 0, 1, 0);
++                n = cav_block_c(c, nc, 16, d8, scan4, (b & 3) == 0 ? 64 : 0, 1, 0);
+             } else if (is_i16) {
+-                n = cav_block(c, nc, 15, mb->coeff_y[r], c64avc_zigzag_4x4 + 1, 16, 1, 0);
++                n = cav_block(c, nc, 15, mb->coeff_y[r], c64avc_zigzag_4x4 + 1, 16);
+             } else {
+-                n = cav_block(c, nc, 16, mb->coeff_y[r], c64avc_zigzag_4x4, 16, 1, 0);
++                n = cav_block(c, nc, 16, mb->coeff_y[r], c64avc_zigzag_4x4, 16);
+             }
+             if (n < 0) {
+                 return n;
+@@ -435,14 +471,14 @@ CAV_HOT static int cav_residual(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc
+         tccr[pl] = 0;
+     }
+     if (mb->cbp_chroma) {
+-        n = cav_block(c, -1, 4, mb->dc_cb, ident4, 4, 1, 0);
++        n = cav_block(c, -1, 4, mb->dc_cb, ident4, 4);
+         if (n < 0) {
+             return n;
+         }
+         if (n) {
+             mb->cbf_dc |= 2u;
+         }
+-        n = cav_block(c, -1, 4, mb->dc_cr, ident4, 4, 1, 0);
++        n = cav_block(c, -1, 4, mb->dc_cr, ident4, 4);
+         if (n < 0) {
+             return n;
+         }
+@@ -461,7 +497,7 @@ CAV_HOT static int cav_residual(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc
+                 const int va = x > 0 ? tc[b - 1] : (na ? CAV_NB_N(na, lnc[y]) : 0);
+                 const int vb = y > 0 ? tc[b - 2] : (nb ? CAV_NB_N(nb, tnc[x]) : 0);
+                 n = cav_block(c, cav_nc(a_ok, va, b_ok, vb), 15, pl ? mb->coeff_cr[b] : mb->coeff_cb[b],
+-                              c64avc_zigzag_4x4 + 1, 16, 1, 0);
++                              c64avc_zigzag_4x4 + 1, 16);
+                 if (n < 0) {
+                     return n;
+                 }
+@@ -511,6 +547,24 @@ static __inline void cav_store_zero(uint32_t mb_x)
+     memset(&cav_top[mb_x], 0, sizeof cav_top[mb_x]);
+ }
+ 
++/* FULL11g skip strips (dec_skip_strip in c64avc_dec.c): MBs still to emit of the running skip run, and taking n more of
++ * them after mb_x at once. *eos as c64avc_parse_mb_cavlc() sets it after the last MB of a run. */
++CAV_HOT int c64avc_cavlc_skip_left(void)
++{
++    return cav_skip_state;
++}
++CAV_HOT void c64avc_cavlc_skip_take(const c64avc_dec_t *dec, uint32_t mb_x, uint32_t n, int *eos)
++{
++    uint32_t i;
++    for (i = 1; i <= n; i++) {
++        memset(&cav_top[mb_x + i], 0, sizeof cav_top[0]);
++    }
++    cav_skip_state -= (int)n;
++    if (cav_skip_state == 0 && !cav_more_data(dec)) {
++        *eos = 1;
++    }
++}
++
+ CAV_HOT int c64avc_parse_mb_cavlc(c64avc_dec_t *dec, c64avc_mb_t *mb, uint32_t mb_x, uint32_t mb_y, int *eos)
+ {
+     c64avc_cabac_t *c = &dec->cabac;
+diff --git a/src/c64avc_cavlc_lut.h b/src/c64avc_cavlc_lut.h
+index 395929dd53e9f853f39a3a419dc74ab5a1b3fe93..e4a6e64bab645a47cdb792ef0e70a5bba00acd15 100644
+--- a/src/c64avc_cavlc_lut.h
++++ b/src/c64avc_cavlc_lut.h
+@@ -6,7 +6,7 @@
+ #define CAV_T_CTZ 20
+ #define CAV_T_RUN 23
+ #define CAV_NT 30
+-static const CAV_CONST uint16_t cav_lut_pool[465] = {
++static const CAV_COLD uint16_t cav_lut_pool[465] = {
+     0,256,517,778,1545,1540,1295,1295,1815,1806,1555,1555,2075,2066,2061,2056,
+     2335,2326,2321,2316,2595,2586,2581,2576,2855,2846,2841,2836,3360,3366,3361,3356,
+     3371,3362,3357,3352,3635,3630,3625,3624,3631,3626,3621,3620,3899,3894,3889,3888,
+@@ -38,7 +38,7 @@ static const CAV_CONST uint16_t cav_lut_pool[465] = {
+     1544,1537,1281,1024,1024,768,512,256,771,514,257,257,514,515,772,773,
+     769
+ };
+-static const CAV_CONST uint16_t cav_lut_ent[CAV_NT][17] = {
++static const CAV_COLD uint16_t cav_lut_ent[CAV_NT][17] = {
+     {16,32,48,66,130,194,258,322,386,451,579,707,835,962,1024,0,0},
+     {1041,1074,1139,1266,1330,1394,1458,1523,1651,1779,1907,2034,2096,0,0,0,0},
+     {2115,2243,2371,2499,2627,2755,2883,3010,3073,3104,0,0,0,0,0,0,0},
+diff --git a/src/c64avc_dec.c b/src/c64avc_dec.c
+index 623be3a350948a791d4dedce0b9ea1f10a8a5a56..b4b57391f028dcd53646dcbb062895bf9e895174 100644
+--- a/src/c64avc_dec.c
++++ b/src/c64avc_dec.c
+@@ -1212,6 +1212,51 @@ static C64_HOT int dec_decode_slice_data(c64avc_dec_t *dec,
+ #define cav_bs_advance_base  dec_bs_advance_base
+ #define cav_finish_mb_row    dec_finish_mb_row
+ #endif
++/* From upstream (josemalm32, beterFlowControl): */
++/* A zero-MV P_Skip supplies ref0 + MV(0,0) as neighbour A for the
++ * next MB. Thus the remainder of the same skip run, up to the row edge,
++ * has identical prediction, QPs, neighbour state and deblock metadata.
++ * Transfer packed Y and UV because DPB and L2 row strides differ.
++ * The two reference banks are idle at batch entry and until the wait. */
++#if (defined(_TMS320C6X) && !defined(C64AVC_C_ONLY)) || defined(C64AVC_TEST_ASM)
++#define CV_STRIP_ASM
++extern void cv_skip_edges_c64x(c64avc_mb_nb_t *top, c64avc_row_dbk_mb_t *dbk, unsigned count);
++extern void cv_copy_skip_c64x(uint8_t *dst, const uint8_t *src, unsigned wide);
++typedef char cv_skip_layout_check[
++    (offsetof(c64avc_l2scr_t, row_uv) == 16u * 1280u &&
++     C64AVC_MAX_WIDTH == 1280u && sizeof(((c64avc_l2scr_t *)0)->ref_buf) >= 24u * 192u) ? 1 : -1];
++#endif
++
++CAV_HOT static void dec_skip_strip(c64avc_dec_t *dec, uint32_t x, uint32_t y, uint32_t n, unsigned slot)
++{
++    c64avc_l2scr_t *scr = dec->scr;
++    const c64avc_dpb_pic_t *ref = &dec->dpb.pics[slot];
++    uint8_t *buf = (uint8_t *)(void *)&scr->ref_buf;
++    unsigned px = x * 16u, width = n * 16u;
++#ifndef CV_STRIP_ASM
++    unsigned i;
++#endif
++    c64avc_qdma_copy_2d(buf, width, ref->y + y * 16u * C64AVC_DPB_STRIDE_Y + px,
++                        C64AVC_DPB_STRIDE_Y, width, 16u);
++    c64avc_qdma_copy_2d(buf + 16u * width, width, ref->uv + y * 8u * C64AVC_DPB_STRIDE_UV + px,
++                        C64AVC_DPB_STRIDE_UV, width, 8u);
++#ifdef CV_STRIP_ASM
++    cv_skip_edges_c64x(&scr->next_top[x], &scr->row_dbk[x], n - 1u);
++#else
++    for (i = 1; i < n; ++i) {
++        scr->next_top[x+i] = scr->next_top[x];
++        scr->row_dbk[x+i] = scr->row_dbk[x];
++    }
++#endif
++    c64avc_qdma_wait(scr);
++#ifdef CV_STRIP_ASM
++    cv_copy_skip_c64x(&scr->row_y[0][px], buf, n / 4u - 1u);
++#else
++    for (i = 0; i < 16; ++i) memcpy(&scr->row_y[i][px], buf + i * width, width);
++    for (i = 0; i < 8; ++i) memcpy(&scr->row_uv[i][px], buf + (16u + i) * width, width);
++#endif
++}
++
+ CAV_HOT static int dec_decode_slice_data_cavlc(c64avc_dec_t *dec,
+                                        const c64avc_sps_t *sps,
+                                        dec_bs_stream_t *bs)
+@@ -1236,7 +1281,7 @@ CAV_HOT static int dec_decode_slice_data_cavlc(c64avc_dec_t *dec,
+         uint32_t batch_x0 = mb_x;
+         uint32_t n = 0u;
+         int eos = 0;
+-        int has_pref0 = 0;
++        int has_pref0 = 0, strip = 0;
+         c64avc_mc_job_t pref0_job;
+         uint32_t t_prof = PROF_NOW();
+ 
+@@ -1271,6 +1316,23 @@ CAV_HOT static int dec_decode_slice_data_cavlc(c64avc_dec_t *dec,
+             dec->mbs_decoded++;
+             mb_idx++;
+             n++;
++#ifndef C64AVC_NO_SKIP_STRIPS
++            /* the rest of a zero-motion skip run in one 64/128/192-byte wide copy instead of one per MB */
++            if (n == 1u && eos == 0 && mb->mb_type == MB_P_SKIP && !dec->sh.wp_active &&
++                mb->mv_l0[0][0] == 0 && mb->mv_l0[0][1] == 0 && mb->dpb_slot[0] >= 0 &&
++                (uint32_t)mb->dpb_slot[0] < C64AVC_MAX_DPB && mb_w - cx >= 4u) {
++                const int left = c64avc_cavlc_skip_left();
++                const c64avc_dpb_pic_t *ref = &dec->dpb.pics[(uint32_t)mb->dpb_slot[0]];
++                if (left >= 3 && ref->y != NULL && ref->uv != NULL) {
++                    strip = 1;
++                    n = (left >= 11 && mb_w - cx >= 12u) ? 12u : (left >= 7 && mb_w - cx >= 8u) ? 8u : 4u;
++                    c64avc_cavlc_skip_take(dec, cx, n - 1u, &eos);
++                    dec->mbs_decoded += n - 1u;
++                    mb_idx += n - 1u;
++                    break;
++                }
++            }
++#endif
+             /* as in the CABAC loop: start MB 0's reference QDMA now so it overlaps parsing MBs 1..3 */
+             if (n == 1u && eos == 0 && cx + 1u < mb_w &&
+                 (mb->mb_type == MB_P_SKIP || mb->mb_type == MB_P_16x16)) {
+@@ -1285,7 +1347,11 @@ CAV_HOT static int dec_decode_slice_data_cavlc(c64avc_dec_t *dec,
+         {
+             const uint32_t t1 = PROF_NOW();
+             c64avc_prof.parse += t1 - t_prof;
+-            c64avc_reconstruct_mb_batch(dec, batch_x0, mb_y, n, has_pref0, &pref0_job);
++            if (strip) {
++                dec_skip_strip(dec, batch_x0, mb_y, n, (unsigned)dec->scr->mb[0].dpb_slot[0]);
++            } else {
++                c64avc_reconstruct_mb_batch(dec, batch_x0, mb_y, n, has_pref0, &pref0_job);
++            }
+             t_prof = PROF_NOW();
+             c64avc_prof.recon += t_prof - t1;
+         }
+diff --git a/src/c64avc_internal.h b/src/c64avc_internal.h
+index 3f30d9fb194f9a67dafa10f4c135c4a7cc20f949..02fc0f29e1e93f145eb2cb17392c663b83b04a8d 100644
+--- a/src/c64avc_internal.h
++++ b/src/c64avc_internal.h
+@@ -433,6 +433,8 @@ int c64avc_parse_qp_rest(c64avc_dec_t *dec, c64avc_mb_t *mb, const c64avc_mb_nb_
+ /* CAVLC (c64avc_cavlc.c): slice start, then one macroblock (or one MB of a skip run); *eos = 1 after the slice's
+  * last MB. The bit reader is dec->cabac.ptr (byte) + dec->cabac.bits_left (bit 0..7 within it). */
+ void c64avc_cavlc_slice_start(c64avc_dec_t *dec);
++int  c64avc_cavlc_skip_left(void);
++void c64avc_cavlc_skip_take(const c64avc_dec_t *dec, uint32_t mb_x, uint32_t n, int *eos);
+ int  c64avc_parse_mb_cavlc(c64avc_dec_t *dec, c64avc_mb_t *mb, uint32_t mb_x, uint32_t mb_y, int *eos);
+ extern const uint32_t c64avc_cab_row[128];
+ extern const uint16_t c64avc_cab_tr[128];
+diff --git a/src/c64avc_vlc.inc b/src/c64avc_vlc.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a3e3716ca5b16f290ba3c383a7495ef80ccd750
+--- /dev/null
++++ b/src/c64avc_vlc.inc
+@@ -0,0 +1,176 @@
++/* Generated by tools/c64avc_host/gen_cavlc.py. Do not edit. */
++static const CAV_CONST uint16_t cv_token[4][136] = {
++    {
++        1, 1, 1, 1, 1, 1, 1, 1, 162, 162, 162, 162, 162, 162, 162, 162,
++        323, 323, 323, 323, 323, 323, 323, 323, 294, 294, 134, 134, 485, 485, 485, 485,
++        743, 743, 455, 455, 614, 614, 614, 614, 872, 872, 584, 584, 424, 424, 264, 264,
++        1001, 1001, 713, 713, 553, 553, 393, 393, 1130, 1130, 842, 842, 682, 682, 522, 522,
++        1259, 1259, 971, 971, 811, 811, 651, 651, 1037, 1229, 1069, 909, 1389, 1101, 941, 781,
++        1646, 1486, 1326, 1294, 1518, 1358, 1198, 1166, 1903, 1743, 1583, 1551, 1775, 1615, 1455, 1423,
++        2160, 2000, 1968, 1808, 2032, 1872, 1840, 1680, 2064, 0, 2128, 0, 2096, 0, 1936, 0,
++        1711, 0, 0, 0, 1711, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++        0, 0, 0, 0, 0, 0, 0, 0,
++    },
++    {
++        162, 162, 162, 162, 2, 2, 2, 2, 612, 612, 484, 484, 323, 323, 323, 323,
++        870, 454, 422, 134, 741, 741, 293, 293, 998, 998, 582, 582, 550, 550, 262, 262,
++        1127, 1127, 711, 711, 679, 679, 391, 391, 648, 648, 840, 840, 808, 808, 520, 520,
++        1257, 1257, 969, 969, 937, 937, 777, 777, 1515, 1227, 1195, 1035, 1387, 1099, 1067, 907,
++        1420, 1484, 1452, 1292, 1644, 1356, 1324, 1164, 1901, 1741, 1709, 1677, 1773, 1613, 1581, 1549,
++        1966, 1934, 1998, 1838, 1869, 1869, 1805, 1805, 2158, 2158, 2126, 2126, 2094, 2094, 2062, 2062,
++        2029, 2029, 2029, 2029, 2029, 2029, 2029, 2029, 0, 0, 0, 0, 0, 0, 0, 0,
++        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++        0, 0, 0, 0, 0, 0, 0, 0,
++    },
++    {
++        996, 868, 740, 612, 484, 324, 164, 4, 677, 709, 549, 581, 421, 1125, 453, 293,
++        390, 966, 934, 262, 1254, 838, 806, 134, 903, 775, 1223, 647, 1383, 1095, 1063, 519,
++        1640, 1480, 1320, 1160, 1512, 1352, 1192, 1032, 1545, 1737, 1577, 1417, 1769, 1609, 1449, 1289,
++        1962, 1802, 1898, 1866, 1834, 1674, 1705, 1705, 2090, 2090, 1930, 1930, 2026, 2026, 1994, 1994,
++        2154, 2154, 2154, 2154, 2122, 2122, 2122, 2122, 2058, 2058, 2058, 2058, 2058, 2058, 2058, 2058,
++        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++        0, 0, 0, 0, 0, 0, 0, 0,
++    },
++    {
++        161, 161, 161, 161, 161, 161, 161, 161, 2, 2, 2, 2, 2, 2, 2, 2,
++        323, 323, 323, 323, 323, 323, 323, 323, 262, 262, 486, 486, 294, 294, 134, 134,
++        518, 518, 518, 518, 390, 390, 390, 390, 455, 455, 455, 455, 423, 423, 423, 423,
++        584, 584, 584, 584, 552, 552, 552, 552, 615, 615, 615, 615, 615, 615, 615, 615,
++        615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615,
++        615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615, 615,
++        615, 615, 615, 615, 615, 615, 615, 615, 615, 0, 615, 0, 615, 0, 615, 0,
++        615, 0, 0, 0, 615, 0, 0, 0, 615, 0, 0, 0, 0, 0, 0, 0,
++        615, 0, 0, 0, 0, 0, 0, 0,
++    },
++};
++static const CAV_CONST uint8_t cv_total[18][40] = {
++    {
++        1, 1, 1, 1, 35, 35, 19, 19, 68, 68, 52, 52, 101, 101, 85, 85,
++        134, 134, 118, 118, 167, 167, 151, 151, 200, 200, 184, 184, 233, 0, 217, 0,
++        249, 0, 0, 0, 0, 0, 0, 0,
++    },
++    {
++        51, 35, 19, 3, 100, 84, 67, 67, 132, 132, 116, 116, 165, 165, 149, 149,
++        198, 198, 182, 182, 214, 214, 214, 214, 230, 230, 230, 230, 230, 0, 230, 0,
++        230, 0, 0, 0, 230, 0, 0, 0,
++    },
++    {
++        99, 51, 35, 19, 68, 4, 115, 115, 132, 132, 84, 84, 165, 165, 149, 149,
++        197, 197, 197, 197, 182, 182, 182, 182, 214, 214, 214, 214, 214, 0, 214, 0,
++        214, 0, 0, 0, 214, 0, 0, 0,
++    },
++    {
++        99, 83, 67, 19, 52, 36, 131, 131, 148, 148, 116, 116, 165, 165, 5, 5,
++        181, 181, 181, 181, 197, 197, 197, 197, 197, 197, 197, 197, 197, 0, 197, 0,
++        197, 0, 0, 0, 197, 0, 0, 0,
++    },
++    {
++        99, 83, 67, 51, 20, 4, 115, 115, 132, 132, 36, 36, 164, 164, 164, 164,
++        149, 149, 149, 149, 181, 181, 181, 181, 181, 181, 181, 181, 181, 0, 181, 0,
++        181, 0, 0, 0, 181, 0, 0, 0,
++    },
++    {
++        83, 67, 51, 35, 115, 115, 99, 99, 147, 147, 147, 147, 132, 132, 132, 132,
++        21, 21, 21, 21, 6, 6, 6, 6, 166, 166, 166, 166, 166, 0, 166, 0,
++        166, 0, 0, 0, 166, 0, 0, 0,
++    },
++    {
++        51, 35, 82, 82, 99, 99, 67, 67, 131, 131, 131, 131, 116, 116, 116, 116,
++        21, 21, 21, 21, 6, 6, 6, 6, 150, 150, 150, 150, 150, 0, 150, 0,
++        150, 0, 0, 0, 150, 0, 0, 0,
++    },
++    {
++        82, 82, 66, 66, 99, 99, 51, 51, 115, 115, 115, 115, 20, 20, 20, 20,
++        37, 37, 37, 37, 6, 6, 6, 6, 134, 134, 134, 134, 134, 0, 134, 0,
++        134, 0, 0, 0, 134, 0, 0, 0,
++    },
++    {
++        66, 66, 50, 50, 98, 98, 98, 98, 83, 83, 83, 83, 36, 36, 36, 36,
++        117, 117, 117, 117, 6, 6, 6, 6, 22, 22, 22, 22, 22, 0, 22, 0,
++        22, 0, 0, 0, 22, 0, 0, 0,
++    },
++    {
++        66, 66, 50, 50, 82, 82, 82, 82, 35, 35, 35, 35, 100, 100, 100, 100,
++        5, 5, 5, 5, 21, 21, 21, 21, 21, 21, 21, 21, 21, 0, 21, 0,
++        21, 0, 0, 0, 21, 0, 0, 0,
++    },
++    {
++        65, 65, 65, 65, 51, 51, 83, 83, 35, 35, 35, 35, 20, 20, 20, 20,
++        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 4, 0,
++        4, 0, 0, 0, 4, 0, 0, 0,
++    },
++    {
++        49, 49, 49, 49, 34, 34, 34, 34, 67, 67, 67, 67, 20, 20, 20, 20,
++        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 4, 0,
++        4, 0, 0, 0, 4, 0, 0, 0,
++    },
++    {
++        33, 33, 33, 33, 50, 50, 50, 50, 19, 19, 19, 19, 3, 3, 3, 3,
++        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 3, 0,
++        3, 0, 0, 0, 3, 0, 0, 0,
++    },
++    {
++        33, 33, 33, 33, 18, 18, 18, 18, 2, 2, 2, 2, 2, 2, 2, 2,
++        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 2, 0,
++        2, 0, 0, 0, 2, 0, 0, 0,
++    },
++    {
++        17, 17, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
++        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0,
++        1, 0, 0, 0, 1, 0, 0, 0,
++    },
++    {
++        1, 1, 1, 1, 18, 18, 18, 18, 35, 35, 35, 35, 51, 51, 51, 51,
++        51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 0, 51, 0,
++        51, 0, 0, 0, 51, 0, 0, 0,
++    },
++    {
++        1, 1, 1, 1, 18, 18, 18, 18, 34, 34, 34, 34, 34, 34, 34, 34,
++        34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 0, 34, 0,
++        34, 0, 0, 0, 34, 0, 0, 0,
++    },
++    {
++        1, 1, 1, 1, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
++        17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 0, 17, 0,
++        17, 0, 0, 0, 17, 0, 0, 0,
++    },
++};
++static const CAV_CONST uint8_t cv_run[7][48] = {
++    {
++        1, 1, 1, 1, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
++        17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
++        17, 17, 17, 17, 17, 0, 17, 0, 17, 0, 0, 0, 17, 0, 0, 0,
++    },
++    {
++        1, 1, 1, 1, 18, 18, 18, 18, 34, 34, 34, 34, 34, 34, 34, 34,
++        34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34,
++        34, 34, 34, 34, 34, 0, 34, 0, 34, 0, 0, 0, 34, 0, 0, 0,
++    },
++    {
++        18, 18, 2, 2, 34, 34, 34, 34, 50, 50, 50, 50, 50, 50, 50, 50,
++        50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50,
++        50, 50, 50, 50, 50, 0, 50, 0, 50, 0, 0, 0, 50, 0, 0, 0,
++    },
++    {
++        18, 18, 2, 2, 34, 34, 34, 34, 51, 51, 51, 51, 67, 67, 67, 67,
++        67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67, 67,
++        67, 67, 67, 67, 67, 0, 67, 0, 67, 0, 0, 0, 67, 0, 0, 0,
++    },
++    {
++        18, 18, 2, 2, 51, 51, 35, 35, 67, 67, 67, 67, 83, 83, 83, 83,
++        83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83, 83,
++        83, 83, 83, 83, 83, 0, 83, 0, 83, 0, 0, 0, 83, 0, 0, 0,
++    },
++    {
++        99, 83, 2, 2, 67, 67, 51, 51, 35, 35, 35, 35, 19, 19, 19, 19,
++        19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
++        19, 19, 19, 19, 19, 0, 19, 0, 19, 0, 0, 0, 19, 0, 0, 0,
++    },
++    {
++        51, 35, 19, 3, 83, 83, 67, 67, 99, 99, 99, 99, 116, 116, 116, 116,
++        133, 133, 133, 133, 150, 150, 150, 150, 167, 167, 167, 167, 184, 184, 184, 184,
++        201, 201, 201, 201, 218, 0, 218, 0, 235, 0, 0, 0, 0, 0, 0, 0,
++    },
++};
+diff --git a/src/c64x/c64avc_cavlc_block.sa b/src/c64x/c64avc_cavlc_block.sa
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6331c5340e84809090530de7d6a77b439222699
+--- /dev/null
++++ b/src/c64x/c64avc_cavlc_block.sa
+@@ -0,0 +1,284 @@
++; H.264 9.2 residual_block_cavlc, little-endian DM642.
++; Arguments follow the TI COFF C ABI. Reader offsets are checked by
++; cabac_layout_check in c64avc_cabac.c. Keep pos in bits relative to ptr.
++; dec_bs_refill and yield recovery preserve four bytes before ptr.
++; Every LDNW yields at least 25 bits after byte reversal and alignment.
++; On a short window, escape or invalid token, retry in C without committing.
++;
++; The key for each table is CLZ plus 3 (token) or 2 (zeros/run) bits.
++; Mask off bits beyond the table width, including the CLZ sentinel.
++
++        .def _cav_block_c64x
++_cav_block_c64x: .cproc state, nc, limit, scan, dst, levels, tokens, totals, runs
++        .reg ptr, last, pos, addr, word, off, tmp, pred, test, z, key, val
++        .reg cls, idx, tc, ones, i, suffix, adjust, prefix, size, code
++        .reg sign, mag, level, threshold, zeros, coeff, run, result, bits
++        .reg original, used
++        .reg k32, k15, k14, zero, byteidx, shift
++
++        ldw *state[3], ptr
++        ldw *state[4], last
++        ldw *state[2], bits     ; FULL11g reader: bit 0..7 in *ptr; upstream counts bits left
++        neg bits, bits
++        mvk 37, tmp
++        ldbu *state[tmp], pred
++        zero zero
++
++        mvk 32, k32
++
++        mvk 15, k15
++        mvk 14, k14
++
++        mvk -1, result
++; Worst case 16 + 16*21 + 9 + 15*11 = 526 bits plus four bytes lookahead.
++        mvk 72, tmp
++        sub last, ptr, idx
++        cmplt idx, tmp, test
++        or pred, test, pred
++  [pred] b cv_exit
++        neg bits, pos
++        shr pos, 3, byteidx
++        add ptr, byteidx, addr
++        ldnw *addr, word
++        swap4 word, word
++        swap2 word, word
++        and pos, 7, off
++        shl word, off, word
++        mv word, original
++; Fixed six-bit coeff_token for nC >= 8. 2 and 7 are reserved.
++        cmpgt nc, 7, pred
++  [!pred] b cv_variable
++        shru word, 26, val
++        cmpeq val, 2, pred
++        cmpeq val, 7, test
++        or pred, test, pred
++  [pred] b cv_exit
++        cmpeq val, 3, pred
++        add val, 4, val
++  [pred] zero val
++        add pos, 6, pos
++        b cv_counts
++
++cv_variable:
++        cmpgt nc, 1, cls
++        cmpgt nc, 3, tmp
++        add cls, tmp, cls
++        cmplt nc, 0, pred
++  [pred] mvk 3, cls
++        shl cls, 7, idx
++        shl cls, 3, tmp
++        add idx, tmp, idx
++        clr word, 0, 15, word
++        set word, 15, 15, tmp
++        lmbd 1, tmp, z
++        shl word, z, tmp
++        extu tmp, 1, 29, key
++        shl z, 3, tmp
++        add tmp, key, key
++        add idx, key, idx
++        ldhu *tokens[idx], val
++        cmpeq val, 0, pred
++  [pred] b cv_exit
++        extu val, 27, 27, tmp
++        add pos, tmp, pos
++        shru val, 5, val
++cv_counts:
++        shru val, 2, tc
++        and val, 3, ones
++        cmpgt tc, limit, pred
++  [pred] b cv_exit
++        cmpeq tc, 0, pred
++  [pred] b cv_commit
++; Trailing signs, high frequency first.
++        zero i
++        cmpeq ones, 0, pred
++  [pred] b cv_suffix
++; pos started at -bits. Even the longest token plus 3 signs fits
++; in the 25 valid bits of the original unaligned load.
++        add pos, bits, used
++        shl original, used, word
++        add pos, ones, pos
++; At most three signs. Independent sign extensions avoid a loop branch
++; and keep the original word available for the total_zeros lookup.
++        shr word, 31, sign
++        or sign, 1, level
++        stw level, *levels
++        cmpgt ones, 1, pred
++        ext word, 1, 31, sign
++        or sign, 1, level
++  [pred] stw level, *levels[1]
++        cmpgt ones, 2, test
++        ext word, 2, 31, sign
++        or sign, 1, level
++  [test] stw level, *levels[2]
++        shl word, ones, word
++        mv ones, i
++cv_suffix:
++        cmpeq i, tc, pred
++; Only trailing ones: after the sign loop word already points at
++; total_zeros. These short tokens leave at least nine valid bits.
++; tc == ones <= 3, below every block limit (4, 15, 16).
++  [pred] b cv_total_key
++        cmplt ones, 3, adjust
++        cmpgt tc, 10, tmp
++        and tmp, adjust, suffix
++        shl adjust, 1, adjust
++cv_level:
++        shr pos, 3, byteidx
++        add ptr, byteidx, addr
++        ldnw *addr, word
++        swap4 word, word
++        swap2 word, word
++        and pos, 7, off
++        shl word, off, word
++        lmbd 1, word, prefix
++        cmpgt prefix, k14, pred
++  [pred] b cv_exit
++        cmpeq prefix, k14, pred
++        cmpeq suffix, 0, test
++        and pred, test, pred
++        mv suffix, size
++  [pred] mvk 4, size
++        add prefix, 1, tmp
++        add pos, tmp, pos
++        shl word, tmp, word
++        sub k32, size, shift
++        shru word, shift, tmp
++        add pos, size, pos
++        shl prefix, suffix, code
++        add code, tmp, code
++        add code, adjust, code
++        zero adjust
++        shru code, 1, mag
++        add mag, 1, mag
++        and code, 1, sign
++        mv mag, level
++  [sign] neg mag, level
++        stw level, *levels[i]
++        cmpeq suffix, 0, pred
++  [pred] mvk 1, suffix
++        mvk 3, threshold
++        sub suffix, 1, tmp
++        shl threshold, tmp, threshold
++        cmpgt mag, threshold, pred
++        cmplt suffix, 6, test
++        and pred, test, pred
++        add suffix, pred, suffix
++        add i, 1, i
++        cmplt i, tc, pred
++  [pred] b cv_level
++
++        zero zeros
++        cmpeq tc, limit, pred
++  [pred] b cv_scatter
++        shr pos, 3, byteidx
++        add ptr, byteidx, addr
++        ldnw *addr, word
++        swap4 word, word
++        swap2 word, word
++        and pos, 7, off
++        shl word, off, word
++cv_total_key:
++        sub tc, 1, idx
++        cmplt nc, 0, pred
++  [pred] add idx, k15, idx
++        shl idx, 5, tmp
++        shl idx, 3, idx
++        add tmp, idx, idx
++        clr word, 0, 22, word
++        set word, 22, 22, tmp
++        lmbd 1, tmp, z
++        shl word, z, tmp
++        extu tmp, 1, 30, key
++        shl z, 2, tmp
++        add tmp, key, key
++        add idx, key, idx
++        ldbu *totals[idx], val
++        cmpeq val, 0, pred
++  [pred] b cv_exit
++        and val, 15, tmp
++        add pos, tmp, pos
++        shru val, 4, zeros
++        add zeros, tc, tmp
++        cmpgt tmp, limit, pred
++  [pred] b cv_exit
++
++; Scatter from high to low, consuming each run immediately. No run array.
++cv_scatter:
++        stnw zero, *dst
++        stnw zero, *+dst(4)
++        cmpeq limit, 4, pred
++  [!pred] stnw zero, *+dst(8)
++  [!pred] stnw zero, *+dst(12)
++  [!pred] stnw zero, *+dst(16)
++  [!pred] stnw zero, *+dst(20)
++  [!pred] stnw zero, *+dst(24)
++  [!pred] stnw zero, *+dst(28)
++        add tc, zeros, coeff
++        zero i
++cv_place:
++        sub coeff, 1, coeff
++        ldbu *scan[coeff], idx
++        ldw *levels[i], level
++        sth level, *dst[idx]
++        add i, 1, i
++        cmpeq i, tc, pred
++  [pred] b cv_commit
++        cmpeq zeros, 0, pred
++  [pred] b cv_dense
++        shr pos, 3, byteidx
++        add ptr, byteidx, addr
++        ldnw *addr, word
++        swap4 word, word
++        swap2 word, word
++        and pos, 7, off
++        shl word, off, word
++        sub zeros, 1, idx
++        mvk 6, tmp
++        cmpgt idx, tmp, pred
++  [pred] mv tmp, idx
++        shl idx, 5, tmp
++        shl idx, 4, idx
++        add tmp, idx, idx
++        clr word, 0, 20, word
++        set word, 20, 20, tmp
++        lmbd 1, tmp, z
++        shl word, z, tmp
++        extu tmp, 1, 30, key
++        shl z, 2, tmp
++        add tmp, key, key
++        add idx, key, idx
++        ldbu *runs[idx], val
++        cmpeq val, 0, pred
++  [pred] b cv_exit
++        and val, 15, tmp
++        add pos, tmp, pos
++        shru val, 4, run
++        cmpgt run, zeros, pred
++  [pred] b cv_exit
++        sub zeros, run, zeros
++        sub coeff, run, coeff
++        b cv_place
++
++; No zeros remain: no run_before fields or bitstream loads in this tail.
++; At least one coefficient remains (the i == tc branch precedes this one).
++cv_dense:
++        sub coeff, 1, coeff
++        ldbu *scan[coeff], idx
++        ldw *levels[i], level
++        sth level, *dst[idx]
++        add i, 1, i
++        cmplt i, tc, pred
++  [pred] b cv_dense
++
++; FULL11g: our C reader keeps the byte pointer and the bit in that byte.
++cv_commit:
++        shr pos, 3, byteidx
++        add ptr, byteidx, addr
++        and pos, 7, off
++        stw off, *state[2]
++        stw addr, *state[3]
++        mv tc, result
++cv_exit:
++        .return result
++        .endproc
+diff --git a/src/c64x/c64avc_cavlc_skip.sa b/src/c64x/c64avc_cavlc_skip.sa
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae83428dc8eb9fe07ee6baa1415f496c58f9b1f3
+--- /dev/null
++++ b/src/c64x/c64avc_cavlc_skip.sa
+@@ -0,0 +1,86 @@
++; Packed QDMA staging -> contiguous Y (16 lines), UV (8 lines) in L2.
++; Each iteration copies 64 bytes. wide = chunks per line minus one (0, 1, 2).
++; Both buffers are 8-byte aligned. dec_skip_strip checks the row layout.
++        .def _cv_copy_skip_c64x
++_cv_copy_skip_c64x: .cproc dst, src, wide
++        .reg count, more, step, stride, remaining, offset
++        .reg a1h:a1l, a2h:a2l, a3h:a3l, a4h:a4l
++        .reg a5h:a5l, a6h:a6l, a7h:a7l, a8h:a8l
++        .no_mdep
++        mvk 24, count
++        mpy count, wide, offset
++        add count, offset, count
++        shl wide, 6, offset
++        mvk 1280, stride
++        sub stride, offset, stride
++        mv wide, remaining
++cv_strip_loop: .trip 24,72,24
++        lddw *src[0], a1h:a1l
++        lddw *src[1], a2h:a2l
++        lddw *src[2], a3h:a3l
++        lddw *src[3], a4h:a4l
++        lddw *src[4], a5h:a5l
++        lddw *src[5], a6h:a6l
++        lddw *src[6], a7h:a7l
++        lddw *src[7], a8h:a8l
++        stdw a1h:a1l, *dst[0]
++        stdw a2h:a2l, *dst[1]
++        stdw a3h:a3l, *dst[2]
++        stdw a4h:a4l, *dst[3]
++        stdw a5h:a5l, *dst[4]
++        stdw a6h:a6l, *dst[5]
++        stdw a7h:a7l, *dst[6]
++        stdw a8h:a8l, *dst[7]
++        mvk 64, step
++        add src, step, src
++  [!remaining] mv stride, step
++        sub remaining, 1, offset
++  [!remaining] mv wide, offset
++        mv offset, remaining
++        add dst, step, dst
++        sub count, 1, count
++        cmpgt count, 0, more
++  [more] b cv_strip_loop
++        .return
++        .endproc
++
++; Duplicate the first zero-motion skip's neighbour and deblock records.
++; Only five doublewords can be nonzero. The slot repeats in both halves.
++        .def _cv_skip_edges_c64x
++_cv_skip_edges_c64x: .cproc top, dbk, count
++        .reg topstep, dbkstep, more, zh:zl
++        .reg rh:rl, ih:il, fh:fl, sh:sl, qh:ql
++        lddw *top[2], rh:rl
++        lddw *top[4], ih:il
++        lddw *top[5], fh:fl
++        lddw *dbk[8], sh:sl
++        lddw *dbk[10], qh:ql
++        zero zh
++        zero zl
++        mvk 48, topstep
++        mvk 88, dbkstep
++cv_edges_loop: .trip 3,11
++        add top, topstep, top
++        add dbk, dbkstep, dbk
++        stdw zh:zl, *top[0]
++        stdw zh:zl, *top[1]
++        stdw rh:rl, *top[2]
++        stdw zh:zl, *top[3]
++        stdw ih:il, *top[4]
++        stdw fh:fl, *top[5]
++        stdw zh:zl, *dbk[0]
++        stdw zh:zl, *dbk[1]
++        stdw zh:zl, *dbk[2]
++        stdw zh:zl, *dbk[3]
++        stdw zh:zl, *dbk[4]
++        stdw zh:zl, *dbk[5]
++        stdw zh:zl, *dbk[6]
++        stdw zh:zl, *dbk[7]
++        stdw sh:sl, *dbk[8]
++        stdw sh:sl, *dbk[9]
++        stdw qh:ql, *dbk[10]
++        sub count, 1, count
++        cmpgt count, 0, more
++  [more] b cv_edges_loop
++        .return
++        .endproc
+diff --git a/src/c64x/c64avc_cavlc_ue.sa b/src/c64x/c64avc_cavlc_ue.sa
+new file mode 100644
+index 0000000000000000000000000000000000000000..b394470c28a1c2ea303835d1a7cc2e9995d41d56
+--- /dev/null
++++ b/src/c64x/c64avc_cavlc_ue.sa
+@@ -0,0 +1,36 @@
++; Unsigned Exp-Golomb (also se, te, me): upstream's c64avc_cavlc_ue.sa on our reader (state[3] = byte pointer,
++; state[2] = bit 0..7 in that byte, state[4] = end). One unaligned load holds 25 bits at every alignment, so
++; prefixes up to 12 zeros. Long codes and the last bytes go to the C reader (returns -1, reader untouched).
++        .def _cav_ue_c64x
++_cav_ue_c64x: .cproc state
++        .reg ptr, last, bits, word, z, len, shift
++        .reg tmp, pred, k32, result
++        ldw *state[3], ptr
++        ldw *state[4], last
++        ldw *state[2], bits
++        mvk -1, result
++        mvk 32, k32
++        sub last, ptr, tmp
++        cmplt tmp, 8, pred
++  [pred] b ue_exit
++        ldnw *ptr, word
++        swap4 word, word
++        swap2 word, word
++        shl word, bits, word
++        lmbd 1, word, z
++        cmpgt z, 12, pred
++  [pred] b ue_exit
++        add z, z, len
++        add len, 1, len
++        sub k32, len, shift
++        shru word, shift, tmp
++        sub tmp, 1, result
++        add bits, len, bits
++        shr bits, 3, tmp
++        add ptr, tmp, ptr
++        and bits, 7, bits
++        stw bits, *state[2]
++        stw ptr, *state[3]
++ue_exit:
++        .return result
++        .endproc

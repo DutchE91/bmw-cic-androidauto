@@ -128,7 +128,7 @@ def build_libcicaa(t, b, mbedtls):
     patched = patched_sources(b, mbedtls)
     srcs = [patched.get(f.name, f) for f in sorted((mbedtls / 'library').glob('*.c'))
             if f.name not in ('net_sockets.c', 'timing.c')]
-    srcs += [SRC / 'libcicaa' / (n + '.c') for n in ('aa_core', 'aa_usb_qnx', 'aa_usb_recover', 'cicaa', 'cicaa_gcm', 'aa_video', 'aa_video_cpl')]
+    srcs += [SRC / 'libcicaa' / (n + '.c') for n in ('aa_core', 'aa_usb_qnx', 'aa_usb_recover', 'cicaa', 'cicaa_gcm', 'aa_tls_rx', 'aa_video', 'aa_video_cpl')]
     objs = []
     cfg = (SRC / 'libcicaa/cicaa_config.h').stat().st_mtime   # mbed TLS objects depend on it
     for f in srcs:
@@ -142,11 +142,14 @@ def build_libcicaa(t, b, mbedtls):
     fast = b / 'patched/fast_gcm.c'
     fast.write_bytes(apply_patch((mbedtls / 'library/gcm.c').read_bytes().decode('latin-1').replace('\r\n', '\n'),
                                  (ROOT / 'patches/fast-mbedtls-gcm-aligned.patch').read_text()).encode('latin-1'))
-    for f, n in ((mbedtls / 'library/aes.c', 'fast_aes'), (mbedtls / 'library/block_cipher.c', 'fast_block_cipher'), (fast, 'fast_gcm')):
+    for f, n in ((mbedtls / 'library/aes.c', 'fast_aes'), (mbedtls / 'library/block_cipher.c', 'fast_block_cipher'), (fast, 'fast_gcm'),
+                 (SRC / 'libcicaa/aa_gcm_fast.c', 'aa_gcm_fast')):     # FULL11g: upstream's kernel on the fast copy's context
         o = obj / (n + '.o')
         t.run('ntosh-gcc-3.3.5', flags + ['-O3', '-fomit-frame-pointer', '-fno-strict-aliasing', '-DMBEDTLS_BLOCK_CIPHER_C',
-                                          '-DMBEDTLS_GCM_LARGE_TABLE', '-include', 'cicaa_gcm_fast.h', '-c', f, '-o', o], quiet=True)
+                                          '-DMBEDTLS_GCM_LARGE_TABLE', '-DAA_GCM_SH4_ASM', '-include', 'cicaa_gcm_fast.h', '-c', f, '-o', o], quiet=True)
         objs.append(o)
+    t.run('ntosh-as', ['-little', '-o', obj / 'aa_gcm_sh4.o', SRC / 'libcicaa/aa_gcm_sh4.s'])
+    objs.append(obj / 'aa_gcm_sh4.o')
     lib = b / 'libcicaa.so'
     t.run('ntosh-gcc-3.3.5', ['-m4', '-ml', '-shared', '-Wl,-z,defs', '-Wl,-soname,libcicaa.so', '-o', lib] + objs + ['-lusbdi', '-lasound', '-lc'])
     t.run('ntosh-strip', ['--strip-unneeded', lib])

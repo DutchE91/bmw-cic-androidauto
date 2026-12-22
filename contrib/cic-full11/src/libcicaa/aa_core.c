@@ -20,6 +20,7 @@
 #include "aa_video.h"
 #include "aap_paths.h"
 #include "cicaa_gcm.h"
+#include "aa_tls_rx.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
@@ -47,6 +48,10 @@ typedef struct {
     mbedtls_ssl_context *ssl;       /* set after TLS: frames then encrypted */
     int enc;
     unsigned char rx[RXCAP]; size_t rxn;
+    /* FULL11g, after upstream PR 147 (zc: not switched off). rxr: start of what is unread in rx (always 0 without zc).
+     * vb: buffer for the video message under way, handed to the video queue instead of being copied. */
+    int zc; size_t rxr; unsigned char *vb;
+    struct { unsigned long direct, tls, moved, given, copied; unsigned long long us; } rs;   /* since the last RX report */
     unsigned char *msg; size_t msgn;           /* the complete (decrypted) message */
     unsigned char single[65536];               /* one-frame messages */
     unsigned char vmsg[RXCAP + 1];             /* fragments of the video channel */
@@ -160,6 +165,30 @@ static int send_msg(aa_t *a, int ch, int ctrl, int msgid, const unsigned char *b
 static unsigned long long mono_us(void);
 #include "aa_audio.h"
 
+/* FULL11g: a frame is done. Without zc the rest moves to the front at once, as before. */
+static void rx_consume(aa_t *a, size_t n)
+{
+    a->rxr += n;
+    if (a->rxr == a->rxn) { a->rxr = a->rxn = 0; return; }
+    if (a->zc) return;
+    memmove(a->rx, a->rx + a->rxr, a->rxn - a->rxr);
+    a->rs.moved += a->rxn - a->rxr;
+    a->rxn -= a->rxr; a->rxr = 0;
+}
+/* Before a read: always at least half the buffer free. A part of one frame (under 64 KB) moves, now and then. */
+static void rx_room(aa_t *a)
+{
+    if (!a->rxr || RXCAP - a->rxn >= RXCAP / 2) return;
+    memmove(a->rx, a->rx + a->rxr, a->rxn - a->rxr);
+    a->rs.moved += a->rxn - a->rxr;
+    a->rxn -= a->rxr; a->rxr = 0;
+}
+static unsigned char *video_buf(aa_t *a)
+{
+    if (a->zc && !a->vb) a->vb = av_buf_get();
+    return a->vb ? a->vb + AV_BUF_HEAD : a->vmsg;
+}
+
 /* Read one complete message, decrypting per frame. 1 ok, 0 timeout, <0 err.
  * FULL11: every channel has its own message under way. Before, one buffer served all: a timeout between two fragments,
  * or audio between two fragments of a picture, spoiled that picture. */
@@ -167,26 +196,27 @@ static int read_msg(aa_t *a, int timeout_ms)
 {
     int waited = 0;
     for (;;) {
-        while (a->rxn >= 4) {
-            int ch = a->rx[0], fl = a->rx[1], skip = 0;
-            size_t sz = ((size_t)a->rx[2] << 8) | a->rx[3];
+        while (a->rxn - a->rxr >= 4) {
+            const unsigned char *f = a->rx + a->rxr;
+            int ch = f[0], fl = f[1], skip = 0;
+            size_t sz = ((size_t)f[2] << 8) | f[3], left = 0;
             size_t hdr = ((fl & F_COMPLETE) == F_FIRST) ? 8 : 4;
             int one = (fl & F_COMPLETE) == F_COMPLETE;
             size_t cap = one ? sizeof a->single - 1 : RXCAP;
-            if (a->rxn < hdr + sz) break;
+            if (a->rxn - a->rxr < hdr + sz) break;
             if ((fl & F_ENC) && !a->ssl) {
                 /* Connect again after Disconnect without re-plugging: the phone may
                    still send encrypted frames of the old session. Drop them instead of
                    failing the new session. */
-                memmove(a->rx, a->rx + hdr + sz, a->rxn - hdr - sz);
-                a->rxn -= hdr + sz;
+                rx_consume(a, hdr + sz);
                 if (++g_aa_stale_frames <= 20) a->lg("V60 skipped stale encrypted frame before TLS");
                 continue;
             }
             if (ch != CH_VIDEO && a->frag[CH_VIDEO].active && ++a->interleaved <= 4)
                 a->lg("AA interleave ch=%d flags=%02x inside a picture of %u bytes so far", ch, fl, (unsigned)a->frag[CH_VIDEO].n);
             if (!one && (fl & F_FIRST)) {
-                if (!a->frag[ch].data) a->frag[ch].data = ch == CH_VIDEO ? a->vmsg : malloc(RXCAP + 1);
+                if (ch == CH_VIDEO) a->frag[ch].data = video_buf(a);
+                if (!a->frag[ch].data) a->frag[ch].data = malloc(RXCAP + 1);
                 if (!a->frag[ch].data) { a->lg("AA no memory for fragments ch=%d", ch); return -2; }
                 if (a->frag[ch].active) a->lg("AA restarted fragment ch=%d", ch);
                 a->frag[ch].active = 1; a->frag[ch].n = 0;
@@ -195,14 +225,23 @@ static int read_msg(aa_t *a, int timeout_ms)
                 cap = sizeof a->single - 1;
                 if (++a->orphans <= 5) a->lg("AA orphan fragment ch=%d flags=%02x dropped", ch, fl);
             }
-            if (one || skip) { a->msg = a->single; a->msgn = 0; }
+            if (one || skip) { a->msg = one && ch == CH_VIDEO && a->zc && !a->frag[ch].active ? video_buf(a) : a->single; a->msgn = 0; }
             else { a->msg = a->frag[ch].data; a->msgn = a->frag[ch].n; }
             if (fl & F_ENC) {
-                tin_push(a, a->rx + hdr, sz);
-                for (;;) {
+                unsigned long long t0 = mono_us();
+                left = sz;
+                if (a->zc && a->tin_r == a->tin_w) {       /* whole records: straight from rx into the message */
+                    size_t outn, used;
+                    int d = aa_tls_rx_direct(a->ssl, f + hdr, sz, a->msg + a->msgn, cap - a->msgn, &outn, &used);
+                    a->msgn += outn; left -= used; a->rs.direct += outn;
+                    if (d == AA_TLS_RX_OVERFLOW) { a->lg("AA rx overflow ch=%d", ch); return -2; }
+                    if (d == AA_TLS_RX_BAD_MAC) { a->lg("AA decrypt: record refused (wrong tag, direct)"); return -4; }
+                }
+                if (left) tin_push(a, f + hdr + (sz - left), left);
+                while (left) {
                     int r = mbedtls_ssl_read(a->ssl, a->msg + a->msgn, cap + 1 - a->msgn);
                     if (r > 0) {
-                        a->msgn += (size_t)r;
+                        a->msgn += (size_t)r; a->rs.tls += (unsigned long)r;
                         if (a->msgn > cap) { a->lg("AA rx overflow ch=%d", ch); return -2; }
                         continue;
                     }
@@ -210,13 +249,13 @@ static int read_msg(aa_t *a, int timeout_ms)
                     { char e[96]; mbedtls_strerror(r, e, sizeof e); a->lg("AA decrypt -0x%04x %s", -r, e); }
                     return -4;
                 }
+                a->rs.us += mono_us() - t0;
             } else {
                 if (a->msgn + sz > cap) { a->lg("AA rx overflow"); return -2; }
-                memcpy(a->msg + a->msgn, a->rx + hdr, sz);
+                memcpy(a->msg + a->msgn, f + hdr, sz);
                 a->msgn += sz;
             }
-            memmove(a->rx, a->rx + hdr + sz, a->rxn - hdr - sz);
-            a->rxn -= hdr + sz;
+            rx_consume(a, hdr + sz);
             if (skip) continue;
             a->msg_ch = ch; a->msg_flags = fl;
             if (one) return 1;
@@ -227,7 +266,9 @@ static int read_msg(aa_t *a, int timeout_ms)
         {
             /* in slices of at most 100 ms, and never longer than the caller asked for */
             int slice = timeout_ms - waited < 100 ? timeout_ms - waited : 100;
-            int r = a->t->recv(a->t->ctx, a->rx + a->rxn, (int)(sizeof a->rx - a->rxn), slice);
+            int r;
+            rx_room(a);
+            r = a->t->recv(a->t->ctx, a->rx + a->rxn, (int)(sizeof a->rx - a->rxn), slice);
             if (r < 0) { a->lg("AA transport recv error %d", r); return -1; }
             if (r == 0) waited += slice; else a->rxn += (size_t)r;
         }
@@ -478,6 +519,12 @@ static int video_ack_drain(aa_t *a, int force_all)
             a->lg("V62 video ACK: acked %lu, pending %u (max %u), ring backlog %lu AUs / %lu KB, ACK delay avg %lu max %lu ms, forced %lu, flushed %lu, session %lu",
                   a->vacked, s.pending, s.max_pending, s.ring_unread_aus, s.ring_unread_kb,
                   d ? s.delay_sum_ms / d : 0UL, s.delay_max_ms, s.forced, s.flushed, a->vsession);
+            /* FULL11g: what the receive path did for those pictures (all channels) */
+            a->lg("RX %lu pictures: direct %lu KB, mbedtls %lu KB, decrypt %lu ms = %lu ns/byte, rx moved %lu KB, pictures handed over %lu copied %lu",
+                  d, a->rs.direct / 1024, a->rs.tls / 1024, (unsigned long)(a->rs.us / 1000),
+                  a->rs.direct + a->rs.tls ? (unsigned long)(a->rs.us * 1000 / (a->rs.direct + a->rs.tls)) : 0UL,
+                  a->rs.moved / 1024, a->rs.given, a->rs.copied);
+            memset(&a->rs, 0, sizeof a->rs);
         }
     }
     return 0;
@@ -486,10 +533,16 @@ static int video_ack_drain(aa_t *a, int force_all)
 static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
 {
     size_t off = (id == AV_MEDIA_TS) ? 8 : 0;   /* u64 timestamp first */
-    if (n < off || av_push(id, p, n)) {
+    unsigned char head[48];                       /* the buffer may be gone after av_push_own */
+    size_t hn = n > off ? n - off : 0;
+    if (hn > sizeof head) hn = sizeof head;
+    if (a->vframes < 3 && hn) memcpy(head, p + off, hn);
+    int own = a->vb && a->msg == a->vb + AV_BUF_HEAD;
+    if (n < off || av_push_own(id, own ? &a->vb : 0, p, n)) {
         a->lg("V13 VIDEO_REJECTED id=%d bytes=%u; no ACK",id,(unsigned)n);
         return -1;
     }
+    if (own && !a->vb) ++a->rs.given; else ++a->rs.copied;
     if (a->vfd >= 0 && a->vbytes < 16UL * 1024 * 1024) {
         write(a->vfd, p + off, n - off);
         a->vbytes += n - off;
@@ -507,7 +560,7 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
             a->cbytes += sizeof h + len;
         else { close(a->cfd); a->cfd = -1; }
     }
-    if (a->vframes < 3) hexline(a, "AA video", p + off, n - off);
+    if (a->vframes < 3) hexline(a, "AA video", head, hn);
     ++a->vframes;
     if (a->vframes % 30 == 1)
         a->lg("AA video frames=%lu bytes=%lu", a->vframes, a->vbytes);
@@ -781,6 +834,9 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
     rc = cicaa_gcm_select(access(AAP_FASTCRYPTO_OFF, 0) != 0);
     lg("AA CRYPTO %s", rc > 0 ? "FAST (AES-GCM -O3, 8-bit table; check passed)" :
        rc ? "OLD: the fast one FAILED its check" : "OLD (fastcrypto.off)");
+    lg("AA GCM receive kernel: %s", cicaa_gcm_kernel(access(AAP_SH4CRYPTO_OFF, 0) != 0));
+    a->zc = access(AAP_ZEROCOPY_OFF, 0) != 0;
+    lg("AA RX %s", a->zc ? "direct (records straight into the message, pictures handed over)" : "as FULL11f (zerocopy.off)");
     mbedtls_entropy_add_source(&ent, cicaa_entropy, 0, 32, MBEDTLS_ENTROPY_SOURCE_STRONG);
     if ((rc = mbedtls_ctr_drbg_seed(&rng, mbedtls_entropy_func, &ent, (const unsigned char *)"cicaa", 5))) { lg("AA drbg -0x%04x", -rc); goto out; }
     if ((rc = mbedtls_x509_crt_parse(&crt, pki->crt, pki->crt_len))) { mbedtls_strerror(rc, e, sizeof e); lg("AA HU cert parse -0x%04x %s", -rc, e); goto out; }
@@ -894,6 +950,8 @@ out:
     audio_close();
     av_close();
     av_native_release();
+    if (a->vb) { av_buf_put(a->vb); a->vb = 0; }
+    av_buf_trim();
     if (a->vfd >= 0) close(a->vfd);
     if (a->cfd >= 0) close(a->cfd);
     lg("AA stage=%d summary=%s video_frames=%lu video_bytes=%lu cap_bytes=%lu", stage, summary, a->vframes, a->vbytes, a->cbytes);

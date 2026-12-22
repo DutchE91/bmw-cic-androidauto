@@ -1,5 +1,5 @@
 #!/bin/ksh
-# Android Auto only installer (FULL11f) for the BMW CIC HIGH: one stick for every supported HmiMain build (the plugin
+# Android Auto only installer (FULL11g) for the BMW CIC HIGH: one stick for every supported HmiMain build (the plugin
 # finds the build itself) and all 5 DM642 DSP images (AAVIDEO/install.sh picks the decoder that fits the car's image). Encoded as /fs/usb0/copie_scr.sh; the CIC runs it only during boot.
 #
 #  0. One splash for the whole run: AAP/aapsplash (the original Android Auto splash), fed through /tmp/aap_progress.
@@ -312,7 +312,7 @@ aa_install() {
  done
  # FULL10 kill switches: every extra is on; an empty file AAPSET/<name>.off on the stick switches that one off,
  # and without the file it is on again. The plugin reads them once per boot, so a change restarts the CIC.
- for N in camguard tuiv gpsraw roller ptt focus tuikeys usbrec aadsp fastcrypto; do
+ for N in camguard tuiv gpsraw roller ptt focus tuikeys usbrec aadsp fastcrypto sh4crypto zerocopy; do
   stick_here || { echo "STICK_GONE: switches left as they are"; break; }
   typeset -u U=$N
   F=

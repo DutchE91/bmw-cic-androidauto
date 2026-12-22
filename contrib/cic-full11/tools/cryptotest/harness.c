@@ -4,11 +4,13 @@
 #include "cicaa_gcm.h"
 typedef struct { unsigned fast, bits, ivn, adn, n, tagn; unsigned char *key, *iv, *ad, *in, *out; unsigned outsz, outn; } req;
 static mbedtls_cipher_context_t c;
+static const char *kname;
+#define KWANT 's'      /* the test only runs with the SH4 assembler in use */
 /* the way ssl_msg.c does it: cipher layer, tag appended */
 int t_run(req *r, int dec)
 {
     int rc; size_t olen = 0;
-    cicaa_gcm_select(0); if (r->fast && cicaa_gcm_select(1) != 1) return -99999;
+    cicaa_gcm_select(0); if (r->fast && (cicaa_gcm_select(1) != 1 || !(kname = cicaa_gcm_kernel(1)) || kname[0] != KWANT)) return -99999;
     mbedtls_cipher_init(&c);
     if ((rc = mbedtls_cipher_setup(&c, mbedtls_cipher_info_from_values(MBEDTLS_CIPHER_ID_AES, r->bits, MBEDTLS_MODE_GCM)))) return rc;
     if ((rc = mbedtls_cipher_setkey(&c, r->key, r->bits, dec ? MBEDTLS_DECRYPT : MBEDTLS_ENCRYPT))) return rc;
@@ -23,7 +25,7 @@ static cicaa_gcm_context g;
 int t_stream(req *r, int dec, unsigned step)
 {
     size_t o; unsigned at = 0, k; int rc;
-    cicaa_gcm_select(0); if (r->fast && cicaa_gcm_select(1) != 1) return -99999;
+    cicaa_gcm_select(0); if (r->fast && (cicaa_gcm_select(1) != 1 || !(kname = cicaa_gcm_kernel(1)) || kname[0] != KWANT)) return -99999;
     cicaa_gcm_init(&g);
     if ((rc = cicaa_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, r->key, r->bits))) return rc;
     if ((rc = cicaa_gcm_starts(&g, dec ? 0 : 1, r->iv, r->ivn))) return rc;
@@ -38,6 +40,7 @@ int t_self(int which)
 {
     return which == 0 ? mbedtls_aes_self_test(0) : which == 1 ? mbedtls_gcm_self_test(0) : which == 2 ? cicaaf_aes_self_test(0) : cicaaf_gcm_self_test(0);
 }
+void t_blocks(void) {}
 /* tiny libc */
 static unsigned char heap[131072] __attribute__((aligned(8))); static unsigned hp;
 void *calloc(size_t a, size_t b) { void *p; a = (a * b + 7) & ~7; if (hp + a > sizeof heap) hp = 0; p = heap + hp; hp += a; return memset(p, 0, a); }
