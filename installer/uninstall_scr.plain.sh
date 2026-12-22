@@ -22,6 +22,10 @@ if ! type rmdir >/dev/null 2>&1; then
  }
 fi
 USB=/fs/usb0
+# Same search as the installer: some units mount the stick elsewhere (/mnt/umass<id>t<part>).
+for C in "${0%/*}" /fs/usb0 /fs/usb1 /fs/usb2 /mnt/usb0 /mnt/usb1 /fs/umass0 /fs/umass1 /mnt/umass0 /mnt/umass1 /mnt/umass*; do
+ [ -d "$C/AAPUNINST" ] && { USB=$C; break; }
+done
 MARK="$USB/AAPUNINST"
 LOG="$USB/AAUNINSTALL.TXT"
 DIR=/mnt/hbdebug/aap

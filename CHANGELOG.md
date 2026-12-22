@@ -21,6 +21,8 @@
 - **Noise near the bottom edge while the picture scrolls.**
 - **Receive path**: records decrypted in place, SH-4 assembler AES-GCM, fewer copies.
 - **`aadsp` frees its dspipc handle** when it stops.
+- **USB stick mounted as `/mnt/umass<id>t<part>`** (seen on an F11): the installer and the
+  uninstaller now find it.
 - **Uninstaller** works on CICs without `rmdir` and waits longer for the hard disk.
 - **AA voice on Asian CICs (`CicHighAsnSecond`): connection 0x33 is no longer
   requested.** Those units refuse it every time (issues 44, 144). AA Audio mixes
