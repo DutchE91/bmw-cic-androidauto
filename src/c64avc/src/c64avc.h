@@ -23,8 +23,17 @@ extern "C" {
 #define C64AVC_ERR_CORRUPT      (-8)
 /* c64avc_parse_slice_header only: the slice starts below the decoded rows (skip it) */
 #define C64AVC_SLICE_BELOW      1
-/* DSP build: rows of macroblocks decoded of a 1280-wide picture (AA HD UI = top 480 lines) */
+/* DSP build: a taller 1280-wide picture is cut to its top rows of macroblocks (AA HD UI = top 480 lines).
+ * EXTRA rows are decoded below the shown ones and cropped from the output: blocks next to the cut predict
+ * from real pixels while the picture scrolls, and the last shown row is deblocked against its neighbour. */
+#if defined(_TMS320C6X) && !defined(C64AVC_FULL_HEIGHT) && !defined(C64AVC_CUT_BOTTOM)
+#define C64AVC_CUT_BOTTOM
+#endif
 #define C64AVC_TOP_MB_ROWS      30u
+#ifndef C64AVC_EXTRA_MB_ROWS
+#define C64AVC_EXTRA_MB_ROWS    2u
+#endif
+#define C64AVC_CUT_MB_ROWS      (C64AVC_TOP_MB_ROWS + C64AVC_EXTRA_MB_ROWS)
 
 /* Frame types (matches XDM IVIDEO_FrameType / avcd) */
 #define C64AVC_PIC_I            0
