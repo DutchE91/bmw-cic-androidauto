@@ -6,7 +6,9 @@
 
 - **AA voice on Asian CICs (`CicHighAsnSecond`): connection 0x33 is no longer
   requested.** Those units refuse it every time (issues 44, 144). AA Audio mixes
-  the voice into the music; BT Audio has no voice output there.
+  the voice into the music.
+- **BT Audio on Asian CICs: the voice channel (ch5) is not announced**, so the phone
+  can play navigation prompts and the Assistant over Bluetooth with the music.
 - **A voice prompt that cannot be played is discarded.** It used to keep the voice
   "wanted" for the rest of the session, so later prompts never asked for their
   connection again.

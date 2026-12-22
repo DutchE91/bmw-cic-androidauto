@@ -1043,13 +1043,14 @@ static volatile int g_aux_job_connect = 0;
 /* Japan/Korea/Asia CICs (CicHighAsnSecond) have no usable voice connection: nothing answers 0x58
  * (no AFA navigation, FABNavi stays silent) and 0x33 (eSRC_TTS) is refused every time (issues
  * 44/144). None is requested there: in AA Audio mode aadsp mixes ch5 into the media, in BT Audio
- * mode the voice is discarded (voice_unplayable). aadsp writes the Second's path when it looks
- * for it (AA Audio mode); until then the CIC counts as not Asian. */
+ * mode ch5 is not announced (libcicaa audio_discovery) and the phone has the voice on Bluetooth.
+ * aadsp writes the Second's path at plugin start; until then the CIC counts as not Asian and an
+ * unplayable voice is discarded (voice_unplayable). */
 static bool asn_cic() {
     static int known = 0;                              /* 1 = no, 2 = yes */
     if (known) return known == 2;
     char b[128] = {0};
-    int f = open("/dev/shmem/aap_second", O_RDONLY);
+    int f = open(AAP_SECOND, O_RDONLY);
     if (f < 0) return false;                           /* not known yet: ask again next time */
     int n = read(f, b, sizeof b - 1); close(f);
     if (n <= 0) return false;
@@ -1563,19 +1564,26 @@ static int g_aux_tid = 0, g_aux_tid_ok = 0;
 static void* aux_thread(void*) {
     struct timespec t = {0, 100000000};
     long start = mono_ms(); AutoWatch watch; watch.init((unsigned)start); int disp = 0, shown_once = 0, reclaim_armed = 0;
-    int find_pid = 0, find_done = 0;
+    int find_pid = 0, find_done = 0, who_done = 0;
     while (!g_aux_stop && g_app) {
         nanosleep(&t, 0);
         if (g_aux_stop) break;
         /* AA audio mode: the AUX1 heap search (1-1.5 s of /proc reads, car 2026-12-16) once
            at plugin start, read-only into a cache; "aux dec2" at AA start then only checks it. */
-        if (!find_done && !g_aa_polling && mono_ms() - start >= 2000 && file_exists(AAP_AAUDIO_ON) && file_exists(AAP_AADSP)) {
+        if (!find_done && !find_pid && !g_aa_polling && mono_ms() - start >= 2000 && file_exists(AAP_AAUDIO_ON) && file_exists(AAP_AADSP)) {
             find_done = 1;
             find_pid = spawnl(P_NOWAIT, AAP_AADSP, AAP_AADSP, "aux", "find", g_logs ? AAP_LOGDIR "/aadsp.log" : "", (char*)0);
             if (find_pid < 0) find_pid = 0;
             alog_val("dsp audio: aux find pid", find_pid);
         } else if (g_aa_polling) find_done = 1;
-        if (find_pid > 0) { int st = 0; if (waitpid(find_pid, &st, WNOHANG) == find_pid) { alog_val("dsp audio: aux find exit code", (st >> 8) & 0xff); find_pid = 0; } }
+        /* BT audio mode: only which CIC this is (AAP_SECOND), read before the channels are announced. */
+        if (!who_done && !find_pid && mono_ms() - start >= 2000 && !file_exists(AAP_AAUDIO_ON) && file_exists(AAP_AADSP)) {
+            who_done = 1;
+            find_pid = spawnl(P_NOWAIT, AAP_AADSP, AAP_AADSP, "aux", "who", g_logs ? AAP_LOGDIR "/aadsp.log" : "", (char*)0);
+            if (find_pid < 0) find_pid = 0;
+            alog_val("dsp audio: aux who pid", find_pid);
+        }
+        if (find_pid > 0) { int st = 0; if (waitpid(find_pid, &st, WNOHANG) == find_pid) { alog_val("dsp audio: aux find/who exit code", (st >> 8) & 0xff); find_pid = 0; } }
         int d = g_live_disp;
         if (d != disp) { disp = d; g_ptt_state = 0; if (g_aa_mic_hold) g_aa_mic_hold(d); }
         int want = speech_scope() && g_aa_speech_want ? g_aa_speech_want() : 0;

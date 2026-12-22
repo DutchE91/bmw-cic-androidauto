@@ -12,6 +12,7 @@ def build(second):
 #include <cassert>
 #include <cstring>
 #define O_RDONLY 0
+#define AAP_SECOND "second"
 static const char *second = %s;
 static int open(const char*, int) { return second ? 3 : -1; }
 static int read(int, char *b, unsigned n) { unsigned l = strlen(second); if (l > n) l = n; memcpy(b, second, l); return (int)l; }
