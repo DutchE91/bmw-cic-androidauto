@@ -68,6 +68,10 @@ typedef struct {
      * mbedtls_ssl_read (BIO copy + in-place + copy out), rx compaction,
      * TLS leftovers copied into tin. */
     unsigned long long mv_direct, mv_mbed, mv_rxmove, mv_tin, mv_compact_n;
+    /* Video message assembled straight in the shared ring (av_native_reserve):
+       msg base 10 bytes before the reservation, so msgid + u64 timestamp sit in
+       the record header space and the Annex-B bytes start the record payload. */
+    unsigned char *vring; size_t vring_cap;
     unsigned long input_count, input_max_us;
     int msg_ch, msg_flags, hd;
     const unsigned char *tin_view; /* borrowed only during synchronous ssl_read */
@@ -183,6 +187,33 @@ static int send_msg(aa_t *a, int ch, int ctrl, int msgid, const unsigned char *b
 static unsigned long long mono_us(void);
 #include "aa_audio.h"
 
+#define VRING_LEAD 10   /* msgid (2) + timestamp (8) of AV_MEDIA_TS */
+/* Message base in the ring for a video message of at most max bytes, or NULL.
+   The debug dumps need the original bytes, which in-place conversion rewrites. */
+static unsigned char *vring_take(aa_t *a, size_t max)
+{
+    unsigned char *r;
+    if (a->vfd >= 0 || a->cfd >= 0 || !(r = av_native_reserve(max))) return NULL;
+    a->vring = r - VRING_LEAD;
+    a->vring_cap = max + VRING_LEAD;
+    return a->vring;
+}
+/* A message on another stream needs the ring (copy path) while a video message
+   is still being assembled there: move what we have to owned storage first. */
+static int vring_evict(aa_t *a, int ch)
+{
+    if (!a->vring) return 0;
+    if (!a->frag[ch].data) {
+        if (a->allocated >= 8 || !(a->frag[ch].data = malloc(RXCAP + 1))) return -1;
+        a->allocated++;
+    }
+    memcpy(a->frag[ch].data, a->vring, a->frag[ch].n);
+    a->vring = NULL;
+    av_native_release();
+    a->lg("AA video ring reservation moved to owned storage (%u bytes)", (unsigned)a->frag[ch].n);
+    return 0;
+}
+
 static void rx_consume(aa_t *a, size_t k)
 {
     a->rxr += k;
@@ -207,6 +238,10 @@ static int read_msg(aa_t *a, int timeout_ms)
             int single = (fl & F_COMPLETE) == F_COMPLETE;
             size_t cap = single ? sizeof a->single - 1 : RXCAP;
             if (a->rxn < hdr + sz) break;
+            if (ch == CH_VIDEO && single && a->frag[CH_VIDEO].active && a->vring && vring_evict(a, CH_VIDEO)) {
+                a->lg("AA fragment storage exhausted ch=%d", ch);
+                return -2;
+            }
             if (fl & F_ENC) {
                 if (!a->ssl) {
                     /* Connect again after Disconnect without re-plugging: the phone may
@@ -227,8 +262,22 @@ static int read_msg(aa_t *a, int timeout_ms)
             if (single) {
                 a->msg = a->single;
                 a->msgn = 0;
+                if (ch == CH_VIDEO && !a->frag[CH_VIDEO].active && vring_take(a, sz))
+                    { a->msg = a->vring; cap = a->vring_cap - 1; }
             } else {
-                if (fl & F_FIRST) {
+                if ((fl & F_FIRST) && ch == CH_VIDEO) {
+                    size_t total = ((size_t)f[4] << 24) | ((size_t)f[5] << 16) | ((size_t)f[6] << 8) | f[7];
+                    a->vring = NULL;
+                    if (total <= RXCAP) (void)vring_take(a, total + 16384);
+                }
+                if (ch == CH_VIDEO && a->vring) {
+                    if (fl & F_FIRST) {
+                        if (a->frag[ch].active) a->lg("AA restarted fragment ch=%d", ch);
+                        else a->pending++;
+                        a->frag[ch].active = 1;
+                        a->frag[ch].n = 0;
+                    }
+                } else if (fl & F_FIRST) {
                     if (!a->frag[ch].data) {
                         if (a->allocated >= 8 || !(a->frag[ch].data = malloc(RXCAP + 1))) {
                             a->lg("AA fragment storage exhausted ch=%d", ch);
@@ -244,7 +293,8 @@ static int read_msg(aa_t *a, int timeout_ms)
                     a->lg("AA orphan fragment ch=%d flags=%02x", ch, fl);
                     return -2;
                 }
-                a->msg = a->frag[ch].data;
+                if (ch == CH_VIDEO && a->vring) { a->msg = a->vring; cap = a->vring_cap - 1; }
+                else a->msg = a->frag[ch].data;
                 a->msgn = a->frag[ch].n;
             }
             if (ch == CH_VIDEO && (fl & F_FIRST)) {
@@ -306,7 +356,10 @@ static int read_msg(aa_t *a, int timeout_ms)
             }
             rx_consume(a, hdr + sz);
             a->msg_ch = ch; a->msg_flags = fl;
-            if (single) return 1;
+            if (single) {
+                if (ch == CH_VIDEO && a->msg == a->vring) a->vring = NULL;
+                return 1;
+            }
             if (fl & F_LAST) {
                 if (ch == CH_VIDEO) {
                     a->video_first = a->frag_first;
@@ -315,6 +368,7 @@ static int read_msg(aa_t *a, int timeout_ms)
                 a->frag[ch].active = 0;
                 a->frag[ch].n = 0;
                 a->pending--;
+                if (ch == CH_VIDEO) a->vring = NULL;   /* av_push publishes or releases it */
                 return 1;
             }
             a->frag[ch].n = a->msgn;
@@ -645,10 +699,12 @@ static int on_video(aa_t *a, int id, const unsigned char *p, size_t n)
                   (unsigned long)(a->big_tls/20), (unsigned long)(a->big_push/20),
                   a->big_bytes ? (unsigned long)(a->big_tls * 1000ULL / a->big_bytes) : 0UL);
             /* All channels since the previous line, in KiB. */
-            a->lg("VMOVE KiB direct=%lu mbedtls=%lu rx_compact=%lu (%lu times) tin=%lu",
+            a->lg("VMOVE KiB direct=%lu mbedtls=%lu rx_compact=%lu (%lu times) tin=%lu ring_inplace=%lu ring_copy=%lu ring_staged=%lu",
                   (unsigned long)(a->mv_direct >> 10), (unsigned long)(a->mv_mbed >> 10),
                   (unsigned long)(a->mv_rxmove >> 10), (unsigned long)a->mv_compact_n,
-                  (unsigned long)(a->mv_tin >> 10));
+                  (unsigned long)(a->mv_tin >> 10), (unsigned long)(av_mv_inplace >> 10),
+                  (unsigned long)(av_mv_copied >> 10), (unsigned long)(av_mv_staged >> 10));
+            av_mv_inplace = av_mv_copied = av_mv_staged = 0;
             a->big_count = a->big_bytes = 0;
             a->big_push = a->big_span = a->big_tls = 0;
             a->mv_direct = a->mv_mbed = a->mv_rxmove = a->mv_compact_n = a->mv_tin = 0;

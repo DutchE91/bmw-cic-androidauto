@@ -434,15 +434,18 @@ static int video_pad(uint32_t rem)
     lg("PAD -> %u", (unsigned)g_vpos);
     return 0;
 }
-static int video_data(const unsigned char *s, uint32_t len)
+/* Two pieces that must stay adjacent in the DSP ring (session SEI + IDR):
+ * the wrap check covers both, without first copying them together. */
+static int video_data2(const unsigned char *s, uint32_t len, const unsigned char *s2, uint32_t len2)
 {
     uint32_t rem = (0u - g_vpos) & (VBUF_RING - 1);
-    if (rem && len > rem && video_pad(rem)) return -1;
-    if (data(s, len)) return -1;
-    g_vpos += len;
+    if (rem && len + len2 > rem && video_pad(rem)) return -1;
+    if (data(s, len) || (len2 && data(s2, len2))) return -1;
+    g_vpos += len + len2;
     rem = (0u - g_vpos) & (VBUF_RING - 1);
     return rem < VBUF_GUARD ? video_pad(rem) : 0;
 }
+static int video_data(const unsigned char *s, uint32_t len) { return video_data2(s, len, 0, 0); }
 
 static int send_header(const uint8_t *avcc, uint32_t n, unsigned w, unsigned h)
 {
