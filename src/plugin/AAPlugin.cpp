@@ -225,6 +225,7 @@ static volatile int g_opt_page = 0;
  * HMI show list are done (park_tick), not from the "Stopping..." message that comes before them. Car 2026-12-21 (beter):
  * after the phone's Exit the HMI stayed half drawn, MENU then no longer entered AA. */
 static volatile int g_main_pending = 0;
+static volatile int g_boot_ready;         /* boot gate: the CIC has finished loading */
 static void park_tick(bmw::PluginApp* app);
 static long g_live_disp_ms = 0;
 
@@ -292,11 +293,26 @@ static void key_sample(int focus, const KeyMap* map) {
  * followed by the camera view within 3 s counts as the camera's: AA comes back after it. */
 static volatile long g_focus_left_ms = 0;
 static volatile int g_cam_took_aa = 0;
+/* The phone's Exit (and a session end) opens the plugin page, but the CIC keeps the AA page in its history: BACK, or
+ * CD/Multimedia from the main menu, comes back to it with nothing on it (C13 car 2026-12-22). No focus loss was seen
+ * there, so g_focus_left does not bring AA back. HMI thread: the AA page is in front without a picture.
+ * Projection left -> ask the phone for it again, as Connect; no session -> the plugin page. */
+static long g_main_ms = 0;               /* plugin page opened by us: its own page change is no return */
+static int page_back() {
+    if (g_live_disp || g_cam_view || g_main_pending) return 0;
+    if (g_main_ms && (unsigned long)(mono_ms() - g_main_ms) < 1500UL) return 0;
+    if (!g_aa_polling && !g_boot_ready) return 0;      /* the CIC restores its last page while it still loads */
+    if (!g_aa_polling) { g_main_pending = 1; alog("empty AA page, no session -> plugin page"); auto_request(0); return 1; }
+    if (g_focus_left || !g_aa_proj || g_aa_proj() || !g_aa_project) return 0;
+    g_live_user = 1; g_aa_project(); alog("empty AA page after Exit -> AA again");
+    return 1;
+}
 static void key_dispatch(int focus, const unsigned* values, unsigned valid) {
     if (!focus) {
         /* First key on the (empty) AA page after a focus loss: bring the picture back
            instead of sending the key to the phone (fallback for the focus path below). */
         if (g_focus_left && !g_live_user && g_aa_polling) { g_live_user = 1; g_focus_left = 0; alog("key -> resume AA display"); return; }
+        if (page_back()) return;
         aa_forward_key(values, valid);
         return;
     }
@@ -332,6 +348,7 @@ static void visible_event(int vis) {
     if (vis != 1) return;
     if (g_cam_view || (g_cam_gone_ms && (unsigned long)(mono_ms() - g_cam_gone_ms) < 2000UL)) return;   /* camera guard's */
     if (g_focus_left && !g_live_disp && g_aa_polling) { g_focus_left = 0; g_live_user = 1; alog("AA page visible -> resume AA display"); }
+    else page_back();
 }
 static bool onVisible(void*, const KeyMap& map) {
     int vis = -1;
@@ -851,7 +868,7 @@ static void park_tick(bmw::PluginApp* app) {
     if (g_main_pending) {
         if (g_live_disp) g_main_pending = 0;                       /* AA shown again meanwhile */
         else if (!g_l1_shown && !g_cam_view && g_hmi_show_tries < 0 && !g_dsp_pid) {
-            g_main_pending = 0; alog("AA stopped: plugin page"); app->triggerEvent(EVENT_MAIN);
+            g_main_pending = 0; g_main_ms = mono_ms(); alog("AA stopped: plugin page"); app->triggerEvent(EVENT_MAIN);
         }
     }
     if (g_opt_page && g_parked && !g_live_disp) {        /* already hidden when OPTION came */
@@ -1424,7 +1441,7 @@ static fn_int g_idle_ms;
 static volatile int g_auto_session, g_auto_shown, g_auto_ended, g_auto_reset;
 static volatile unsigned g_recover_since, g_job_since;
 /* Boot gate also for a manual Connect: a CIC still loading starves audio and video. */
-static volatile int g_boot_ready, g_manual_wait, g_manual_go;
+static volatile int g_manual_wait, g_manual_go;
 #define AA_BOOT_MAX_MS 120000u
 static int connect_ready() {
     return !g_aa_polling && !g_user_off && !g_live_disp && !g_l1_shown &&
@@ -2517,7 +2534,7 @@ static void parcel_reader_init() {
     alog("TerminalUI parcel reader unavailable");
 }
 static bool onLegacyParcel(const bmw::Parcel& p, bool focus) {
-    if (!g_aa_polling || !parcel_size || !parcel_raw) return false;
+    if (!parcel_size || !parcel_raw) return false;
     if (!focus && (g_tui_slot || g_cam_view)) return false;
     const unsigned len = parcel_size(&p);
     unsigned key = 0;
@@ -2541,6 +2558,7 @@ static bool onLegacyParcel(const bmw::Parcel& p, bool focus) {
             if ((!b[4] && g_live_disp && g_live_user) ||
                 (b[4] && !g_live_disp && g_focus_left && !g_live_user))
                 key_dispatch(1, v, 0);
+            else if (b[4]) page_back();
             return false;
         }
         key = b[5];
@@ -2551,6 +2569,7 @@ static bool onLegacyParcel(const bmw::Parcel& p, bool focus) {
     v[11] = key; v[12] = 1;
     /* The first action after losing focus only restores the display. */
     if (g_focus_left && !g_live_user) { key_dispatch(0, v, valid); return false; }
+    if (page_back()) return false;
     if (!g_live_disp || !g_live_user) return false;
     key_dispatch(0, v, valid);
     if (key < 13) { v[12] = 0; key_dispatch(0, v, valid); }
