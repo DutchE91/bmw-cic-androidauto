@@ -5,12 +5,14 @@
  * Source: RHMI data model mmi.language (raDataRequestModel 231 in AAPlugin.xml), the
  * same data-update mechanism as vehicle.location; no HmiMain addresses, so it works on
  * every profile (approach from PR #38 by 0lfu). See onLanguage() in AAPlugin.cpp.
- * Numbering: only the values where the IBA ELanguage switch (0x082bc844) and the NCS
+ * Numbering: the values where the IBA ELanguage switch (0x082bc844) and the NCS
  * coding list agree are mapped: 1 de, 2/3 en, 4 es, 5 it, 6 fr, 7 nl, 17 pt, plus the
  * values a car log confirmed: 8 nl (C13 E9x B1009-500-1019C set to Dutch reports 8) and
- * 18 pl (seen in a car). 15/16 differ between the two lists (fr-CA/ko, es-MX/ru) and
- * stay English until a car log shows the real meaning; the raw number is always logged
- * ("CIC language (mmi.language)").
+ * 18 pl (seen in a car). 15 fr-CA and 16 es-US: HmiMain B1107-501-1123S numbers its
+ * text files (CHmiZipTextDatabase::filenameForLanguage) like mmi.language (8 nl-NL,
+ * 14 ru, 17 pt and 18 pl sit where the car logs and the coding table put them), and
+ * its coding table maps franzoesisch_can to 15 and spanisch_us to 16. The raw number
+ * is always logged ("CIC language (mmi.language)").
  *
  * The English texts in the code are the keys, so internal str_eq() comparisons
  * keep working: only text sent to the HMI models is translated. This file is
@@ -31,6 +33,8 @@ static int aap_lang_from_cic(int e) {
     case 6: return AAP_FR;
     case 7: return AAP_NL;
     case 8: return AAP_NL;      /* car log: C13 E9x (B1009-500-1019C), CIC set to Dutch, mmi.language = 8 */
+    case 15: return AAP_FR;     /* fr-CA */
+    case 16: return AAP_ES;     /* es-US */
     case 17: return AAP_PT;
     case 18: return AAP_PL;     /* seen in a car (see above) */
     default: return AAP_EN;
