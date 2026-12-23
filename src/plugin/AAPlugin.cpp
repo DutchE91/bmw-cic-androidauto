@@ -1434,8 +1434,11 @@ static void dsess_apply() {
             int rc = media_request(dsess_conn_id());
             /* Car 2026-12-16: the first build alone left the music silent until the first
                remove + build after a navigation prompt. Always refresh once, with or
-               without music yet (a refresh over silence costs nothing). */
-            if (route_allowed(0, g_live_disp, g_speech_have, g_dsess_pid > 0, g_dsess_conn)) {
+               without music yet (a refresh over silence costs nothing). Not gated on the
+               display: the build can come before "Player started." (car 2026-12-23: 46 ms
+               before, no refresh, music silent until the first voice prompt); the due check
+               600 ms later asks for the display. */
+            if (route_allowed(0, true, g_speech_have, g_dsess_pid > 0, g_dsess_conn)) {
                 g_start_route_ms = mono_ms();
                 alog(early_music ? "dsp audio: signal before initial AUX connection" : "dsp audio: initial AUX connection, refresh due");
             }
@@ -1444,6 +1447,7 @@ static void dsess_apply() {
         const unsigned long now = mono_ms();
         if (route_due(g_start_route_ms, now)) {
             const unsigned long age = now - g_start_route_ms;
+            if (!g_live_disp && age <= 2500UL) return;   /* picture not shown yet: wait, within the window */
             g_start_route_ms = 0;
             const bool voice = g_speech_have || (g_aa_speech_want && g_aa_speech_want());
             if (route_allowed(age, g_live_disp, voice, g_dsess_pid > 0, g_dsess_conn))

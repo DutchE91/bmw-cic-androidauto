@@ -27,6 +27,8 @@
 - **Loose cable**: a phone that comes back as a plain phone after the switch is asked again
   after 3 s, instead of 30 s of waiting.
 - **Phone stuck in an old session** that keeps sending its frames: USB reset after 2 s of them.
+- **Music silent at the start until the first voice prompt**: the startup refresh of the audio
+  connection was skipped when the connection was built just before the picture showed.
 - **DSP that never answers Start** (E60, 2363004) is rebooted like a stuck one, so the next
   session gets a fresh DSP (PR 167).
 - **Quiet phone** (still picture, paused AA) is pinged every 10 s; after 60 s without any word
