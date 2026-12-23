@@ -27,6 +27,8 @@
 - **Loose cable**: a phone that comes back as a plain phone after the switch is asked again
   after 3 s, instead of 30 s of waiting.
 - **Phone stuck in an old session** that keeps sending its frames: USB reset after 2 s of them.
+- **DSP that never answers Start** (E60, 2363004) is rebooted like a stuck one, so the next
+  session gets a fresh DSP (PR 167).
 - **Quiet phone** (still picture, paused AA) is pinged every 10 s; after 60 s without any word
   the session is closed with a goodbye, so the next one is not refused.
 - **USB errors in `cicaa.log`** show the bytes received, the time since the last data and bus events.
