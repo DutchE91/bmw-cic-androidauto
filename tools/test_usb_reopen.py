@@ -27,9 +27,9 @@ typedef void (*aa_status_fn)(const char *);
 typedef struct {void *ctx;void *send,*recv;} aa_transport_t;
 static aa_log_fn LG;
 static void *g_conn,*g_acc;
-static int g_aa_unclean;
+static int g_aa_unclean,g_gen;
 /* the mock phone: accessory now?, START results, when it changes over */
-static int acc,starts,start_fails,resets,attach_rc,opened,slept;
+static int acc,starts,start_fails,resets,attach_rc,opened,slept,loose,bump;
 static void lg(const char *f,...){(void)f;} static void st(const char *s){(void)s;}
 static void ins(void){} static void rem(void){} static void take_bus(void){}
 static int dead_restart(void){return 0;}
@@ -37,8 +37,8 @@ static int usbd_connect(usbd_connect_parm_t *c,void **h){(void)c;*h=&acc;return 
 static int usbd_hcd_info(void *c,usbd_hcd_info_t *h){(void)c;(void)h;return 1;}
 static int usbd_attach(void *c,usbd_device_instance_t *i,int n,void **d){(void)c;(void)i;(void)n;if(!attach_rc)*d=&acc;return attach_rc;}
 static unsigned sleep(unsigned s){slept+=s;return 0;}
-static int find_inst(int want_acc,usbd_device_instance_t *o){memset(o,0,sizeof *o);return want_acc==acc;}
-static int aoa_switch(usbd_device_instance_t *i){(void)i;++starts;if(start_fails){--start_fails;return AOA_START_FAILED;}acc=1;return 2;}
+static int find_inst(int want_acc,usbd_device_instance_t *o){memset(o,0,sizeof *o);if(bump){bump=0;++g_gen;}return want_acc==acc;}
+static int aoa_switch(usbd_device_instance_t *i){(void)i;++starts;if(start_fails){--start_fails;return AOA_START_FAILED;}if(loose){--loose;bump=1;return 2;}acc=1;return 2;}
 static int open_accessory(usbd_device_instance_t *i){(void)i;++opened;return 0;}
 static int aa_usb_reset(void){assert(g_acc);++resets;acc=0;return 0;}
 static int t_send,t_recv;
@@ -59,6 +59,7 @@ int main(void){
     assert(run(0,1,0,0)==0 && !resets && !g_aa_unclean);                   /* replugged: nothing left over */
     assert(run(0,0,2,0)==0 && starts==3 && opened==1);                     /* START accepted at the third try */
     assert(run(0,0,99,0)==-2 && starts==3 && !opened);                     /* refused: asked 3 times only */
+    loose=1; assert(run(0,0,0,0)==0 && starts==2 && opened==1);            /* loose cable: back as a phone, asked again */
     return 0;
 }
 """
@@ -66,4 +67,4 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "reopen.exe"
     subprocess.run(["gcc", "-std=gnu99", "-x", "c", "-", "-o", str(exe)], input=code.encode(), check=True)
     subprocess.run([str(exe)], check=True)
-print("PASS USB reopen: reset after a session without goodbye, AOA restart otherwise, START retries")
+print("PASS USB reopen: reset after a session without goodbye, AOA restart otherwise, START retries, AOA asked again after a loose cable")

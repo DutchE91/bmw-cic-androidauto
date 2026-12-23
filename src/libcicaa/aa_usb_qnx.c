@@ -370,7 +370,7 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
     usbd_connect_parm_t cp;
     usbd_hcd_info_t hi;
     usbd_device_instance_t in;
-    int rc, s, switched = 0, start_failed = 0;
+    int rc, s, switched = 0, start_failed = 0, asked_s = -1, asked_gen = 0;
     LG = lg;
     take_bus();   /* the autoconnect watcher's connection is closed here, never reused */
     if (g_conn && dead_restart() != 0) return -1;
@@ -416,10 +416,13 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
             }
             return -3;
         }
-        if (!switched && find_inst(0, &in)) {
+        /* Asked once, then back as a plain phone after a bus change (loose cable): ask again. 3 s: the
+           normal way to the accessory takes 1 to 2. */
+        if ((!switched || (asked_s >= 0 && g_gen != asked_gen && s - asked_s >= 3)) && find_inst(0, &in)) {
+            if (switched) lg("USB the phone came back as a phone: AOA asked again");
             st("AA: phone detected, switching to AOA");
             rc = aoa_switch(&in);
-            if (rc > 0) { switched = 1; g_aa_unclean = 0; }   /* a phone that enumerated again: no old session */
+            if (rc > 0) { switched = 1; g_aa_unclean = 0; asked_s = s; asked_gen = g_gen; }   /* enumerated again: no old session */
             else if (rc == AOA_START_FAILED) {
                 if (++start_failed >= AOA_START_TRIES) switched = 1;
                 lg("AOA START failed, attempt %d of %d", start_failed, AOA_START_TRIES);

@@ -63,6 +63,7 @@ typedef struct {
     unsigned allocated, pending, interleaved;
     int tx_failed;                 /* a frame did not go out: the TLS stream to the phone is broken */
     int bye;                       /* goodbye said by either side: the phone has closed this session */
+    unsigned long long stale_t0;   /* first frame of an old session seen before TLS (0: none) */
     /* Per-picture receive costs, independent of interleaved audio/control. */
     unsigned long long video_first, frag_first, tls_us, frag_tls_us;
     unsigned long long big_span, big_tls, big_push;
@@ -258,6 +259,13 @@ static int read_msg(aa_t *a, int timeout_ms)
                     rx_consume(a, hdr + sz);
                     a->lg("V60 skipped stale encrypted frame before TLS");
                     g_aa_stale_frames++;
+                    /* A phone stuck in the old session sends its frames without end (car logs: 12 s, the
+                       version wait never times out). 2 s of them is enough: the caller resets its USB. */
+                    if (!a->stale_t0) a->stale_t0 = mono_us();
+                    else if (mono_us() - a->stale_t0 >= 2000000ULL) {
+                        a->lg("AA old session's frames for 2 s: the phone is stuck in it");
+                        return -5;
+                    }
                     continue;
                 }
             }
@@ -1135,7 +1143,24 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
             if (elapsed > music.max_read) music.max_read = elapsed;
         } else r = read_msg(a, wait_ms);
         if (r == 2) { idle = 0; continue; }
-        if (r == 0) { idle += wait_ms; continue; }
+        if (r == 0) {
+            /* A quiet phone (still picture, AA paused) is asked every 10 s: its answer resets idle. 60 s
+               without any word: the session is over, said with a goodbye so that the phone does not keep
+               believing in it and refuse the next one. */
+            if (idle / 10000 != (idle + wait_ms) / 10000) {
+                pb_t p; memset(&p, 0, sizeof p); pb_u(&p, 1, (unsigned long)(mono_us() / 1000ULL));
+                send_msg(a, CH_CONTROL, 0, M_PING_REQ, p.b, p.n);
+            }
+            idle += wait_ms;
+            if (idle >= 60000 && !a->tx_failed) {
+                pb_t ev; memset(&ev, 0, sizeof ev); pb_u(&ev, 1, 1);
+                if (!send_msg(a, CH_CONTROL, 0, M_SHUTDOWN_REQ, ev.b, ev.n)) a->bye = 1;
+                lg("AA no word from the phone for 60 s: SHUTDOWN_REQUEST %s", a->bye ? "sent" : "failed");
+                usleep(300000);
+            }
+            if (a->tx_failed) break;
+            continue;
+        }
         if (r < 0) {
             lg("AA session read rc=%d", r);
             g_aa_lost = 1;
