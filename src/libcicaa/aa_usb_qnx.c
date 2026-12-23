@@ -244,6 +244,8 @@ static void log_xfer(const char *dir, _uint32 st, _uint32 got, int want, int urc
 {
     LG("USB bulk %s st=0x%08x got=%u want=%d status_rc=%d quiet_ms=%u bus_events=%d", dir, (unsigned)st,
        (unsigned)got, want, urc, quiet_ms, g_gen - g_acc_gen);
+    aa_usb_power_log(LG, "at the bulk error", 0);
+    aa_ehci_log(LG, "at the bulk error");
 }
 
 static int t_send(void *ctx, const unsigned char *b, int n)
@@ -267,6 +269,7 @@ static int t_send(void *ctx, const unsigned char *b, int n)
             if (first) {
                 LG("USB link dead: nothing in or out for %u ms and the phone not reported removed", mono_ms() - g_last_in);
                 aa_ehci_log(LG, "at the hang");
+                aa_usb_power_log(LG, "at the hang", 0);
             }
             return -1;           /* no abort: it would wait for a wedged io-usb */
         }
@@ -313,6 +316,10 @@ static int t_recv(void *ctx, unsigned char *b, int n, int timeout_ms)
     g_in_pending = 0;
     quiet_ms = mono_ms() - g_last_in;
     g_last_in = mono_ms();
+    {   /* power cut watch: one read of usbPowerMonitor every 10 s, logged only when it changes */
+        static unsigned last_pwr;
+        if (g_last_in - last_pwr >= 10000u) { last_pwr = g_last_in; aa_usb_power_log(LG, "watch", 1); }
+    }
     urc = usbd_urb_status(g_urb_in, &st, &got);
     if ((st & USBD_URB_STATUS_MASK) != USBD_STATUS_CMP) { log_xfer("in", st, got, 16384, urc, quiet_ms); return -1; }
     if ((int)got > n) { g_rem_off = n; g_rem_len = got - n; got = n; }
@@ -373,6 +380,7 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
     int rc, s, switched = 0, start_failed = 0, asked_s = -1, asked_gen = 0;
     LG = lg;
     take_bus();   /* the autoconnect watcher's connection is closed here, never reused */
+    aa_iousb_learn();
     if (g_conn && dead_restart() != 0) return -1;
     memset(&cp, 0, sizeof cp);
     cp.vusb = USB_VERSION; cp.vusbd = USBD_VERSION;
@@ -437,6 +445,8 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
         sleep(1);
     }
     lg("USB no accessory after %d s", wait_s);
+    aa_usb_power_log(lg, "no phone", 0);
+    aa_ehci_log(lg, "no phone");
     return -2;
 }
 

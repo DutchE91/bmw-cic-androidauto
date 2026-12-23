@@ -12,6 +12,8 @@ static unsigned char g_bin[16384];
 static unsigned g_last_in, posts, fail;
 static int g_gen, g_acc_gen;
 static void LG(const char *f, ...) { (void)f; }
+#define aa_usb_power_log(...) ((void)0)
+#define aa_ehci_log(...) ((void)0)
 #include <pthread.h>
 #include <time.h>
 struct usbd_urb;

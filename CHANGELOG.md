@@ -31,6 +31,11 @@
   session gets a fresh DSP (PR 167).
 - **Quiet phone** (still picture, paused AA) is pinged every 10 s; after 60 s without any word
   the session is closed with a goodbye, so the next one is not refused.
+- **io-usb restart finds io-usb where the CIC keeps it**: the path is read from the running
+  io-usb, then `/sbin`, `/proc/boot`, `/usr/sbin`, `/bin` (a CIC without `/sbin/io-usb` lost USB
+  until a restart). An io-usb that cannot be ended gets its controllers' bus mastering back.
+- **USB power in `cicaa.log`**: usbPowerMonitor's status every 10 s (logged when it changes) and
+  at every USB error, with the port power and overcurrent bits of the EHCI and both OHCI.
 - **USB errors in `cicaa.log`** show the bytes received, the time since the last data and bus events.
 - **Receive path**: records decrypted in place, SH-4 assembler AES-GCM, fewer copies.
 - **`aadsp` frees its dspipc handle** when it stops.

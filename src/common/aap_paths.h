@@ -21,6 +21,7 @@
 #define AAP_DSP_IMG   AAP_DIR "/dvd_dm642_aa.bin"   /* DSP image patched at install from the car's own copy */
 #define AAP_DSP_ORIG  "/mnt/EFS_RO/DSP/DM642/dvd_dm642.bin"
 #define AAP_SECOND    "/dev/shmem/aap_second"      /* RAM: path of CicHigh*Second (aadsp aux); "Asn" in it = Asian CIC */
+#define AAP_IOUSB_PATH "/dev/shmem/aap.iousb"     /* RAM: where this CIC's io-usb lives, read from its /proc entry */
 #define AAP_STOP      "/dev/shmem/aap.stop"         /* RAM: asks cicaalive to stop */
 #define AAP_CAM_FLAG  "/dev/shmem/aap.cam"          /* RAM: HmiMain shows its camera view (step B: L1 given back) */
 #define AAP_L1_SHM    "/dev/shmem/aap.l1"           /* plugin -> cicaalive: "AAL1 n stride bus0 bus1 bus2" (L1 UYVY surfaces) */

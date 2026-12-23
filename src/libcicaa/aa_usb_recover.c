@@ -34,7 +34,7 @@
 #include <hw/pci.h>
 #include "aap_paths.h"
 
-#define IO_USB      "/sbin/io-usb"
+#define IO_USB      "/sbin/io-usb"        /* starter.cfg of C1A and C13; other CICs keep it elsewhere (errno 2, 2026-12-23) */
 #define IO_USB_NAME "/dev/io-usb/io-usb"  /* there = io-usb is up (libusbdi opens it) */
 #define HC_VENDOR 0x1131u                 /* Philips ISP1561/1562: two OHCI functions and an EHCI one */
 #define PCI_CMD 0x04
@@ -53,6 +53,43 @@ static void sleep_ms(int ms)
     ts.tv_sec = ms / 1000;
     ts.tv_nsec = (long)(ms % 1000) * 1000000L;
     nanosleep(&ts, NULL);
+}
+
+/* Where the running io-usb was started from, kept in RAM for a later start (a new libcicaa, io-usb gone by then).
+ * procfs gives the path without its leading '/'. */
+static void remember_path(const char *p)
+{
+    char b[256];
+    int fd, n;
+    if (!p[0] || strlen(p) > sizeof(b) - 3)
+        return;
+    n = snprintf(b, sizeof(b), "%s%s\n", p[0] == '/' ? "" : "/", p);
+    if ((fd = open(AAP_IOUSB_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644)) >= 0) {
+        write(fd, b, (size_t)n);
+        close(fd);
+    }
+}
+
+/* The io-usb to start: the remembered one, else the first of the usual places that exists. "" if none. */
+static void io_usb_exe(char *out, size_t n)
+{
+    static const char *const kTry[] = {IO_USB, "/proc/boot/io-usb", "/usr/sbin/io-usb", "/bin/io-usb", "/usr/bin/io-usb"};
+    FILE *f = fopen(AAP_IOUSB_PATH, "r");
+    unsigned i;
+    out[0] = 0;
+    if (f) {
+        if (fgets(out, (int)n, f))
+            out[strcspn(out, "\r\n")] = 0;
+        fclose(f);
+        if (out[0] == '/' && access(out, X_OK) == 0)
+            return;
+    }
+    for (i = 0; i < sizeof(kTry) / sizeof(kTry[0]); i++)
+        if (access(kTry[i], X_OK) == 0) {
+            snprintf(out, n, "%s", kTry[i]);
+            return;
+        }
+    out[0] = 0;
 }
 
 /* io-usb's pid, 0 if it does not run, -1 if /proc cannot be read. Only io-usb's own /proc entry is
@@ -81,8 +118,10 @@ static int io_usb_pid(void)
             const char *s;
             u.room[sizeof(u) - 1] = 0;
             s = strrchr(u.i.path, '/');
-            if (!strcmp(s ? s + 1 : u.i.path, "io-usb"))
+            if (!strcmp(s ? s + 1 : u.i.path, "io-usb")) {
                 found = pid;
+                remember_path(u.i.path);
+            }
         }
         close(fd);
     }
@@ -142,6 +181,8 @@ static void hc_unmap(volatile uint32_t *r)
     munmap_device_memory((void *)r, 0x100);
 }
 
+static void ohci_ports_log(aa_log_fn lg, const char *when);
+
 void aa_ehci_log(aa_log_fn lg, const char *when)
 {
     struct hc_at a;
@@ -171,10 +212,41 @@ void aa_ehci_log(aa_log_fn lg, const char *when)
             lg("EHCI %s: PCI command/status %08x, USBCMD %08x USBSTS %08x%s USBINTR %08x FRINDEX %08x, ports%s",
                when, (unsigned)a.cmd, (unsigned)r[op], (unsigned)r[op + 1],
                r[op + 1] & 0x1000 ? " (HALTED)" : "", (unsigned)r[op + 2], (unsigned)r[op + 3], ports);
+            for (i = 0; i < n && i < 4; i++) {          /* PORTSC 0x1000 power, 0x10 overcurrent, 0x20 its change */
+                uint32_t v = r[op + 0x11 + i];
+                if (!(v & 0x1000) || (v & 0x30))
+                    lg("EHCI %s: port %u%s%s%s", when, i, v & 0x1000 ? "" : " no power (or given to OHCI)",
+                       v & 0x10 ? " OVERCURRENT" : "", v & 0x20 ? " overcurrent seen" : "");
+            }
         }
         hc_unmap(r);
     }
+    ohci_ports_log(lg, when);
     pci_detach((unsigned)h);
+}
+
+/* The OHCI root hub ports: power (PPS), overcurrent now (POCI) and seen since the last clear (OCIC).
+ * usbPowerMonitor clears an overcurrent and powers the port again every 10 s, so OCIC is often gone by now. */
+static void ohci_ports_log(aa_log_fn lg, const char *when)
+{
+    struct hc_at a;
+    volatile uint32_t *r;
+    int i;
+    for (i = 0; i < 2; i++) {
+        char ports[96] = "";
+        unsigned p, n, at = 0;
+        if (hc_find(&kHc[i], &a) != 0 || !(r = hc_map(&a)))
+            continue;
+        n = r[0x48 / 4] & 0xff;          /* HcRhDescriptorA: NDP */
+        for (p = 0; p < n && p < 4 && at < sizeof(ports); p++) {
+            uint32_t v = r[0x54 / 4 + p];
+            at += (unsigned)snprintf(ports + at, sizeof(ports) - at, " %08x%s%s%s", (unsigned)v,
+                                     v & 0x100 ? "" : "(no power)", v & 0x8 ? "(OVERCURRENT)" : "",
+                                     v & 0x80000 ? "(overcurrent seen)" : "");
+        }
+        lg("OHCI %d %s: ports%s", i, when, ports);
+        hc_unmap(r);
+    }
 }
 
 /* Bus mastering of all three off. Then, with io-usb gone, hc_reset_all(). 0 or -1. */
@@ -188,6 +260,16 @@ static int hc_master_off(aa_log_fn lg)
             rc = -1;
         }
     return rc;
+}
+
+/* Bus mastering back on (io-usb could not be ended: it keeps its controllers). */
+static void hc_master_on(aa_log_fn lg)
+{
+    struct hc_at a;
+    int i;
+    for (i = 0; i < 3; i++)
+        if (hc_find(&kHc[i], &a) != 0 || hc_command(&a, a.cmd | PCI_CMD_MASTER) != 0)
+            lg("USBREC %s: bus mastering not turned on again", kHc[i].name);
 }
 
 /* A reset of each, with bus mastering off: it forgets the old lists. io-usb turns bus mastering on again when it
@@ -220,7 +302,47 @@ static int hc_reset_all(aa_log_fn lg)
     return rc;
 }
 
+/* ---------------- USB power (usbPowerMonitor) ---------------- */
+
+/* CIC usr/bin/usbPowerMonitor, resmgr /dev/usbPowerMonitor. Only its read: POWER_ON / POWER_OFF are never sent. */
+#define UPM_NAME       "/dev/usbPowerMonitor"
+#define UPM_GET_STATUS 0x40040504
+
+int aa_usb_power_log(aa_log_fn lg, const char *when, int only_change)
+{
+    static uint32_t last;
+    static int have, gone;
+    uint32_t v = 0;
+    int fd = open(UPM_NAME, O_RDONLY), rc;
+    if (fd < 0) {
+        if (!only_change || !gone)
+            lg("USBPWR %s: " UPM_NAME " errno %d", when, errno);
+        gone = 1;
+        return 0;
+    }
+    gone = 0;
+    rc = devctl(fd, UPM_GET_STATUS, &v, sizeof(v), NULL);
+    close(fd);
+    if (rc != EOK) {
+        if (!only_change)
+            lg("USBPWR %s: status devctl rc %d", when, rc);
+        return 0;
+    }
+    if (only_change && have && v == last)
+        return 0;
+    lg("USBPWR %s: power status 0x%08x%s", when, (unsigned)v, have && v != last ? " (changed)" : "");
+    have = 1;
+    last = v;
+    return 1;
+}
+
 /* ---------------- io-usb ---------------- */
+
+void aa_iousb_learn(void)
+{
+    if (access(AAP_IOUSB_PATH, F_OK) != 0)
+        (void)io_usb_pid();
+}
 
 int aa_iousb_stop(aa_log_fn lg)
 {
@@ -258,7 +380,8 @@ int aa_iousb_stop(aa_log_fn lg)
     if (hc_master_off(lg) != 0) {
         rc = -1;                         /* a controller could go on writing: leave things as they are */
     } else if (kill(pid, SIGKILL) != 0 || !wait_gone(pid, 3000)) {
-        lg("USBREC io-usb (pid %d) does not go away", pid);
+        lg("USBREC io-usb (pid %d) does not go away: its controllers get bus mastering back", pid);
+        hc_master_on(lg);
         rc = -1;
     } else {
         rc = hc_reset_all(lg);
@@ -272,11 +395,17 @@ int aa_iousb_stop(aa_log_fn lg)
 int aa_iousb_start(aa_log_fn lg)
 {
     /* starter.cfg process 36 (C1A HIGH_ECE_USA and C13 identical): Prio 10. */
-    static char *const argv[] = {IO_USB, "-dohci", "pindex=0,dis_sf,pindex=1,dis_sf", "-dehci", "pindex=0", NULL};
+    static char exe[256];
+    static char *argv[] = {exe, "-dohci", "pindex=0,dis_sf,pindex=1,dis_sf", "-dehci", "pindex=0", NULL};
     static char *const envp[] = {"PATH=/proc/boot:/bin:/usr/bin:/sbin:/usr/sbin",
                                  "LD_LIBRARY_PATH=/proc/boot:/lib:/usr/lib:/lib/dll", NULL};
     struct inheritance in;
     int fds[3], null, pid, t;
+    io_usb_exe(exe, sizeof(exe));
+    if (!exe[0]) {
+        lg("USBREC io-usb not found (" IO_USB ", /proc/boot, /usr/sbin, /bin, /usr/bin): not started");
+        return -1;
+    }
     for (t = 0; access(IO_USB_NAME, F_OK) == 0; t++) {     /* the old one's name: a second io-usb refuses to start */
         if (t == 20) {
             lg("USBREC " IO_USB_NAME " is still there: io-usb not started");
@@ -295,9 +424,9 @@ int aa_iousb_start(aa_log_fn lg)
     in.param.sched_priority = 10;
     sigemptyset(&in.sigmask);
     sigfillset(&in.sigdefault);
-    pid = spawn(IO_USB, 3, fds, &in, argv, envp);
+    pid = spawn(exe, 3, fds, &in, argv, envp);
     if (pid == -1) {
-        lg("USBREC spawn " IO_USB ": errno %d", errno);
+        lg("USBREC spawn %s: errno %d", exe, errno);
         close(null);
         return -1;
     }
@@ -315,6 +444,8 @@ int aa_iousb_start(aa_log_fn lg)
 
 #else /* host tests */
 void aa_ehci_log(aa_log_fn lg, const char *when) { (void)lg; (void)when; }
+int aa_usb_power_log(aa_log_fn lg, const char *when, int only_change) { (void)lg; (void)when; (void)only_change; return 0; }
+void aa_iousb_learn(void) {}
 int aa_iousb_stop(aa_log_fn lg) { lg("USBREC not the CIC: no io-usb"); return -1; }
 int aa_iousb_start(aa_log_fn lg) { (void)lg; return -1; }
 #endif

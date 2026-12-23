@@ -32,6 +32,9 @@ static int g_aa_unclean,g_gen;
 static int acc,starts,start_fails,resets,attach_rc,opened,slept,loose,bump;
 static void lg(const char *f,...){(void)f;} static void st(const char *s){(void)s;}
 static void ins(void){} static void rem(void){} static void take_bus(void){}
+#define aa_usb_power_log(...) ((void)0)
+#define aa_ehci_log(...) ((void)0)
+#define aa_iousb_learn() ((void)0)
 static int dead_restart(void){return 0;}
 static int usbd_connect(usbd_connect_parm_t *c,void **h){(void)c;*h=&acc;return 0;}
 static int usbd_hcd_info(void *c,usbd_hcd_info_t *h){(void)c;(void)h;return 1;}
