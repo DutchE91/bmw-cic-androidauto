@@ -34,6 +34,8 @@ static aa_log_fn LG;
 static volatile int g_dead;
 static usbd_device_instance_t g_dead_inst, g_acc_inst;
 static volatile unsigned g_last_in;
+static int g_acc_gen;                /* g_gen when the accessory was attached */
+extern int g_aa_unclean;             /* aa_core.c: the last session ended without a goodbye */
 static unsigned mono_ms(void)
 {
     struct timespec t;
@@ -131,6 +133,9 @@ static int find_inst(int vid_acc_only, usbd_device_instance_t *out)
 
 #include "aa_watch.inc"
 
+#define AOA_START_FAILED (-3)
+#define AOA_START_TRIES 3
+/* AOA protocol (> 0) once START was accepted, else < 0 */
 static int aoa_switch(usbd_device_instance_t *in)
 {
     static const char *ids[6] = {"Android", "Android Auto", "Android Auto", "2.0.1",
@@ -156,7 +161,7 @@ static int aoa_switch(usbd_device_instance_t *in)
     LG("AOA START rc=%d (phone must re-enumerate as 18d1:2d00)", rc);
     usbd_close_pipe(p);
     usbd_detach(dev);
-    return proto;
+    return rc < 0 ? AOA_START_FAILED : proto;
 }
 
 static int open_accessory(usbd_device_instance_t *in)
@@ -168,6 +173,7 @@ static int open_accessory(usbd_device_instance_t *in)
     LG("ACC attach rc=%d", rc);
     if (rc) return -1;
     g_acc_inst = *in;
+    g_acc_gen = g_gen;
     g_last_in = mono_ms();
     usbd_interface_descriptor(g_acc, (_uint8)in->config, (_uint8)in->iface, (_uint8)in->alternate, &root);
     for (i = 0; (d = usbd_parse_descriptors(g_acc, root, USB_DESC_ENDPOINT, i, &node)) != 0; ++i) {
@@ -233,10 +239,18 @@ static int xw_wait(xw_t *w, int ms)
     return r;
 }
 
+/* What a failed bulk transfer looked like: bytes moved of those asked for, bus events since the attach. */
+static void log_xfer(const char *dir, _uint32 st, _uint32 got, int want, int urc, unsigned quiet_ms)
+{
+    LG("USB bulk %s st=0x%08x got=%u want=%d status_rc=%d quiet_ms=%u bus_events=%d", dir, (unsigned)st,
+       (unsigned)got, want, urc, quiet_ms, g_gen - g_acc_gen);
+}
+
 static int t_send(void *ctx, const unsigned char *b, int n)
 {
     _uint32 st = 0, got = 0;
     int rc;
+    if (g_dead) return -1;           /* do not wait 5 s again on a dead link */
     (void)ctx;
     if (n > 16384 + 64) return -1;
     memcpy(g_bout, b, n);
@@ -261,8 +275,11 @@ static int t_send(void *ctx, const unsigned char *b, int n)
         xw_wait(&g_wout, 500);
         return -1;
     }
-    usbd_urb_status(g_urb_out, &st, &got);
-    if ((st & USBD_URB_STATUS_MASK) != USBD_STATUS_CMP) { LG("USB bulk out st=0x%08x", (unsigned)st); return -1; }
+    rc = usbd_urb_status(g_urb_out, &st, &got);
+    if ((st & USBD_URB_STATUS_MASK) != USBD_STATUS_CMP) {
+        log_xfer("out", st, got, n, rc, mono_ms() - g_last_in);
+        return -1;
+    }
     return (int)got;
 }
 /* Keep one IN request in flight while the session thread decrypts and
@@ -282,7 +299,8 @@ static int post_in(void)
 static int t_recv(void *ctx, unsigned char *b, int n, int timeout_ms)
 {
     _uint32 st = 0, got = 0;
-    int live = timeout_ms > 0 && timeout_ms <= 5;
+    int live = timeout_ms > 0 && timeout_ms <= 5, urc;
+    unsigned quiet_ms;
     (void)ctx;
     if (g_rem_len) {
         int k = (int)g_rem_len < n ? (int)g_rem_len : n;
@@ -293,9 +311,10 @@ static int t_recv(void *ctx, unsigned char *b, int n, int timeout_ms)
     if (post_in()) return -1;
     if (!xw_wait(&g_win, timeout_ms)) return 0;     /* still pending: keep it */
     g_in_pending = 0;
+    quiet_ms = mono_ms() - g_last_in;
     g_last_in = mono_ms();
-    usbd_urb_status(g_urb_in, &st, &got);
-    if ((st & USBD_URB_STATUS_MASK) != USBD_STATUS_CMP) { LG("USB bulk in st=0x%08x", (unsigned)st); return -1; }
+    urc = usbd_urb_status(g_urb_in, &st, &got);
+    if ((st & USBD_URB_STATUS_MASK) != USBD_STATUS_CMP) { log_xfer("in", st, got, 16384, urc, quiet_ms); return -1; }
     if ((int)got > n) { g_rem_off = n; g_rem_len = got - n; got = n; }
     memcpy(b, g_bin, got);
     /* A failed speculative post is retried by the next receive. Always
@@ -332,6 +351,7 @@ static int dead_restart(void)
         return 0;
     }
     LG("USB hangs: restarting io-usb");
+    ++g_iousb_restarts;
     aa_ehci_log(LG, "before the restart");
     if (aa_iousb_stop(LG) != 0) { LG("USB io-usb not stopped: the CIC needs a restart"); return -1; }
     usbd_disconnect(g_conn); g_conn = 0;
@@ -350,7 +370,7 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
     usbd_connect_parm_t cp;
     usbd_hcd_info_t hi;
     usbd_device_instance_t in;
-    int rc, s, switched = 0;
+    int rc, s, switched = 0, start_failed = 0, asked_s = -1, asked_gen = 0;
     LG = lg;
     take_bus();   /* the autoconnect watcher's connection is closed here, never reused */
     if (g_conn && dead_restart() != 0) return -1;
@@ -366,7 +386,17 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
     sleep(1);   /* let existing devices be reported (1 s is enough; was 2) */
     for (s = 0; s < wait_s; ++s) {
         if (find_inst(1, &in)) {
-            if (!switched) {
+            if (!switched && !start_failed && g_aa_unclean) {
+                /* Left over from a session that ended without a goodbye: only a USB reset ends it. */
+                g_aa_unclean = 0;
+                lg("USB phone still in the session that broke -> USB reset");
+                st("AA: resetting the phone's USB");
+                rc = usbd_attach(g_conn, &in, 0, &g_acc);
+                if (rc == 0) { aa_usb_reset(); return AA_USB_WAS_RESET; }
+                g_acc = 0;
+                lg("USB attach for the reset rc=%d", rc);
+            }
+            if (!switched && !start_failed) {
                 /* Already in accessory mode before we switched it: left over from the previous
                    session (Disconnect, or AA stopped on the phone) and the phone's AA is not
                    listening any more. Car test (Pixel 4a): AA starts again only after a new AOA
@@ -375,7 +405,7 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
                 lg("V59 accessory already active -> AOA restart, wait 8 s");
                 rc = aoa_switch(&in);
                 switched = 1;
-                if (rc > 0) { sleep(8); continue; }
+                if (rc > 0 || rc == AOA_START_FAILED) { sleep(8); continue; }
             }
             lg("USB accessory present vid=%04x pid=%04x", (unsigned)in.ident.vendor, (unsigned)in.ident.device);
             st("AA: AOA accessory detected");
@@ -386,10 +416,17 @@ int aa_usb_open(aa_log_fn lg, aa_status_fn st, int wait_s, aa_transport_t *t)
             }
             return -3;
         }
-        if (!switched && find_inst(0, &in)) {
+        /* Asked once, then back as a plain phone after a bus change (loose cable): ask again. 3 s: the
+           normal way to the accessory takes 1 to 2. */
+        if ((!switched || (asked_s >= 0 && g_gen != asked_gen && s - asked_s >= 3)) && find_inst(0, &in)) {
+            if (switched) lg("USB the phone came back as a phone: AOA asked again");
             st("AA: phone detected, switching to AOA");
             rc = aoa_switch(&in);
-            if (rc > 0) switched = 1;
+            if (rc > 0) { switched = 1; g_aa_unclean = 0; asked_s = s; asked_gen = g_gen; }   /* enumerated again: no old session */
+            else if (rc == AOA_START_FAILED) {
+                if (++start_failed >= AOA_START_TRIES) switched = 1;
+                lg("AOA START failed, attempt %d of %d", start_failed, AOA_START_TRIES);
+            }
             else if (rc == -2) { lg("USB device is not AOA capable (vid=%04x)", (unsigned)in.ident.vendor); }
         }
         if (s % 10 == 0) {

@@ -160,7 +160,13 @@ static void *worker(void *arg)
         g_aa_lost = 0;
         for (tries = 0; tries < 2; ++tries) {
             g_aa_stale_frames = 0;
-            if (aa_usb_open(lg, st, 30, &t) != 0) {
+            int opened = aa_usb_open(lg, st, 30, &t);
+            if (opened == AA_USB_WAS_RESET) {   /* at most once: aa_usb_open clears the reason */
+                aa_usb_close();
+                sleep(3);
+                opened = aa_usb_open(lg, st, 30, &t);
+            }
+            if (opened != 0) {
                 snprintf(g_result, sizeof g_result, "no Android Auto phone detected");
                 st("No phone");
                 aa_usb_close();
@@ -168,10 +174,10 @@ static void *worker(void *arg)
             }
             stage = aa_session(&t, &pki, lg, st, sum, sizeof sum);
             snprintf(g_result, sizeof g_result, "stage %d/7: %s", stage, sum);
-            /* V61 (issue 45): version answered, TLS not, and frames of an old session seen:
+            /* V61 (issue 45): no version answer or no TLS, and frames of an old session seen:
                the phone is stuck in the session that broke. USB reset of the phone and one
                more attempt (it enumerates again and starts AA afresh). */
-            if (tries == 0 && stage == 1 && g_aa_stale_frames > 0) {
+            if (tries == 0 && stage <= 1 && g_aa_stale_frames > 0) {
                 lg("V61 phone stuck in an old session (%d stale frames) -> USB reset, retry", g_aa_stale_frames);
                 st("AA: resetting the phone's USB");
                 aa_usb_reset();

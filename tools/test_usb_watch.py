@@ -58,6 +58,7 @@ int main(void){
     cicaa_watch(0);assert(closes==2 && !g_conn);
     /* a dead link left for the worker's io-usb restart: the watcher reports it, never closes it */
     g_conn=&opens;g_dead=1;assert(cicaa_watch(1)==0x7fffffff);cicaa_watch(0);assert(closes==2 && g_conn);
+    g_iousb_restarts=1;assert(cicaa_watch(1)==0);cicaa_watch(0);assert(closes==2 && g_conn);  /* one automatic io-usb restart per boot */
     assert(cicaa_idle_ms()==-1);
     return 0;
 }
