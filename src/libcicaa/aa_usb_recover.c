@@ -262,6 +262,24 @@ static int hc_master_off(aa_log_fn lg)
     return rc;
 }
 
+/* No more interrupts from the three: once io-usb is gone nobody would answer them. */
+static void hc_quiet(void)
+{
+    struct hc_at a;
+    int i;
+    for (i = 0; i < 3; i++) {
+        volatile uint32_t *r;
+        unsigned op;
+        if (hc_find(&kHc[i], &a) != 0 || !(r = hc_map(&a)))
+            continue;
+        if (kHc[i].device != 0x1562)
+            r[0x14 / 4] = 0x80000000u;   /* HcInterruptDisable: all */
+        else if ((op = (r[0] & 0xff) / 4) >= 4 && op <= 0x20 / 4)
+            r[op + 2] = 0;               /* USBINTR */
+        hc_unmap(r);
+    }
+}
+
 /* Bus mastering back on (io-usb could not be ended: it keeps its controllers). */
 static void hc_master_on(aa_log_fn lg)
 {
@@ -351,12 +369,10 @@ int aa_iousb_stop(aa_log_fn lg)
         lg("USBREC cannot look for io-usb: /proc errno %d", errno);
         return -1;
     }
-    if (pid == 0) {
-        lg("USBREC io-usb does not run");
-        return 0;
-    }
+    if (pid == 0)
+        lg("USBREC io-usb does not run: its controllers are reset");
     /* What each of its threads waits for (logs on only): pidin of io-usb alone, never of HmiMain. */
-    if (access(AAP_LOGS_ON, F_OK) == 0) {
+    if (pid > 0 && access(AAP_LOGS_ON, F_OK) == 0) {
         char cmd[160];
         int st, sh;
         snprintf(cmd, sizeof(cmd), "on -p 9 pidin -p %d >> " AAP_LOGDIR "/pidin_iousb.txt 2>&1", pid);
@@ -364,29 +380,30 @@ int aa_iousb_stop(aa_log_fn lg)
         for (h = 0; sh > 0 && h < 40 && waitpid(sh, &st, WNOHANG) == 0; h++)
             sleep_ms(50);
     }
-    if (kill(pid, SIGTERM) != 0) {
-        lg("USBREC SIGTERM to io-usb (pid %d): errno %d", pid, errno);
-        return -1;
-    }
-    if (wait_gone(pid, 4000)) {
-        lg("USBREC io-usb (pid %d) ended by itself", pid);
-        return 0;
-    }
-    lg("USBREC io-usb (pid %d) did not end in 4 s: it is stuck, ending it", pid);
     if ((h = pci_attach(0)) == -1) {
-        lg("USBREC pci_attach errno %d: io-usb is left running", errno);
+        lg("USBREC pci_attach errno %d: io-usb is left as it is", errno);
         return -1;
     }
+    /* No SIGTERM (CarPlay port, bmw-cic-mmi 0c9c3b1): its handler unmaps the controllers' registers while the
+     * port thread goes on polling them; that thread faults and the process lingers (tester log 2026-12-23:
+     * "did not end in 4 s", then not even SIGKILL). Bus mastering and interrupts off, then SIGKILL. */
     if (hc_master_off(lg) != 0) {
         rc = -1;                         /* a controller could go on writing: leave things as they are */
-    } else if (kill(pid, SIGKILL) != 0 || !wait_gone(pid, 3000)) {
-        lg("USBREC io-usb (pid %d) does not go away: its controllers get bus mastering back", pid);
-        hc_master_on(lg);
-        rc = -1;
-    } else {
+    } else if (pid > 0) {
+        hc_quiet();
+        if (kill(pid, SIGKILL) != 0 && errno != ESRCH) {
+            lg("USBREC SIGKILL to io-usb (pid %d): errno %d", pid, errno);
+            rc = -1;
+        } else if (!wait_gone(pid, 3000)) {
+            lg("USBREC io-usb (pid %d) does not go away: its controllers get bus mastering back", pid);
+            hc_master_on(lg);
+            rc = -1;
+        }
+    }
+    if (rc == 0) {
         rc = hc_reset_all(lg);
         if (rc == 0)
-            lg("USBREC io-usb killed, controllers reset");
+            lg("USBREC io-usb gone, controllers reset");
     }
     pci_detach((unsigned)h);
     return rc;

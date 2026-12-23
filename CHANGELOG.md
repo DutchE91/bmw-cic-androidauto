@@ -33,7 +33,9 @@
   the session is closed with a goodbye, so the next one is not refused.
 - **io-usb restart finds io-usb where the CIC keeps it**: the path is read from the running
   io-usb, then `/sbin`, `/proc/boot`, `/usr/sbin`, `/bin` (a CIC without `/sbin/io-usb` lost USB
-  until a restart). An io-usb that cannot be ended gets its controllers' bus mastering back.
+  until a restart). io-usb is ended with SIGKILL
+  only, its controllers quiet first (SIGTERM made a hung io-usb linger); controllers left by an io-usb
+  that is already gone are reset. An io-usb that cannot be ended gets its controllers' bus mastering back.
 - **USB power in `cicaa.log`**: usbPowerMonitor's status every 10 s (logged when it changes) and
   at every USB error, with the port power and overcurrent bits of the EHCI and both OHCI.
 - **USB errors in `cicaa.log`** show the bytes received, the time since the last data and bus events.

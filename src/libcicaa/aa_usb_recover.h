@@ -10,8 +10,8 @@ void aa_ehci_log(aa_log_fn lg, const char *when);
 int aa_usb_power_log(aa_log_fn lg, const char *when, int only_change);
 /* Notes where this CIC's io-usb lives (RAM), once, while it runs: aa_iousb_start needs it once io-usb is gone. */
 void aa_iousb_learn(void);
-/* Ends io-usb with its controllers at rest: SIGTERM, and if it does not end, SIGKILL with the controllers'
- * bus mastering off and then a reset of each. 0 = gone and the controllers quiet. Every io-usb connection of
+/* Ends io-usb with its controllers at rest: bus mastering and interrupts off, SIGKILL (no SIGTERM: see the .c),
+ * then a reset of each; also when io-usb is already gone. 0 = gone and the controllers quiet. Every io-usb connection of
  * this process is dead after it: disconnect them before aa_iousb_start(). */
 int aa_iousb_stop(aa_log_fn lg);
 /* Starts io-usb as the CIC's starter does and waits for its name. 0 or -1. */
