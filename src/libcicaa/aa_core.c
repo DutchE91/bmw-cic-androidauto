@@ -61,6 +61,8 @@ typedef struct {
     /* Only fragmented streams need storage beyond one read_msg call. */
     struct { unsigned char *data; size_t n; int active; } frag[256];
     unsigned allocated, pending, interleaved;
+    int tx_failed;                 /* a frame did not go out: the TLS stream to the phone is broken */
+    int bye;                       /* goodbye said by either side: the phone has closed this session */
     /* Per-picture receive costs, independent of interleaved audio/control. */
     unsigned long long video_first, frag_first, tls_us, frag_tls_us;
     unsigned long long big_span, big_tls, big_push;
@@ -90,6 +92,9 @@ int g_aa_stale_frames;
  * phone: the plugin connects again by itself (cicaa_lost). */
 int g_aa_lost;
 int cicaa_lost(void) { return g_aa_lost; }
+/* The last session ended after AUTH without a goodbye: the phone still believes in it, keeps sending
+ * its frames and ignores a new AOA START (issue 150: 4 of 4). aa_usb_open then resets its USB at once. */
+int g_aa_unclean;
 
 static const char *ctlname(int id)
 {
@@ -164,7 +169,9 @@ static int put_frame(aa_t *a, int ch, int flags, const unsigned char *p, size_t 
     f[0] = (unsigned char)ch; f[1] = (unsigned char)flags;
     f[2] = (unsigned char)(n >> 8); f[3] = (unsigned char)n;
     memcpy(f + 4, p, n);
-    return a->t->send(a->t->ctx, f, (int)(4 + n)) == (int)(4 + n) ? 0 : -1;
+    if (a->t->send(a->t->ctx, f, (int)(4 + n)) == (int)(4 + n)) return 0;
+    a->tx_failed = 1;
+    return -1;
 }
 
 /* send msgid+body; encrypted after AUTH (single frame, body <= 16 KB) */
@@ -292,6 +299,7 @@ static int read_msg(aa_t *a, int timeout_ms)
                     a->frag[ch].n = 0;
                 } else if (!a->frag[ch].active) {
                     a->lg("AA orphan fragment ch=%d flags=%02x", ch, fl);
+                    if (!a->ssl) g_aa_stale_frames++;   /* before TLS: the tail of an old session's message */
                     return -2;
                 }
                 if (ch == CH_VIDEO && a->vring) { a->msg = a->vring; cap = a->vring_cap - 1; }
@@ -799,8 +807,8 @@ static void input_events(aa_t *a)
                which ends the session (dispatch). Before, AA kept running on the phone
                after the CIC side stopped. */
             memset(&ev, 0, sizeof ev); pb_u(&ev, 1, 1);
-            send_msg(a, CH_CONTROL, 0, M_SHUTDOWN_REQ, ev.b, ev.n);
-            a->lg("V58 disconnect: SHUTDOWN_REQUEST sent");
+            if (!send_msg(a, CH_CONTROL, 0, M_SHUTDOWN_REQ, ev.b, ev.n)) a->bye = 1;
+            a->lg("V58 disconnect: SHUTDOWN_REQUEST %s", a->bye ? "sent" : "failed");
             continue;
         }
         if (kind == CICAA_IN_LOCATION) {
@@ -920,10 +928,12 @@ static int dispatch(aa_t *a, int *stage, char *summary, size_t sn)
             send_msg(a, CH_CONTROL, 0, M_NAV_FOCUS_RESP, r.b, r.n);
             return 0;
         case M_SHUTDOWN_REQ:
+            a->bye = 1;
             send_msg(a, CH_CONTROL, 0, M_SHUTDOWN_RESP, 0, 0);
             a->lg("AA phone requested shutdown");
             return 1;
         case M_SHUTDOWN_RESP:                 /* answer to our Disconnect (V58) */
+            a->bye = 1;
             a->lg("V58 phone confirmed shutdown");
             return 1;
         default:
@@ -1113,6 +1123,7 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
         if (av_failed()) { snprintf(summary,sn,"V13 video backend failure (see log)"); break; }
         unsigned long long tick = mono_us();
         input_drain(a);
+        if (a->tx_failed) break;
         if (mono_us() - tick >= 150000ULL)
             lg("AA slow input/poll %lu ms", (unsigned long)((mono_us()-tick)/1000ULL));
         wait_ms = vack_wait_ms();
@@ -1135,15 +1146,15 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
                would get through). */
             if (r == -4) {
                 pb_t ev; memset(&ev, 0, sizeof ev); pb_u(&ev, 1, 1);
-                lg(send_msg(a, CH_CONTROL, 0, M_SHUTDOWN_REQ, ev.b, ev.n) ? "V61 session lost: SHUTDOWN_REQUEST failed"
-                                                                         : "V61 session lost: SHUTDOWN_REQUEST sent");
+                if (!send_msg(a, CH_CONTROL, 0, M_SHUTDOWN_REQ, ev.b, ev.n)) a->bye = 1;
+                lg(a->bye ? "V61 session lost: SHUTDOWN_REQUEST sent" : "V61 session lost: SHUTDOWN_REQUEST failed");
                 usleep(300000);
             }
             break;
         }
         idle = 0;
         tick = mono_us();
-        if (dispatch(a, &stage, summary, sn)) break;
+        if (dispatch(a, &stage, summary, sn) || a->tx_failed) break;
         if (mono_us() - tick >= 150000ULL)
             lg("AA slow dispatch ch=%d %lu ms", a->msg_ch, (unsigned long)((mono_us()-tick)/1000ULL));
         if (stage >= 7 && a->vframes != status_frame && a->vframes % 60 == 0) {
@@ -1153,6 +1164,12 @@ int aa_session(aa_transport_t *t, const aa_pki_t *pki, aa_log_fn lg, aa_status_f
             st(m);
         }
     }
+    /* A failed send breaks the session like a failed read (issue 138: USB dead, taken for a normal end). */
+    if (a->tx_failed && !a->bye && !g_aa_lost) {
+        lg("AA session lost: send failed");
+        g_aa_lost = 1;
+    }
+    g_aa_unclean = !a->bye;
 out:
     {
         int ch;

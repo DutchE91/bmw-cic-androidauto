@@ -51,11 +51,14 @@ static void release_bus(void)
     transport_owned = 0;
     pthread_mutex_unlock(&owner_lock);
 }
+/* Restarting io-usb can leave other USB devices without service until the CIC restarts: autoconnect gets
+ * one per boot, after that only Connect does it. */
+static int g_iousb_restarts;
 static int candidate_epoch(void)
 {
     usbd_device_instance_t in;
     unsigned gen;
-    if (g_dead) return 0x7fffffff;   /* a dead link left for the worker's io-usb restart */
+    if (g_dead) return g_iousb_restarts ? 0 : 0x7fffffff;   /* a dead link left for the worker's io-usb restart */
     pthread_mutex_lock(&g_mx);
     gen = (unsigned)g_gen;
     pthread_mutex_unlock(&g_mx);

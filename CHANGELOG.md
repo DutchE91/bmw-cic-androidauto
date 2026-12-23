@@ -19,6 +19,12 @@
 - **Black "Auto" page** after the phone's Exit, OPTION or a session end: the plugin
   page opens instead.
 - **Noise near the bottom edge while the picture scrolls.**
+- **Faster reconnection after a USB error**: a phone still in the session that broke gets its
+  USB reset at once, instead of after two failed attempts (issue 150).
+- **USB link that dies while sending** counts as a lost session: AA connects again by itself
+  and restarts `io-usb` if the phone still hangs, once per CIC start (issue 138).
+- **Phone that refuses the switch to accessory mode** is asked again, up to 3 times.
+- **USB errors in `cicaa.log`** show the bytes received, the time since the last data and bus events.
 - **Receive path**: records decrypted in place, SH-4 assembler AES-GCM, fewer copies.
 - **`aadsp` frees its dspipc handle** when it stops.
 - **USB stick mounted as `/mnt/umass<id>t<part>`** (seen on an F11): the installer and the

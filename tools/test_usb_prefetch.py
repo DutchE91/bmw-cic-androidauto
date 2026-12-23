@@ -10,6 +10,8 @@ code = r"""
 typedef unsigned _uint32;
 static unsigned char g_bin[16384];
 static unsigned g_last_in, posts, fail;
+static int g_gen, g_acc_gen;
+static void LG(const char *f, ...) { (void)f; }
 #include <pthread.h>
 #include <time.h>
 struct usbd_urb;
@@ -25,7 +27,6 @@ static int post(void) {
     return 0;
 }
 #define usbd_io(...) post()
-#define LG(...) ((void)0)
 
 #define mono_ms() 99
 #define usbd_urb_status(u,s,g) (*(s)=1,*(g)=16384)
